@@ -68,8 +68,7 @@ serde_json.workspace = true
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true, features = ["process"] }
 
-# musl's own allocator serializes every allocation and keeps freed memory mapped, so a
-# long-running session grows without bound. Only the musl builds link mimalloc.
+# Under musl's own allocator, the TUI's allocation churn keeps growing the mapped memory.
 [target.'cfg(target_env = "musl")'.dependencies]
 mimalloc = "0"
 

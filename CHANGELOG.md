@@ -2,8 +2,7 @@
 
 ## Unreleased
 
-- **Long-running sessions on Linux no longer grow to many GiB.** The Linux release binaries now
-  use mimalloc instead of musl's allocator, which kept the memory the TUI churned through.
+- **Linux release binaries use mimalloc, so long-running sessions keep far less memory.**
 
 ## v0.5.2
 
