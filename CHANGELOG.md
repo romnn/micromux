@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Linux release binaries use mimalloc, so long-running sessions keep far less memory.**
+
 ## v0.5.2
 
 - **The shared proxy follows micromux upgrades.** A session of a newer micromux replaces a proxy

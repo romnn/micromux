@@ -68,6 +68,10 @@ serde_json.workspace = true
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true, features = ["process"] }
 
+# Under musl's own allocator, the TUI's allocation churn keeps growing the mapped memory.
+[target.'cfg(target_env = "musl")'.dependencies]
+mimalloc = "0"
+
 [dev-dependencies]
 similar-asserts.workspace = true
 color-eyre.workspace = true
