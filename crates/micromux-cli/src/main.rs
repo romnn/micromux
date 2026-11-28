@@ -716,13 +716,20 @@ fn main() -> color_eyre::Result<()> {
     if args.nth(1).as_deref() == Some(std::ffi::OsStr::new(micromux::containment::SHIM_COMMAND)) {
         std::process::exit(micromux::containment::run_shim(args));
     }
-    let runtime = tokio::runtime::Runtime::new()?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(RUNTIME_WORKER_THREADS)
+        .enable_all()
+        .build()?;
     let result = runtime.block_on(async_main());
     // Dropping the runtime would wait for every blocking task, such as a child wait that never
     // completes; the session has drained by now, so whatever is left is abandoned.
     runtime.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
     result
 }
+
+/// The runtime's async workers, fixed rather than one per CPU: a session's async work mostly
+/// waits on I/O and timers, so the worker count should not grow with the host.
+const RUNTIME_WORKER_THREADS: usize = 4;
 
 /// How long the runtime waits for leftover tasks once the session ended.
 const RUNTIME_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
