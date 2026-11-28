@@ -21,6 +21,10 @@ use clap::Parser;
 use codespan_reporting::diagnostic::Diagnostic;
 use micromux::{Printer as DiagnosticsPrinter, ToDiagnostics};
 
+#[cfg(target_env = "musl")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[derive(Debug, thiserror::Error)]
 enum Error {
     #[error(transparent)]
