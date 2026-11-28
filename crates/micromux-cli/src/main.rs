@@ -727,8 +727,8 @@ fn main() -> color_eyre::Result<()> {
     result
 }
 
-/// The runtime's async workers. A session's async work waits on I/O and timers, which a few
-/// workers keep up with for any number of services; one worker per CPU only adds idle threads.
+/// The runtime's async workers, fixed rather than one per CPU: a session's async work mostly
+/// waits on I/O and timers, so the worker count should not grow with the host.
 const RUNTIME_WORKER_THREADS: usize = 4;
 
 /// How long the runtime waits for leftover tasks once the session ended.

@@ -3,6 +3,7 @@
 ## Unreleased
 
 - **Linux release binaries use mimalloc, so long-running sessions keep far less memory.**
+- **Every micromux process runs four async worker threads instead of one per CPU.**
 
 ## v0.5.2
 
