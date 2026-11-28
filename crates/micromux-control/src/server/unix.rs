@@ -1198,8 +1198,9 @@ fn bound_follow_response_lines_page(
 ) -> (Vec<micromux::LogLine>, bool) {
     let capped = lines.len() > MAX_LOG_TAIL;
     lines.truncate(MAX_LOG_TAIL);
-    let truncated = capped || bound_follow_response_lines(&mut lines, first_retained_seq);
-    (lines, truncated)
+    // Bound the bytes even when the count was capped: 2,000 records can exceed the frame.
+    let bounded = bound_follow_response_lines(&mut lines, first_retained_seq);
+    (lines, capped || bounded)
 }
 
 async fn describe_with_git(server: &ControlServer) -> SessionInfo {
@@ -2428,6 +2429,26 @@ mod tests {
             lines.last().map(|line| line.seq),
             Some(seq(MAX_LOG_TAIL.saturating_sub(1)))
         );
+    }
+
+    #[test]
+    fn follow_page_over_the_count_cap_still_fits_the_frame() {
+        fn seq(value: usize) -> u64 {
+            u64::try_from(value).unwrap_or(u64::MAX)
+        }
+
+        // More records than the count cap, and their first MAX_LOG_TAIL alone exceed the frame.
+        let len = RESPONSE_MAX_BYTES / MAX_LOG_TAIL * 2;
+        let lines = (0..MAX_LOG_TAIL * 2)
+            .map(|value| line(seq(value), len))
+            .collect::<Vec<_>>();
+
+        let (lines, truncated) = bound_follow_response_lines_page(lines, None);
+
+        assert!(truncated);
+        assert!(logs_fit(&lines, true, None));
+        assert!(lines.len() < MAX_LOG_TAIL);
+        assert_eq!(lines.first().map(|line| line.seq), Some(0));
     }
 
     #[test]

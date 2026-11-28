@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **`follow_logs` and `follow_all_logs` page through a long backlog instead of failing with
+  `LimitExceeded`.**
+
 - **Linux release binaries use mimalloc, so long-running sessions keep far less memory.**
 - **Every micromux process runs four async worker threads instead of one per CPU.**
 
