@@ -255,17 +255,61 @@ mod tests {
         Ok(())
     }
 
-    /// Without `close_range`, the fds `/proc/self/fd` lists are marked close-on-exec, from 3 up.
-    #[cfg(target_os = "linux")]
+    /// Every way of marking fds covers an fd open above an fd limit that was lowered after it was
+    /// opened, as the forked child sees it.
     #[test]
-    fn listed_fds_are_marked_cloexec_from_3_up() -> eyre::Result<()> {
-        let fd = rustix::io::fcntl_dupfd_cloexec(std::fs::File::open("/dev/null")?, 200)?;
-        rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::empty())?;
-
-        super::mark_listed_fds_cloexec()?;
-
-        assert_eq!(rustix::io::fcntl_getfd(&fd)?, rustix::io::FdFlags::CLOEXEC);
+    fn marking_covers_fds_above_a_lowered_fd_limit() -> eyre::Result<()> {
+        assert_eq!(
+            leaked_past_marking(super::mark_inherited_fds_cloexec)?,
+            "clean"
+        );
+        // The fallback for kernels without `close_range`.
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            leaked_past_marking(super::mark_listed_fds_cloexec)?,
+            "clean"
+        );
         Ok(())
+    }
+
+    /// Whether an fd above a lowered fd limit leaks into a program after `mark` ran between fork
+    /// and exec: `leaked` or `clean`.
+    ///
+    /// The limit and the marking change only the forked child, so tests running alongside in this
+    /// process are unaffected.
+    fn leaked_past_marking(mark: fn() -> std::io::Result<()>) -> eyre::Result<String> {
+        use std::os::unix::process::CommandExt as _;
+
+        let leaked = rustix::io::fcntl_dupfd_cloexec(std::fs::File::open("/dev/null")?, 200)?;
+        rustix::io::fcntl_setfd(&leaked, rustix::io::FdFlags::empty())?;
+        let mut command = std::process::Command::new("sh");
+        command.args([
+            "-c",
+            &format!(
+                "test -e /dev/fd/{} && echo leaked || echo clean",
+                leaked.as_raw_fd()
+            ),
+        ]);
+        #[expect(
+            unsafe_code,
+            reason = "the hook lowers the fd limit and marks fds with plain system calls"
+        )]
+        unsafe {
+            command.pre_exec(move || {
+                let limit = rustix::process::getrlimit(rustix::process::Resource::Nofile);
+                rustix::process::setrlimit(
+                    rustix::process::Resource::Nofile,
+                    rustix::process::Rlimit {
+                        current: Some(64),
+                        ..limit
+                    },
+                )?;
+                mark()
+            });
+        }
+        let output = command.output()?;
+        eyre::ensure!(output.status.success(), "{output:?}");
+        Ok(String::from_utf8(output.stdout)?.trim().to_string())
     }
 
     /// A program that cannot be executed fails the spawn instead of reading as started.
