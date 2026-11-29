@@ -1,6 +1,6 @@
 [package]
 name = "micromux-tui"
-license-file.workspace = true
+license.workspace = true
 readme.workspace = true
 documentation = "https://docs.rs/micromux-tui"
 publish = true
@@ -33,8 +33,8 @@ thiserror.workspace = true
 tracing.workspace = true
 
 # micromux
-micromux = { path = "../micromux/" }
-micromux-control = { path = "../micromux-control/" }
+micromux.workspace = true
+micromux-control.workspace = true
 
 # serde
 serde_json.workspace = true

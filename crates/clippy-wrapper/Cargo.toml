@@ -1,8 +1,15 @@
 [package]
 name = "clippy-wrapper"
+publish = false
+
 version.workspace = true
 edition.workspace = true
-publish = false
+authors.workspace = true
+description = "Internal clippy shim behind the cargo lint and fixit aliases (never published)"
+license.workspace = true
+readme.workspace = true
+homepage.workspace = true
+repository.workspace = true
 
 [lints]
 workspace = true

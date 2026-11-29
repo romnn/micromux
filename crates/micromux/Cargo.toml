@@ -1,6 +1,6 @@
 [package]
 name = "micromux"
-license-file.workspace = true
+license.workspace = true
 readme.workspace = true
 documentation = "https://docs.rs/micromux"
 publish = true
