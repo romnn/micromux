@@ -6,6 +6,17 @@
 //! Values may hold secrets from env files: they go to stdout, the session's own file, or the
 //! command, and never into a log or a diagnostic.
 
+cfg_select! {
+    unix => {
+        mod unix;
+        use unix as platform;
+    }
+    _ => {
+        mod unsupported;
+        use unsupported as platform;
+    }
+}
+
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -124,7 +135,7 @@ pub(crate) async fn exec(target: &Target<'_>, command: &[OsString]) -> Result<()
         .map_err(|err| report(err, EXEC_FAILED))?
         .map(|(_, environment)| environment.variables)
         .unwrap_or_default();
-    Err(replace_process(command, variables))
+    Err(platform::replace_process(command, variables))
 }
 
 /// Prints `err` unless it was already reported, and exits with `code`.
@@ -364,44 +375,6 @@ fn shell_quote(value: &str) -> Cow<'_, str> {
     } else {
         Cow::Owned(format!("'{}'", value.replace('\'', r"'\''")))
     }
-}
-
-/// Execs `command` with `variables` layered over the inherited environment.
-///
-/// Every descriptor micromux opened is close-on-exec, and the runtime's threads end with the
-/// exec, so the command inherits only the caller's stdio and process group.
-#[cfg(unix)]
-fn replace_process(command: &[OsString], variables: BTreeMap<String, String>) -> crate::Error {
-    use std::os::unix::process::CommandExt as _;
-
-    /// Exit code when the command exists but cannot run, as a shell reports it.
-    const CANNOT_RUN: i32 = 126;
-    /// Exit code when the command is not found, as a shell reports it.
-    const NOT_FOUND: i32 = 127;
-
-    let Some((program, args)) = command.split_first() else {
-        eprintln!("micromux: no command to run");
-        return crate::Error::Exit(EXEC_FAILED);
-    };
-    let err = std::process::Command::new(program)
-        .args(args)
-        .envs(variables)
-        .exec();
-    eprintln!(
-        "micromux: cannot run `{}`: {err}",
-        program.to_string_lossy()
-    );
-    crate::Error::Exit(if err.kind() == std::io::ErrorKind::NotFound {
-        NOT_FOUND
-    } else {
-        CANNOT_RUN
-    })
-}
-
-#[cfg(not(unix))]
-fn replace_process(_command: &[OsString], _variables: BTreeMap<String, String>) -> crate::Error {
-    eprintln!("micromux: `micromux exec` is not supported on this platform");
-    crate::Error::Exit(EXEC_FAILED)
 }
 
 #[cfg(test)]

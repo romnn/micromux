@@ -11,6 +11,8 @@ cfg_select! {
     unix => {
         mod unix;
         use unix as platform;
+
+        pub use unix::{claim_project_at, hold_unclaimed_project_at};
     }
     _ => {
         mod unsupported;
@@ -157,17 +159,6 @@ pub fn claim_project(config_path: &CanonicalConfigPath) -> Result<ProjectClaim, 
     platform::claim_project(config_path)
 }
 
-/// Claims the owner lock at `lock_path` like [`claim_project`], for tests that keep their locks
-/// out of the user's coordination directory.
-///
-/// # Errors
-///
-/// Returns the same errors as [`claim_project`].
-#[cfg(unix)]
-pub fn claim_project_at(lock_path: &std::path::Path) -> Result<ProjectClaim, ClaimError> {
-    platform::claim_project_at(lock_path)
-}
-
 /// Binds a session endpoint under the config's owner lock, which `claim` holds.
 ///
 /// The returned guard shares the owner lock, which stays held until both the guard and `claim`
@@ -229,25 +220,11 @@ pub fn hold_unclaimed_project(
     platform::hold_unclaimed_project(config_path)
 }
 
-/// Takes a hold on the owner lock at `lock_path` like [`hold_unclaimed_project`], for tests that
-/// keep their locks out of the user's coordination directory.
-///
-/// # Errors
-///
-/// Returns the same errors as [`hold_unclaimed_project`].
-#[cfg(unix)]
-pub fn hold_unclaimed_project_at(
-    lock_path: &Path,
-) -> Result<Option<UnclaimedProject>, ControlError> {
-    platform::hold_unclaimed_project_at(lock_path)
-}
-
 /// Unlinks a dead endpoint's leftover socket when its ownership lock proves no session owns it,
 /// and returns whether it removed one.
 ///
 /// A held lock, from a running or still starting session, keeps the socket.
 /// Named pipes vanish with their owner, so only Unix sockets can be left behind.
-#[cfg(unix)]
 pub(crate) fn prune_dead_socket(socket_path: &Path) -> std::io::Result<bool> {
     platform::prune_dead_socket(socket_path)
 }
@@ -318,28 +295,6 @@ impl ControlServer {
         shutdown: CancellationToken,
     ) -> Result<(), ControlError> {
         platform::serve(self, guard, shutdown).await
-    }
-}
-
-/// Platforms without a control transport must degrade to a typed `Unsupported` error — never
-/// panic, never bind. This is the contract the CLI's `control::spawn` and every client rely on.
-#[cfg(all(test, not(unix)))]
-mod unsupported_transport_tests {
-    use std::path::Path;
-
-    use super::{bind, endpoint_owner_lock_held};
-    use crate::ControlError;
-    use crate::endpoint::endpoint_from_hash;
-
-    #[test]
-    fn bind_and_owner_probe_report_unsupported_transport() {
-        let endpoint = endpoint_from_hash(Path::new("ignored"), "0011223344556677");
-
-        assert!(matches!(bind(&endpoint), Err(ControlError::Unsupported)));
-        assert!(matches!(
-            endpoint_owner_lock_held(&endpoint),
-            Err(ControlError::Unsupported)
-        ));
     }
 }
 

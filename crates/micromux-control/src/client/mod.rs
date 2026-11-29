@@ -4,30 +4,36 @@
 //! owns.
 //! It surfaces busy or incompatible endpoints and never prunes them.
 
+cfg_select! {
+    unix => {
+        mod unix;
+        use unix as platform;
+    }
+    _ => {
+        mod unsupported;
+        use unsupported as platform;
+    }
+}
+
 use std::path::{Path, PathBuf};
 
 use futures::future;
 
-use crate::ControlError;
 use crate::endpoint::ControlEndpoint;
 use crate::protocol::{
     PROTOCOL_VERSION, ProtocolVersion, Request, Response, SessionInfo,
     supports_versioned_subscriptions,
 };
-#[cfg(unix)]
-use crate::{PROBE_TIMEOUT, REQUEST_TIMEOUT, read_message, write_message};
+use crate::{ControlError, PROBE_TIMEOUT, REQUEST_TIMEOUT};
 
 /// A connected control client.
 pub struct Client {
-    #[cfg(unix)]
-    conn: crate::Framing<tokio::net::UnixStream>,
+    conn: platform::Connection,
 }
 
 /// A streaming subscription to liveness-only session changes.
 pub struct Subscription {
-    #[cfg(unix)]
-    conn: crate::Framing<tokio::net::UnixStream>,
-    #[cfg(unix)]
+    conn: platform::Connection,
     read_timeout: Option<std::time::Duration>,
 }
 
@@ -144,30 +150,10 @@ impl Client {
     ///
     /// Returns [`ControlError::Io`] if the endpoint refuses the connection (dead session) or
     /// [`ControlError::Unsupported`] on a platform without a transport.
-    #[cfg_attr(
-        not(unix),
-        expect(
-            clippy::unused_async,
-            clippy::unused_async_trait_impl,
-            reason = "Unix has the async transport implementation; unsupported platforms keep the same API shape"
-        )
-    )]
     pub async fn connect(endpoint: &ControlEndpoint) -> Result<Self, ControlError> {
-        match endpoint {
-            #[cfg(unix)]
-            ControlEndpoint::Unix(path) => {
-                let stream =
-                    tokio::time::timeout(REQUEST_TIMEOUT, tokio::net::UnixStream::connect(path))
-                        .await
-                        .map_err(|_| ControlError::Timeout)??;
-                Ok(Self {
-                    conn: crate::framed(stream),
-                })
-            }
-            #[cfg(not(unix))]
-            ControlEndpoint::Unix(_) => Err(ControlError::Unsupported),
-            ControlEndpoint::WindowsNamedPipe(_) => Err(ControlError::Unsupported),
-        }
+        Ok(Self {
+            conn: platform::Connection::open(endpoint).await?,
+        })
     }
 
     /// Send one request and await one response, bounded by [`REQUEST_TIMEOUT`].
@@ -176,31 +162,14 @@ impl Client {
     ///
     /// Returns [`ControlError::Timeout`] if the peer does not reply in time, [`ControlError::Closed`]
     /// if the connection ends first, or an I/O/serialization error.
-    #[cfg_attr(
-        not(unix),
-        expect(
-            clippy::unused_async,
-            clippy::unused_async_trait_impl,
-            reason = "Unix has the async transport implementation; unsupported platforms keep the same API shape"
-        )
-    )]
     pub async fn request(&mut self, request: Request) -> Result<Response, ControlError> {
-        #[cfg(unix)]
-        {
-            write_message(&mut self.conn, &request).await?;
-            let read =
-                tokio::time::timeout(REQUEST_TIMEOUT, read_message::<_, Response>(&mut self.conn))
-                    .await
-                    .map_err(|_| ControlError::Timeout)?;
-            match read? {
-                Some(response) => Ok(response),
-                None => Err(ControlError::Closed),
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = request;
-            Err(ControlError::Unsupported)
+        self.conn.send(&request).await?;
+        let read = tokio::time::timeout(REQUEST_TIMEOUT, self.conn.recv())
+            .await
+            .map_err(|_| ControlError::Timeout)?;
+        match read? {
+            Some(response) => Ok(response),
+            None => Err(ControlError::Closed),
         }
     }
 
@@ -239,38 +208,14 @@ impl Client {
         Self::subscribe_request(endpoint, request, read_timeout).await
     }
 
-    #[cfg_attr(
-        not(unix),
-        expect(
-            clippy::unused_async,
-            clippy::unused_async_trait_impl,
-            reason = "Unix has the async transport implementation; unsupported platforms keep the same API shape"
-        )
-    )]
     async fn subscribe_request(
         endpoint: &ControlEndpoint,
         request: Request,
         read_timeout: Option<std::time::Duration>,
     ) -> Result<Subscription, ControlError> {
-        #[cfg(unix)]
-        {
-            let ControlEndpoint::Unix(path) = endpoint else {
-                return Err(ControlError::Unsupported);
-            };
-            let stream =
-                tokio::time::timeout(REQUEST_TIMEOUT, tokio::net::UnixStream::connect(path))
-                    .await
-                    .map_err(|_| ControlError::Timeout)??;
-            let mut conn = crate::framed(stream);
-            write_message(&mut conn, &request).await?;
-            Ok(Subscription { conn, read_timeout })
-        }
-
-        #[cfg(not(unix))]
-        {
-            let _ = (endpoint, request, read_timeout);
-            Err(ControlError::Unsupported)
-        }
+        let mut conn = platform::Connection::open(endpoint).await?;
+        conn.send(&request).await?;
+        Ok(Subscription { conn, read_timeout })
     }
 
     /// Fetch and compatibility-check the session identity.
@@ -324,37 +269,21 @@ impl Subscription {
     ///
     /// Returns [`ControlError::Timeout`] when a version-aware subscription receives no frame before
     /// its liveness deadline, or a transport/protocol error if the stream is malformed.
-    #[cfg_attr(
-        not(unix),
-        expect(
-            clippy::unused_async,
-            clippy::unused_async_trait_impl,
-            reason = "Unix reads from an async subscription stream; unsupported platforms keep the same API shape"
-        )
-    )]
     pub async fn recv(&mut self) -> Result<Option<micromux::SessionChange>, ControlError> {
-        #[cfg(unix)]
-        {
-            let response = if let Some(timeout) = self.read_timeout {
-                tokio::time::timeout(timeout, read_message::<_, Response>(&mut self.conn))
-                    .await
-                    .map_err(|_| ControlError::Timeout)??
-            } else {
-                read_message::<_, Response>(&mut self.conn).await?
-            };
-            match response {
-                Some(Response::Change(change)) => Ok(Some(change)),
-                Some(Response::Error { code, message }) => Err(ControlError::Unexpected(format!(
-                    "subscription error {code:?}: {message}"
-                ))),
-                Some(other) => Err(ControlError::Unexpected(format!("{other:?}"))),
-                None => Ok(None),
-            }
-        }
-
-        #[cfg(not(unix))]
-        {
-            Err(ControlError::Unsupported)
+        let response = if let Some(timeout) = self.read_timeout {
+            tokio::time::timeout(timeout, self.conn.recv())
+                .await
+                .map_err(|_| ControlError::Timeout)??
+        } else {
+            self.conn.recv().await?
+        };
+        match response {
+            Some(Response::Change(change)) => Ok(Some(change)),
+            Some(Response::Error { code, message }) => Err(ControlError::Unexpected(format!(
+                "subscription error {code:?}: {message}"
+            ))),
+            Some(other) => Err(ControlError::Unexpected(format!("{other:?}"))),
+            None => Ok(None),
         }
     }
 }
@@ -368,17 +297,7 @@ impl Subscription {
 ///
 /// Returns [`ControlError::Unsupported`] on platforms without a concrete control transport.
 pub async fn probe_runtime_dir(runtime_dir: &Path) -> Result<Vec<EndpointProbe>, ControlError> {
-    #[cfg(unix)]
-    {
-        let endpoints = runtime_dir_endpoints(runtime_dir);
-        Ok(probe_endpoints(&endpoints).await)
-    }
-
-    #[cfg(not(unix))]
-    {
-        let _ = runtime_dir;
-        Err(ControlError::Unsupported)
-    }
+    probe_runtime_dirs(&[runtime_dir.to_path_buf()]).await
 }
 
 /// Probe every socket endpoint across runtime directories in one concurrent batch.
@@ -389,20 +308,8 @@ pub async fn probe_runtime_dir(runtime_dir: &Path) -> Result<Vec<EndpointProbe>,
 pub async fn probe_runtime_dirs(
     runtime_dirs: &[PathBuf],
 ) -> Result<Vec<EndpointProbe>, ControlError> {
-    #[cfg(unix)]
-    {
-        let mut endpoints = Vec::new();
-        for runtime_dir in runtime_dirs {
-            endpoints.extend(runtime_dir_endpoints(runtime_dir));
-        }
-        Ok(probe_endpoints(&endpoints).await)
-    }
-
-    #[cfg(not(unix))]
-    {
-        let _ = runtime_dirs;
-        Err(ControlError::Unsupported)
-    }
+    let endpoints = platform::runtime_dir_endpoints(runtime_dirs)?;
+    Ok(probe_endpoints(&endpoints).await)
 }
 
 /// Probe known endpoints in order.
@@ -412,70 +319,55 @@ pub async fn probe_endpoints(endpoints: &[ControlEndpoint]) -> Vec<EndpointProbe
 
 /// Probe one known endpoint.
 pub async fn probe_endpoint(endpoint: &ControlEndpoint) -> EndpointProbe {
-    #[cfg(unix)]
-    {
-        enum ProbeError {
-            Connect(ControlError),
-            Describe(ControlError),
-        }
-
-        let outcome = tokio::time::timeout(PROBE_TIMEOUT, async {
-            let mut client = Client::connect(endpoint)
-                .await
-                .map_err(ProbeError::Connect)?;
-            client.describe().await.map_err(ProbeError::Describe)
-        })
-        .await;
-        match outcome {
-            Err(_) => EndpointProbe {
-                endpoint: endpoint.clone(),
-                result: EndpointProbeResult::Unreachable("probe timed out".to_string()),
-            },
-            Ok(Ok(info)) => EndpointProbe {
-                endpoint: endpoint.clone(),
-                result: EndpointProbeResult::Session(Box::new(info)),
-            },
-            Ok(Err(ProbeError::Describe(ControlError::ProtocolMismatch { peer, ours }))) => {
-                EndpointProbe {
-                    endpoint: endpoint.clone(),
-                    result: EndpointProbeResult::ProtocolMismatch { peer, ours },
-                }
-            }
-            Ok(Err(ProbeError::Connect(ControlError::Io(err))))
-                if is_hard_connection_error(&err) || !endpoint_path_is_socket(endpoint) =>
-            {
-                EndpointProbe {
-                    endpoint: endpoint.clone(),
-                    result: EndpointProbeResult::Absent(absent_after_connect(endpoint, &err)),
-                }
-            }
-            Ok(Err(ProbeError::Describe(ControlError::Io(err))))
-                if is_hard_connection_error(&err) =>
-            {
-                EndpointProbe {
-                    endpoint: endpoint.clone(),
-                    result: EndpointProbeResult::Absent(format!("describe: {err}")),
-                }
-            }
-            Ok(Err(ProbeError::Describe(ControlError::Closed))) => EndpointProbe {
-                endpoint: endpoint.clone(),
-                result: EndpointProbeResult::Unreachable("closed before Describe".to_string()),
-            },
-            Ok(Err(ProbeError::Connect(err) | ProbeError::Describe(err))) => EndpointProbe {
-                endpoint: endpoint.clone(),
-                result: EndpointProbeResult::Unreachable(err.to_string()),
-            },
-        }
+    enum ProbeError {
+        Connect(ControlError),
+        Describe(ControlError),
     }
 
-    #[cfg(not(unix))]
-    {
-        EndpointProbe {
+    let outcome = tokio::time::timeout(PROBE_TIMEOUT, async {
+        let mut client = Client::connect(endpoint)
+            .await
+            .map_err(ProbeError::Connect)?;
+        client.describe().await.map_err(ProbeError::Describe)
+    })
+    .await;
+    match outcome {
+        Err(_) => EndpointProbe {
             endpoint: endpoint.clone(),
-            result: EndpointProbeResult::Unreachable(
-                "the control plane is not supported on this platform".to_string(),
-            ),
+            result: EndpointProbeResult::Unreachable("probe timed out".to_string()),
+        },
+        Ok(Ok(info)) => EndpointProbe {
+            endpoint: endpoint.clone(),
+            result: EndpointProbeResult::Session(Box::new(info)),
+        },
+        Ok(Err(ProbeError::Describe(ControlError::ProtocolMismatch { peer, ours }))) => {
+            EndpointProbe {
+                endpoint: endpoint.clone(),
+                result: EndpointProbeResult::ProtocolMismatch { peer, ours },
+            }
         }
+        Ok(Err(ProbeError::Connect(ControlError::Io(err))))
+            if is_hard_connection_error(&err) || !platform::endpoint_path_is_socket(endpoint) =>
+        {
+            EndpointProbe {
+                endpoint: endpoint.clone(),
+                result: EndpointProbeResult::Absent(absent_after_connect(endpoint, &err)),
+            }
+        }
+        Ok(Err(ProbeError::Describe(ControlError::Io(err)))) if is_hard_connection_error(&err) => {
+            EndpointProbe {
+                endpoint: endpoint.clone(),
+                result: EndpointProbeResult::Absent(format!("describe: {err}")),
+            }
+        }
+        Ok(Err(ProbeError::Describe(ControlError::Closed))) => EndpointProbe {
+            endpoint: endpoint.clone(),
+            result: EndpointProbeResult::Unreachable("closed before Describe".to_string()),
+        },
+        Ok(Err(ProbeError::Connect(err) | ProbeError::Describe(err))) => EndpointProbe {
+            endpoint: endpoint.clone(),
+            result: EndpointProbeResult::Unreachable(err.to_string()),
+        },
     }
 }
 
@@ -483,7 +375,6 @@ pub async fn probe_endpoint(endpoint: &ControlEndpoint) -> EndpointProbe {
 ///
 /// A socket or file left behind by a crashed session is removed once its ownership lock shows
 /// that no session owns it; see [`crate::server::prune_dead_socket`].
-#[cfg(unix)]
 fn absent_after_connect(endpoint: &ControlEndpoint, err: &std::io::Error) -> String {
     let reason = format!("connect: {err}");
     let ControlEndpoint::Unix(path) = endpoint else {
@@ -503,7 +394,6 @@ fn absent_after_connect(endpoint: &ControlEndpoint, err: &std::io::Error) -> Str
     }
 }
 
-#[cfg(unix)]
 fn is_hard_connection_error(err: &std::io::Error) -> bool {
     matches!(
         err.kind(),
@@ -511,47 +401,9 @@ fn is_hard_connection_error(err: &std::io::Error) -> bool {
     )
 }
 
-/// Whether the endpoint path is actually a socket file.
-///
-/// A path that exists but is not a socket — a leaked regular file, a directory — can never have a
-/// listener, so a failed connect there means the endpoint is absent, not that a live session is
-/// wedged. Platforms disagree on the errno for connecting to a non-socket (Linux reports
-/// `ECONNREFUSED`, which [`is_hard_connection_error`] already covers; macOS does not), so decide on
-/// the file type instead of the error. Misreading these as unreachable makes callers report
-/// "session busy" where they should report "no session".
-#[cfg(unix)]
-fn endpoint_path_is_socket(endpoint: &ControlEndpoint) -> bool {
-    use std::os::unix::fs::FileTypeExt as _;
-
-    match endpoint {
-        ControlEndpoint::Unix(path) => {
-            std::fs::metadata(path).is_ok_and(|metadata| metadata.file_type().is_socket())
-        }
-        ControlEndpoint::WindowsNamedPipe(_) => false,
-    }
-}
-
-#[cfg(unix)]
-fn runtime_dir_endpoints(runtime_dir: &Path) -> Vec<ControlEndpoint> {
-    let Ok(entries) = std::fs::read_dir(runtime_dir) else {
-        return Vec::new();
-    };
-    let mut endpoints = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if crate::endpoint::session_socket_hash(&path).is_some() {
-            endpoints.push(ControlEndpoint::Unix(path));
-        }
-    }
-    endpoints.sort();
-    endpoints
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(unix)]
-    use color_eyre::eyre;
     use similar_asserts::assert_eq;
     use std::path::PathBuf;
 
@@ -598,68 +450,5 @@ mod tests {
         assert_eq!(sessions.len(), 2);
         assert_eq!(sessions[0].1.name, "first");
         assert_eq!(sessions[1].1.name, "second");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn runtime_dir_endpoints_are_sorted() -> eyre::Result<()> {
-        let dir = tempfile::tempdir()?;
-        let first = format!("{:016x}.sock", 0xa);
-        let last = format!("{:016x}.sock", 0xf);
-        std::fs::write(dir.path().join(&last), b"")?;
-        std::fs::write(dir.path().join(&first), b"")?;
-        // Files not named after an endpoint hash, such as the proxy's socket, are never sessions.
-        std::fs::write(dir.path().join("proxy.sock"), b"")?;
-        std::fs::write(dir.path().join("ignore.txt"), b"")?;
-
-        let endpoints = runtime_dir_endpoints(dir.path());
-
-        assert_eq!(
-            endpoints,
-            vec![
-                ControlEndpoint::Unix(dir.path().join(first)),
-                ControlEndpoint::Unix(dir.path().join(last)),
-            ],
-        );
-        Ok(())
-    }
-
-    /// A leaked regular file in the runtime dir must probe as `Absent`, never `Unreachable`:
-    /// selectors treat unreachable endpoints as "possibly the target, but busy" and report
-    /// `session busy` instead of `no session`. Linux reaches this via `ECONNREFUSED`, macOS via a
-    /// different errno, so the classification is pinned here for every unix platform.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn probe_reports_a_leaked_non_socket_file_as_absent() -> eyre::Result<()> {
-        let dir = tempfile::tempdir()?;
-        let leaked = dir.path().join("dead.sock");
-        std::fs::write(&leaked, b"")?;
-
-        let probe = probe_endpoint(&ControlEndpoint::Unix(leaked)).await;
-
-        assert!(
-            matches!(probe.result, EndpointProbeResult::Absent(_)),
-            "a non-socket file must be absent, got {:?}",
-            probe.result
-        );
-        Ok(())
-    }
-
-    /// On platforms without a control transport, `connect` must fail with the typed
-    /// `Unsupported` error for every endpoint kind — clients map it to a clear message.
-    #[cfg(not(unix))]
-    #[tokio::test]
-    async fn connect_reports_unsupported_transport_off_unix() {
-        let pipe = ControlEndpoint::WindowsNamedPipe(r"\\.\pipe\micromux-test".to_string());
-        assert!(matches!(
-            Client::connect(&pipe).await,
-            Err(ControlError::Unsupported)
-        ));
-
-        let socket = ControlEndpoint::Unix(PathBuf::from("/never/bound.sock"));
-        assert!(matches!(
-            Client::connect(&socket).await,
-            Err(ControlError::Unsupported)
-        ));
     }
 }

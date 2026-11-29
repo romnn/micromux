@@ -878,7 +878,6 @@ mod tests {
 
     /// A `hash:` selector that is not an endpoint hash names no session, so it is never turned
     /// into a socket path, not even one of another live socket in the runtime directory.
-    #[cfg(unix)]
     #[tokio::test]
     async fn a_hash_selector_that_is_not_an_endpoint_hash_probes_nothing() -> eyre::Result<()> {
         let runtime_dir = tempfile::tempdir()?;

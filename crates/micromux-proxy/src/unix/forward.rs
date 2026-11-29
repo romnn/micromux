@@ -18,8 +18,8 @@ use hyper_util::rt::TokioIo;
 use tokio::net::TcpStream;
 use tokio_util::sync::CancellationToken;
 
-use crate::pages;
-use crate::server::Shared;
+use super::pages;
+use super::server::Shared;
 
 /// How long the proxy waits for a local upstream to accept a connection.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);

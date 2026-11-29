@@ -1,5 +1,4 @@
-//! The shared proxy from the CLI's side: the `micromux proxy` subcommand, and how a session finds
-//! the proxy, latches its port, and keeps its routes registered.
+//! The shared proxy on Unix, where it runs.
 
 use micromux::{CancellationToken, Micromux, Session};
 
@@ -7,14 +6,12 @@ use crate::Error;
 
 /// Keeps a session's routes registered for as long as it is held.
 pub(crate) struct RouteRegistration {
-    #[cfg(unix)]
     registrar: micromux_proxy::Registrar,
 }
 
 impl RouteRegistration {
     /// Reports the registration's status to the session's adapters, and keeps the registered
     /// routes in step with the session's route owners, until `shutdown` fires.
-    #[cfg(unix)]
     pub(crate) fn report_to(&self, session: micromux::SessionStatus, shutdown: CancellationToken) {
         follow_route_owners(&session, self.registrar.routes(), shutdown.clone());
 
@@ -43,19 +40,6 @@ impl RouteRegistration {
             }
         });
     }
-
-    /// Routes do not exist on platforms without a proxy.
-    #[cfg(not(unix))]
-    #[expect(
-        clippy::unused_self,
-        reason = "keeps one call shape with the Unix implementation"
-    )]
-    pub(crate) fn report_to(
-        &self,
-        _session: micromux::SessionStatus,
-        _shutdown: CancellationToken,
-    ) {
-    }
 }
 
 /// Finds or starts the proxy for a session with routes and latches the port it listens on, which
@@ -64,7 +48,6 @@ impl RouteRegistration {
 /// # Errors
 ///
 /// Returns an error when no acceptable proxy runs and none can be started.
-#[cfg(unix)]
 pub(crate) async fn latch_port(session: &mut Session) -> Result<(), Error> {
     if !session.has_routes() {
         return Ok(());
@@ -83,16 +66,6 @@ pub(crate) async fn latch_port(session: &mut Session) -> Result<(), Error> {
     Ok(())
 }
 
-/// Routes are rejected on platforms without a proxy, so there is nothing to latch.
-#[cfg(not(unix))]
-#[expect(
-    clippy::unused_async,
-    reason = "keeps one call shape with the Unix implementation"
-)]
-pub(crate) async fn latch_port(_session: &mut Session) -> Result<(), Error> {
-    Ok(())
-}
-
 /// Registers the session's routes before any service starts, and keeps them registered until
 /// `shutdown` fires or the returned value is dropped.
 ///
@@ -100,7 +73,6 @@ pub(crate) async fn latch_port(_session: &mut Session) -> Result<(), Error> {
 ///
 /// Returns an error when the proxy refuses the routes, such as when another live session already
 /// serves the same session domain.
-#[cfg(unix)]
 pub(crate) async fn register(
     mux: &Micromux,
     config_path: &std::path::Path,
@@ -138,7 +110,6 @@ pub(crate) async fn register(
 /// Forwards the session's routes to `routes` whenever they change, until `shutdown` fires.
 ///
 /// A config reload can move a route to another service, which the proxy's error pages name.
-#[cfg(unix)]
 fn follow_route_owners(
     session: &micromux::SessionStatus,
     routes: tokio::sync::watch::Sender<Vec<micromux_proxy::protocol::RouteTarget>>,
@@ -166,7 +137,6 @@ fn follow_route_owners(
 }
 
 /// The proxy's view of the session's routes.
-#[cfg(unix)]
 fn route_targets(routes: &[micromux::Route]) -> Vec<micromux_proxy::protocol::RouteTarget> {
     routes
         .iter()
@@ -180,23 +150,7 @@ fn route_targets(routes: &[micromux::Route]) -> Vec<micromux_proxy::protocol::Ro
         .collect()
 }
 
-/// Routes are rejected on platforms without a proxy, so there is nothing to register.
-#[cfg(not(unix))]
-#[expect(
-    clippy::unused_async,
-    reason = "keeps one call shape with the Unix implementation"
-)]
-pub(crate) async fn register(
-    _mux: &Micromux,
-    _config_path: &std::path::Path,
-    _working_dir: Option<&std::path::Path>,
-    _shutdown: &CancellationToken,
-) -> Result<Option<RouteRegistration>, Error> {
-    Ok(None)
-}
-
 /// Starts this same binary's `proxy` subcommand.
-#[cfg(unix)]
 fn launcher() -> Result<micromux_proxy::ProxyLauncher, Error> {
     Ok(micromux_proxy::ProxyLauncher::new(
         std::env::current_exe()?,
@@ -212,7 +166,6 @@ fn launcher() -> Result<micromux_proxy::ProxyLauncher, Error> {
 /// # Errors
 ///
 /// Returns [`Error::DiagnosticsEmitted`] after printing why the proxy cannot run.
-#[cfg(unix)]
 pub(crate) async fn run(
     port: u16,
     fallback_port: Option<u16>,
@@ -255,25 +208,8 @@ pub(crate) async fn run(
     })
 }
 
-/// The proxy is Unix only.
-#[cfg(not(unix))]
-#[expect(
-    clippy::unused_async,
-    reason = "keeps one call shape with the Unix implementation"
-)]
-pub(crate) async fn run(
-    _port: u16,
-    _fallback_port: Option<u16>,
-    _idle_timeout: std::time::Duration,
-) -> Result<(), Error> {
-    Err(Error::Message(
-        "the micromux proxy is not supported on this platform".to_string(),
-    ))
-}
-
 /// Stops the proxy on Ctrl-C or SIGTERM and ignores SIGHUP, so a closing terminal does not take
 /// down routes that other sessions rely on.
-#[cfg(unix)]
 fn spawn_signal_handler(shutdown: CancellationToken) {
     use tokio::signal::unix::{SignalKind, signal};
 
@@ -291,7 +227,7 @@ fn spawn_signal_handler(shutdown: CancellationToken) {
     });
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use std::sync::Arc;
     use std::time::Duration;

@@ -419,8 +419,7 @@ fn exec_replaces_the_micromux_process() -> eyre::Result<()> {
 
     // Every descriptor micromux opened closes on exec, so the command holds exactly what a shell
     // started directly with the same stdio holds.
-    #[cfg(target_os = "linux")]
-    {
+    if cfg!(target_os = "linux") {
         let list_descriptors = ["sh", "-c", "ls /proc/$$/fd"];
         let direct = Command::new(list_descriptors[0])
             .args(&list_descriptors[1..])

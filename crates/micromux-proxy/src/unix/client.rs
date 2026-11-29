@@ -12,8 +12,8 @@ use tokio::sync::watch;
 use tokio_util::codec::{Framed, LinesCodec};
 use tokio_util::sync::CancellationToken;
 
-use crate::listen::{self, PortPreference};
-use crate::paths::ProxyPaths;
+use super::listen::{self, PortPreference};
+use super::paths::ProxyPaths;
 use crate::protocol::{
     ClientMessage, LEASE_TIMEOUT, MAX_MESSAGE_BYTES, PING_INTERVAL, PORTS_PROTOCOL, ProxyMessage,
     Registration, RouteTarget,

@@ -10,9 +10,9 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio_util::codec::{Framed, LinesCodec};
 use tokio_util::sync::CancellationToken;
 
-use crate::listen::{self, Acquired, BindError, Bound, PortPreference};
-use crate::pages::{ListedSession, ProxyFacts};
-use crate::paths::ProxyPaths;
+use super::listen::{self, Acquired, BindError, Bound, PortPreference};
+use super::pages::{ListedSession, ProxyFacts};
+use super::paths::ProxyPaths;
 use crate::protocol::{
     ClientMessage, LEASE_TIMEOUT, MAX_MESSAGE_BYTES, PROTOCOL_VERSION, ProxyMessage,
     RegisteredSession, Registration, RouteTarget,
@@ -767,7 +767,7 @@ async fn accept_http(
             continue;
         }
         let stop = stop.clone();
-        let connection = crate::forward::serve_connection(stream, port, shared.clone());
+        let connection = super::forward::serve_connection(stream, port, shared.clone());
         tokio::spawn(async move {
             tokio::select! {
                 () = stop.cancelled() => {}

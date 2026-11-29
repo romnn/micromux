@@ -16,27 +16,25 @@ mod select;
 mod server;
 pub mod wait;
 
+cfg_select! {
+    unix => {
+        mod framing;
+
+        pub use endpoint::coordination_dir;
+        pub use server::{claim_project_at, hold_unclaimed_project_at};
+    }
+    _ => {}
+}
+
 use std::time::Duration;
 
-#[cfg(unix)]
-use futures::{SinkExt, StreamExt};
-#[cfg(unix)]
-use serde::Serialize;
-#[cfg(unix)]
-use serde::de::DeserializeOwned;
-#[cfg(unix)]
-use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_util::codec::LinesCodecError;
-#[cfg(unix)]
-use tokio_util::codec::{Framed, LinesCodec};
 
 pub use client::{
     Client, EndpointProbe, EndpointProbeResult, IdentifiedConnection, Subscription,
     answering_session_probes, connect_identified, probe_endpoint, probe_endpoints,
     probe_runtime_dir, probe_runtime_dirs, unique_answering_session_probes,
 };
-#[cfg(unix)]
-pub use endpoint::coordination_dir;
 pub use endpoint::{
     CanonicalConfigPath, ControlEndpoint, RuntimeDirStatus, coordination_dir_in, endpoint_for,
     endpoint_from_hash, endpoint_hash, runtime_dir, runtime_dir_in, runtime_dir_statuses,
@@ -61,8 +59,6 @@ pub use server::{
     SessionIdentity, UnclaimedProject, bind, bind_project, claim_project, endpoint_owner_lock_held,
     hold_unclaimed_project,
 };
-#[cfg(unix)]
-pub use server::{claim_project_at, hold_unclaimed_project_at};
 
 /// Maximum size of a single protocol frame. Oversized frames are rejected, not buffered, so a
 /// broken peer cannot pin memory.
@@ -131,59 +127,5 @@ impl From<LinesCodecError> for ControlError {
             LinesCodecError::MaxLineLengthExceeded => Self::FrameTooLarge,
             LinesCodecError::Io(err) => Self::Io(err),
         }
-    }
-}
-
-#[cfg(unix)]
-type Framing<T> = Framed<T, LinesCodec>;
-
-#[cfg(unix)]
-fn framed<T: AsyncRead + AsyncWrite>(io: T) -> Framing<T> {
-    Framed::new(io, LinesCodec::new_with_max_length(MAX_FRAME_BYTES))
-}
-
-#[cfg(unix)]
-async fn write_message<T, M>(framing: &mut Framing<T>, message: &M) -> Result<(), ControlError>
-where
-    T: AsyncRead + AsyncWrite + Unpin,
-    M: Serialize,
-{
-    let line = serde_json::to_string(message)?;
-    if line.len() > MAX_FRAME_BYTES {
-        return Err(ControlError::FrameTooLarge);
-    }
-    framing.send(line).await?;
-    Ok(())
-}
-
-#[cfg(unix)]
-async fn read_message<T, M>(framing: &mut Framing<T>) -> Result<Option<M>, ControlError>
-where
-    T: AsyncRead + AsyncWrite + Unpin,
-    M: DeserializeOwned,
-{
-    match framing.next().await {
-        Some(Ok(line)) => Ok(Some(serde_json::from_str(&line)?)),
-        Some(Err(err)) => Err(err.into()),
-        None => Ok(None),
-    }
-}
-
-#[cfg(all(test, unix))]
-mod tests {
-    use std::assert_matches;
-
-    use super::{ControlError, MAX_FRAME_BYTES, framed, write_message};
-
-    #[tokio::test]
-    async fn encode_rejects_a_frame_over_the_protocol_limit() {
-        let (stream, _peer) = tokio::io::duplex(64);
-        let mut conn = framed(stream);
-        let oversized = "x".repeat(MAX_FRAME_BYTES);
-
-        assert_matches!(
-            write_message(&mut conn, &oversized).await,
-            Err(ControlError::FrameTooLarge)
-        );
     }
 }

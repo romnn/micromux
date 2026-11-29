@@ -19,15 +19,13 @@ mod log_reads;
 use environment_files::EnvironmentFiles;
 
 use super::ControlServer;
-use crate::endpoint::{CanonicalConfigPath, ControlEndpoint, project_lock_path};
+use crate::endpoint::{CanonicalConfigPath, ControlEndpoint, coordination_dir, endpoint_hash};
+use crate::framing::{Framing, framed, read_message, write_message};
 use crate::protocol::{
     ErrorCode, PROTOCOL_VERSION, Request, Response, ServiceBrief, SessionInfo,
     supports_versioned_subscriptions,
 };
-use crate::{
-    ControlError, Framing, IDLE_TIMEOUT, REQUEST_TIMEOUT, SUBSCRIPTION_HEARTBEAT_INTERVAL, framed,
-    read_message, write_message,
-};
+use crate::{ControlError, IDLE_TIMEOUT, REQUEST_TIMEOUT, SUBSCRIPTION_HEARTBEAT_INTERVAL};
 
 /// Default number of recent log lines returned when a client does not specify `tail`.
 const DEFAULT_LOG_TAIL: usize = 200;
@@ -164,8 +162,17 @@ pub(super) fn claim_project(
     claim_project_at(&project_lock_path(config_path).map_err(ControlError::from)?)
 }
 
-/// Claims the project lock at `lock_path`.
-pub(super) fn claim_project_at(lock_path: &Path) -> Result<super::ProjectClaim, super::ClaimError> {
+fn project_lock_path(config_path: &CanonicalConfigPath) -> std::io::Result<PathBuf> {
+    Ok(coordination_dir()?.join(format!("{}.session.lock", endpoint_hash(config_path))))
+}
+
+/// Claims the owner lock at `lock_path` like [`claim_project`](crate::claim_project), for tests
+/// that keep their locks out of the user's coordination directory.
+///
+/// # Errors
+///
+/// Returns the same errors as [`claim_project`](crate::claim_project).
+pub fn claim_project_at(lock_path: &Path) -> Result<super::ProjectClaim, super::ClaimError> {
     use std::io::{Read as _, Seek as _, Write as _};
     use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 
@@ -233,11 +240,18 @@ pub(super) fn hold_unclaimed_project(
     hold_unclaimed_project_at(&project_lock_path(config_path)?)
 }
 
-/// Takes the owner lock at `lock_path` shared unless a session holds it.
+/// Takes a hold on the owner lock at `lock_path` like
+/// [`hold_unclaimed_project`](crate::hold_unclaimed_project), for tests that keep their locks out
+/// of the user's coordination directory.
 ///
+/// It takes the lock shared unless a session holds it.
 /// A missing lock file is created as a claim creates it, so a claim made while the hold lasts
 /// locks the same file and waits the hold out in [`try_lock_owner`].
-pub(super) fn hold_unclaimed_project_at(
+///
+/// # Errors
+///
+/// Returns the same errors as [`hold_unclaimed_project`](crate::hold_unclaimed_project).
+pub fn hold_unclaimed_project_at(
     lock_path: &Path,
 ) -> Result<Option<super::UnclaimedProject>, ControlError> {
     use std::os::unix::fs::OpenOptionsExt as _;
@@ -1673,6 +1687,7 @@ mod tests {
     };
     use similar_asserts::assert_eq;
 
+    use crate::framing::{framed, read_message, write_message};
     use crate::{
         CanonicalConfigPath, ControlEndpoint, ControlServer, ErrorCode, PROTOCOL_VERSION, Request,
         Response, ServiceBrief, SessionIdentity, SessionInfo,
@@ -2320,15 +2335,15 @@ mod tests {
             let server = Arc::clone(&server);
             let shutdown = shutdown.clone();
             async move {
-                stream_changes(&server, crate::framed(server_io), shutdown, policy).await;
+                stream_changes(&server, framed(server_io), shutdown, policy).await;
             }
         });
-        let mut client = crate::framed(client_io);
+        let mut client = framed(client_io);
 
-        crate::write_message(&mut client, &Request::Describe).await?;
+        write_message(&mut client, &Request::Describe).await?;
         let response = tokio::time::timeout(
             Duration::from_secs(1),
-            crate::read_message::<_, Response>(&mut client),
+            read_message::<_, Response>(&mut client),
         )
         .await??
         .ok_or_else(|| eyre::eyre!("subscription closed before its heartbeat"))?;
@@ -2343,7 +2358,7 @@ mod tests {
 
         let mut sent_frames = 0usize;
         for _ in 0..=MAX_UNSOLICITED_SUBSCRIPTION_FRAMES_PER_WINDOW {
-            match crate::write_message(&mut client, &Request::Describe).await {
+            match write_message(&mut client, &Request::Describe).await {
                 Ok(()) => sent_frames = sent_frames.saturating_add(1),
                 // The peer may observe the close while its first over-budget frame is in flight.
                 Err(_) if sent_frames >= MAX_UNSOLICITED_SUBSCRIPTION_FRAMES_PER_WINDOW => break,
@@ -2362,13 +2377,13 @@ mod tests {
             let server = Arc::clone(&server);
             let shutdown = shutdown.clone();
             async move {
-                stream_changes(&server, crate::framed(server_io), shutdown, legacy_policy).await;
+                stream_changes(&server, framed(server_io), shutdown, legacy_policy).await;
             }
         });
-        let mut legacy_client = crate::framed(client_io);
+        let mut legacy_client = framed(client_io);
         let legacy_response = tokio::time::timeout(
             Duration::from_secs(1),
-            crate::read_message::<_, Response>(&mut legacy_client),
+            read_message::<_, Response>(&mut legacy_client),
         )
         .await??
         .ok_or_else(|| eyre::eyre!("legacy subscription closed before its liveness write"))?;

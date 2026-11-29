@@ -11,11 +11,6 @@ use micromux_control::{
     SocketProbeDetail, SocketProbeDetails, probe_runtime_dirs, resolve_selector_with_statuses,
     runtime_dir_statuses, unique_answering_session_probes, usable_runtime_dirs,
 };
-#[cfg(all(test, unix))]
-use micromux_control::{
-    ProtocolVersion, SocketProbeStatus, probe_detail, resolve_selector_in_runtime_dirs,
-    session_config_path_is_under, session_matches_config_path,
-};
 use schemars::JsonSchema;
 use serde::Serialize;
 
@@ -281,39 +276,6 @@ impl Discovery {
     }
 }
 
-/// Resolve a selector against an explicit runtime directory (testable variant of [`resolve`]).
-///
-/// # Errors
-///
-/// See [`resolve`].
-#[cfg(all(test, unix))]
-pub(crate) async fn resolve_in(
-    runtime_dir: &Path,
-    cwd: &Path,
-    selector: Option<String>,
-) -> Result<Resolved, ToolError> {
-    let runtime_dirs = vec![runtime_dir.to_path_buf()];
-    let dir_statuses = vec![RuntimeDirStatus {
-        path: runtime_dir.to_path_buf(),
-        usable: true,
-        error: None,
-    }];
-    resolve_in_dirs(&runtime_dirs, &dir_statuses, cwd, selector).await
-}
-
-#[cfg(all(test, unix))]
-async fn resolve_in_dirs(
-    runtime_dirs: &[PathBuf],
-    dir_statuses: &[RuntimeDirStatus],
-    cwd: &Path,
-    selector: Option<String>,
-) -> Result<Resolved, ToolError> {
-    let selector = selector_with_environment_fallback(selector);
-    resolve_selector_in_runtime_dirs(runtime_dirs, dir_statuses, cwd, selector, None)
-        .await
-        .map_err(|error| map_select_error(cwd, error))
-}
-
 pub(crate) fn discovery_diagnostics(
     cwd: &Path,
     summary: String,
@@ -390,11 +352,44 @@ mod tests {
     use fs2::FileExt;
     use micromux::CancellationToken;
     use micromux_control::{
-        CanonicalConfigPath, ControlEndpoint, ControlServer, SessionIdentity, bind, endpoint_for,
-        endpoint_from_hash, endpoint_hash,
+        CanonicalConfigPath, ControlEndpoint, ControlServer, ProtocolVersion, SessionIdentity,
+        SocketProbeStatus, bind, endpoint_for, endpoint_from_hash, endpoint_hash, probe_detail,
+        resolve_selector_in_runtime_dirs, session_config_path_is_under,
+        session_matches_config_path,
     };
     use similar_asserts::assert_eq;
     use tokio::io::AsyncWriteExt;
+
+    /// Resolve a selector against an explicit runtime directory (testable variant of [`resolve`]).
+    ///
+    /// # Errors
+    ///
+    /// See [`resolve`].
+    async fn resolve_in(
+        runtime_dir: &Path,
+        cwd: &Path,
+        selector: Option<String>,
+    ) -> Result<Resolved, ToolError> {
+        let runtime_dirs = vec![runtime_dir.to_path_buf()];
+        let dir_statuses = vec![RuntimeDirStatus {
+            path: runtime_dir.to_path_buf(),
+            usable: true,
+            error: None,
+        }];
+        resolve_in_dirs(&runtime_dirs, &dir_statuses, cwd, selector).await
+    }
+
+    async fn resolve_in_dirs(
+        runtime_dirs: &[PathBuf],
+        dir_statuses: &[RuntimeDirStatus],
+        cwd: &Path,
+        selector: Option<String>,
+    ) -> Result<Resolved, ToolError> {
+        let selector = selector_with_environment_fallback(selector);
+        resolve_selector_in_runtime_dirs(runtime_dirs, dir_statuses, cwd, selector, None)
+            .await
+            .map_err(|error| map_select_error(cwd, error))
+    }
 
     struct Running {
         shutdown: CancellationToken,

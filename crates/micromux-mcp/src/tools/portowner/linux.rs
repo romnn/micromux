@@ -1,26 +1,14 @@
-#[cfg(target_os = "linux")]
+//! Finds a port's listener on Linux through `/proc`: the socket's inode in `/proc/net/tcp{,6}`,
+//! then the process holding a descriptor for it.
+
 use std::path::Path;
 
-pub(crate) struct PortOwner {
-    pub(crate) pid: u32,
-    pub(crate) command: String,
-}
-
-// MCP may inherit a project-controlled PATH, so attribution executes only known absolute
-// candidates.
-#[cfg(target_os = "macos")]
-const LSOF_PATHS: [&str; 4] = [
-    "/usr/sbin/lsof",
-    "/usr/bin/lsof",
-    "/opt/homebrew/bin/lsof",
-    "/usr/local/bin/lsof",
-];
+use super::PortOwner;
 
 /// Whether a `/proc/net/tcp{,6}` hex local address is loopback or unspecified (wildcard).
 ///
 /// The diagnostic connection probe targets `127.0.0.1`, so only a loopback or wildcard listener
 /// can actually be the holder; naming a listener bound to some other interface would be wrong.
-#[cfg(target_os = "linux")]
 fn is_loopback_or_unspecified(addr_hex: &str) -> bool {
     let upper = addr_hex.to_ascii_uppercase();
     match upper.len() {
@@ -37,7 +25,6 @@ fn is_loopback_or_unspecified(addr_hex: &str) -> bool {
     }
 }
 
-#[cfg(target_os = "linux")]
 fn listening_inode(line: &str, port: u16) -> Option<u64> {
     let fields = line.split_whitespace().collect::<Vec<_>>();
     if fields.get(3).copied()? != "0A" {
@@ -51,7 +38,6 @@ fn listening_inode(line: &str, port: u16) -> Option<u64> {
     (u16::from_str_radix(encoded_port, 16).ok()? == port).then(|| fields.get(9)?.parse().ok())?
 }
 
-#[cfg(target_os = "linux")]
 fn socket_inode(port: u16) -> Option<u64> {
     ["/proc/net/tcp", "/proc/net/tcp6"]
         .into_iter()
@@ -65,7 +51,6 @@ fn socket_inode(port: u16) -> Option<u64> {
         .next()
 }
 
-#[cfg(target_os = "linux")]
 fn command_for_pid(pid_dir: &Path) -> String {
     let command = std::fs::read(pid_dir.join("cmdline"))
         .ok()
@@ -85,7 +70,6 @@ fn command_for_pid(pid_dir: &Path) -> String {
     command.chars().take(120).collect()
 }
 
-#[cfg(target_os = "linux")]
 pub(crate) fn listening_owner(port: u16) -> Option<PortOwner> {
     let inode = socket_inode(port)?;
     let target = format!("socket:[{inode}]");
@@ -110,66 +94,7 @@ pub(crate) fn listening_owner(port: u16) -> Option<PortOwner> {
     None
 }
 
-#[cfg(target_os = "macos")]
-fn lsof_path() -> Option<&'static str> {
-    LSOF_PATHS
-        .into_iter()
-        .find(|candidate| std::path::Path::new(candidate).is_file())
-}
-
-#[cfg(target_os = "macos")]
-pub(crate) fn listening_owner(port: u16) -> Option<PortOwner> {
-    use std::process::Stdio;
-    use std::time::{Duration, Instant};
-
-    let mut child = micromux::child_process::command(lsof_path()?)
-        .args(["-nP", &format!("-iTCP:{port}"), "-sTCP:LISTEN", "-Fpc"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .stdout(Stdio::piped())
-        .spawn()
-        .ok()?;
-    let deadline = Instant::now() + Duration::from_millis(500);
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
-            // Reap on the error path too, or the lsof child lingers as a zombie.
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
-    }
-    let output = child.wait_with_output().ok()?;
-    let text = String::from_utf8_lossy(&output.stdout);
-    let pid = text
-        .lines()
-        .find_map(|line| line.strip_prefix('p'))?
-        .parse()
-        .ok()?;
-    let command = text
-        .lines()
-        .find_map(|line| line.strip_prefix('c'))
-        .unwrap_or("unknown command")
-        .chars()
-        .take(120)
-        .collect();
-    Some(PortOwner { pid, command })
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-pub(crate) fn listening_owner(_port: u16) -> Option<PortOwner> {
-    None
-}
-
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod tests {
     use super::{listening_inode, listening_owner};
     use similar_asserts::assert_eq;
@@ -204,19 +129,5 @@ mod tests {
         assert_eq!(owner.pid, std::process::id());
         assert_ne!(owner.command, "");
         Ok(())
-    }
-}
-
-#[cfg(all(test, target_os = "macos"))]
-mod macos_tests {
-    use super::LSOF_PATHS;
-    use similar_asserts::assert_eq;
-    use std::path::Path;
-
-    #[test]
-    fn lsof_candidates_are_absolute_and_prefer_the_system_location() {
-        assert!(LSOF_PATHS.iter().all(|path| Path::new(path).is_absolute()));
-        assert_eq!(LSOF_PATHS.first(), Some(&"/usr/sbin/lsof"));
-        assert!(LSOF_PATHS.contains(&"/opt/homebrew/bin/lsof"));
     }
 }

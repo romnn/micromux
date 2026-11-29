@@ -17,6 +17,17 @@ mod session_env;
 mod ui_settings;
 mod user_config;
 
+cfg_select! {
+    unix => {
+        mod unix;
+        use unix as platform;
+    }
+    windows => {
+        mod windows;
+        use windows as platform;
+    }
+}
+
 use clap::Parser;
 use codespan_reporting::diagnostic::Diagnostic;
 use micromux::{Printer as DiagnosticsPrinter, ToDiagnostics};
@@ -80,39 +91,8 @@ fn spawn_shutdown_handler(shutdown: micromux::CancellationToken) {
             let _ = tokio::signal::ctrl_c().await;
         };
 
-        #[cfg(unix)]
-        let terminate = async {
-            use tokio::signal::unix::{SignalKind, signal};
-            match signal(SignalKind::terminate()) {
-                Ok(mut sigterm) => {
-                    sigterm.recv().await;
-                }
-                Err(err) => {
-                    tracing::warn!(?err, "failed to install SIGTERM handler");
-                    std::future::pending::<()>().await;
-                }
-            }
-        };
-
-        #[cfg(not(unix))]
-        let terminate = std::future::pending::<()>();
-
-        #[cfg(unix)]
-        let hangup = async {
-            use tokio::signal::unix::{SignalKind, signal};
-            match signal(SignalKind::hangup()) {
-                Ok(mut sighup) => {
-                    sighup.recv().await;
-                }
-                Err(err) => {
-                    tracing::warn!(?err, "failed to install SIGHUP handler");
-                    std::future::pending::<()>().await;
-                }
-            }
-        };
-
-        #[cfg(not(unix))]
-        let hangup = std::future::pending::<()>();
+        let terminate = platform::terminated();
+        let hangup = platform::hung_up();
 
         tokio::select! {
             () = ctrl_c => {},
@@ -179,34 +159,6 @@ fn report_pending_cleanups(
         );
     }
 }
-
-#[cfg(unix)]
-fn raise_file_descriptor_limit() {
-    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
-
-    // A live run owns several PTY, cancellation, and log descriptors. macOS commonly starts at
-    // 256; its PTY readiness path uses kqueue, so raising the limit does not hit select's ceiling.
-    const TARGET: u64 = 4096;
-    let current = getrlimit(Resource::Nofile);
-    let desired = current
-        .maximum
-        .map_or(TARGET, |maximum| TARGET.min(maximum));
-    if current.current.is_none_or(|limit| limit >= desired) {
-        return;
-    }
-    if let Err(err) = setrlimit(
-        Resource::Nofile,
-        Rlimit {
-            current: Some(desired),
-            maximum: current.maximum,
-        },
-    ) {
-        eprintln!("warning: could not raise the open-file limit to {desired}: {err}");
-    }
-}
-
-#[cfg(not(unix))]
-fn raise_file_descriptor_limit() {}
 
 /// Derive an effective log level from the configured `--log` level and the `-v`/`-q` counts.
 ///
@@ -563,7 +515,7 @@ async fn run() -> Result<(), Error> {
     check_state_dir()?;
     // `exec` replaces this process, and the command it runs keeps the caller's open-file limit.
     if !matches!(options.command, Some(options::Command::Exec { .. })) {
-        raise_file_descriptor_limit();
+        platform::raise_file_descriptor_limit();
     }
 
     if let Some(command) = options.command.take() {

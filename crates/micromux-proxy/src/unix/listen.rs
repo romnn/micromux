@@ -59,17 +59,15 @@ pub enum BindError {
     },
 }
 
-#[cfg(target_os = "linux")]
 fn privileged_port_help() -> &'static str {
-    "Allow it once with `sudo sysctl -w net.ipv4.ip_unprivileged_port_start=80` (persist it in \
-     /etc/sysctl.d/), grant micromux the capability with `sudo setcap \
-     cap_net_bind_service=+ep \"$(command -v micromux)\"`, or set `proxy.fallback_port` (such \
-     as 8080) in micromux.yaml"
-}
-
-#[cfg(not(target_os = "linux"))]
-fn privileged_port_help() -> &'static str {
-    "Set `proxy.fallback_port` (such as 8080) in micromux.yaml"
+    if cfg!(target_os = "linux") {
+        "Allow it once with `sudo sysctl -w net.ipv4.ip_unprivileged_port_start=80` (persist it in \
+         /etc/sysctl.d/), grant micromux the capability with `sudo setcap \
+         cap_net_bind_service=+ep \"$(command -v micromux)\"`, or set `proxy.fallback_port` \
+         (such as 8080) in micromux.yaml"
+    } else {
+        "Set `proxy.fallback_port` (such as 8080) in micromux.yaml"
+    }
 }
 
 /// The listeners of one port.
