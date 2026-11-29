@@ -158,6 +158,9 @@ pub struct ServiceLog {
     /// front, since the text built from `lines` last took it: the newest line redrawn in place or
     /// dropped by the level filter, or every line when the log was read anew.
     pub changed_from: Option<u64>,
+    /// Whether the last read found none of the records read before still retained, such as after
+    /// a restart cleared the log, so what it read starts afresh.
+    pub restarted: bool,
 }
 
 impl Default for ServiceLog {
@@ -168,6 +171,7 @@ impl Default for ServiceLog {
             cursor: 0,
             format: None,
             changed_from: None,
+            restarted: false,
         }
     }
 }
@@ -226,13 +230,8 @@ impl ServiceLog {
                     self.changed(0);
                 }
             }
-            // Nothing read before is retained any more, such as after a restart cleared the log,
-            // so the log starts afresh.
-            Some(first) if self.cursor > 0 && first > self.cursor => {
-                self.lines.clear();
-                self.changed(0);
-            }
             Some(first) => {
+                self.restarted = self.cursor > 0 && first > self.cursor;
                 while self.lines.front().is_some_and(|cached| cached.seq < first) {
                     self.lines.pop_front();
                 }
@@ -356,9 +355,13 @@ impl ServicePane {
             key.id.seq >= first_kept && changed_from.is_none_or(|from| key.id.seq < from)
         };
         let last_kept = self.text.last_record_where(keep).map(|key| key.id.seq);
-        // The newest record redrawn in place starts where the one it replaces did.
+        // The newest record redrawn in place starts where the one it replaces did, and a log
+        // that starts afresh starts in the default style.
+        let restarted = std::mem::take(&mut self.log.restarted);
         let mut carry = if changed_from.is_some() {
             self.carry_before_last
+        } else if restarted {
+            Style::default()
         } else {
             self.carry_end
         };
@@ -465,11 +468,12 @@ impl State {
 
     /// The logs the log pane shows: every service's while they are shown, else the selected
     /// service's, or `None` without a service to show.
-    /// The pane is built for the selected service on the next frame after the selection moves,
-    /// so until then the selected service's logs are not shown either.
+    /// Logs whose text was not laid out yet, such as the selected service's right after the
+    /// selection moved or All Logs right after they were turned on or off, are not shown until
+    /// the next frame or [`crate::App::prepare_shown_log`] builds them.
     pub(crate) fn shown_log(&self) -> Option<ShownLog<'_>> {
         if let Some(all_logs) = &self.all_logs {
-            return Some(ShownLog {
+            return all_logs.log.is_laid_out().then_some(ShownLog {
                 service: None,
                 log: &all_logs.log,
             });
@@ -478,7 +482,7 @@ impl State {
         let pane = self
             .pane
             .as_ref()
-            .filter(|pane| pane.id == service.snapshot.id)?;
+            .filter(|pane| pane.id == service.snapshot.id && pane.text.is_laid_out())?;
         Some(ShownLog {
             service: Some(service),
             log: &pane.text,

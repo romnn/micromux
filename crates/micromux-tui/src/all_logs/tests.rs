@@ -604,15 +604,8 @@ fn editing_builds_the_same_text_as_building_it_whole_wrapped_or_not() {
             apply(&mut edited, "web", 1, logged.web);
             edited.render_text(&services, wrap, 12);
 
-            // After the first build, each step edits the text, except where api retains none of
-            // the lines it read, which reads as its log starting afresh: from its first retained
-            // record 5 on, as api read only up to record 4.
-            let restarts = logged.api_first_retained == 5;
-            assert_eq!(
-                edited.log.last_edit.is_some(),
-                step > 0 && !restarts,
-                "step {step}"
-            );
+            // After the first build, each step edits the text.
+            assert_eq!(edited.log.last_edit.is_some(), step > 0, "step {step}");
             let mut whole = AllLogs::new();
             whole.logs = edited.logs.clone();
             whole.render_text(&services, wrap, 12);
@@ -789,6 +782,31 @@ async fn a_search_finds_and_walks_the_matches_of_every_service() -> eyre::Result
     // Showing one service's logs again searches only those.
     press(&mut app, KeyCode::Char('A'));
     assert!(screen(&draw(&mut app)).contains("/needle 2 matches"));
+    Ok(())
+}
+
+/// A key pressed right after All Logs are turned off, before a frame is drawn, acts on the
+/// selected service's logs.
+#[tokio::test]
+async fn a_match_key_right_after_leaving_all_logs_walks_the_services_matches() -> eyre::Result<()> {
+    let mut app = all_logs_app()?;
+    set_lines(
+        &mut app,
+        0,
+        &[(1, 100, "api needle"), (2, 200, "api needle")],
+    )?;
+    set_lines(&mut app, 1, &[(1, 300, "web needle")])?;
+    search(&mut app, "needle");
+    draw(&mut app);
+
+    press(&mut app, KeyCode::Char('A'));
+    press(&mut app, KeyCode::Char('n'));
+
+    assert!(
+        screen(&draw(&mut app)).contains("/needle 2/2"),
+        "{}",
+        screen(&draw(&mut app))
+    );
     Ok(())
 }
 

@@ -1328,8 +1328,9 @@ impl App {
         self.log_view.scroll_by(rows, total, viewport);
     }
 
-    /// Builds the logs the log pane shows when the selection moved since the last frame, so a
-    /// key handled before the next frame acts on them.
+    /// Builds the logs the log pane shows when they are not built yet, such as right after the
+    /// selection moved or All Logs were turned on or off, so a key handled before the next frame
+    /// acts on them.
     ///
     /// They are laid out for the pane of the last frame; the next frame lays them out again if it
     /// changed.
