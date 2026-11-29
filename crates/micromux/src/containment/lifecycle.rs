@@ -134,33 +134,68 @@ impl PendingStart {
     /// the shim gave no report.
     /// A shim from before the lifecycle channel rejects [`FLAG`] and exits without one.
     pub(crate) fn wait(self) -> io::Result<StopHandle> {
-        let Self {
-            mut supervisor,
-            shim,
-        } = self;
-        // Drop the supervisor's copy of the shim's end, so the shim's exit can read as an end of
-        // file.
-        drop(shim);
+        let mut supervisor = self.into_supervisor();
+        let mut record = [0; RECORD_LEN];
+        supervisor.read_exact(&mut record).map_err(no_report)?;
+        started(record)?;
+        Ok(StopHandle(supervisor))
+    }
+
+    /// Waits for the spawned shim's report like [`Self::wait`], without blocking a thread and
+    /// without its timeout, which the caller bounds by dropping the future.
+    ///
+    /// Dropping the future closes the supervisor's end with it.
+    ///
+    /// # Errors
+    ///
+    /// The same as [`Self::wait`], but for the timeout.
+    pub(crate) async fn wait_async(self) -> io::Result<StopHandle> {
+        use tokio::io::AsyncReadExt as _;
+
+        let supervisor = self.into_supervisor();
+        // A nonblocking socket never waits out the read timeout set in `new`.
+        supervisor.set_nonblocking(true)?;
+        let mut supervisor = tokio::net::UnixStream::from_std(supervisor)?;
         let mut record = [0; RECORD_LEN];
         supervisor
             .read_exact(&mut record)
-            .map_err(|err| match err.kind() {
-                io::ErrorKind::UnexpectedEof => io::Error::other(NoReport::Ended),
-                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => {
-                    io::Error::new(io::ErrorKind::TimedOut, NoReport::TimedOut(REPORT_TIMEOUT))
-                }
-                _ => err,
-            })?;
-        let [tag, errno @ ..] = record;
-        match (tag, i32::from_ne_bytes(errno)) {
-            (STARTED, _) => Ok(StopHandle(supervisor)),
-            (FAILED, 0) => Err(io::Error::other(NoReport::Unexplained)),
-            (FAILED, errno) => Err(io::Error::from_raw_os_error(errno)),
-            _ => Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                NoReport::Malformed,
-            )),
+            .await
+            .map_err(no_report)?;
+        started(record)?;
+        Ok(StopHandle(supervisor.into_std()?))
+    }
+
+    /// The supervisor's end, once the supervisor's copy of the shim's end is dropped, so the
+    /// shim's exit can read as an end of file.
+    fn into_supervisor(self) -> UnixStream {
+        let Self { supervisor, shim } = self;
+        drop(shim);
+        supervisor
+    }
+}
+
+/// The error for a report that could not be read.
+fn no_report(err: io::Error) -> io::Error {
+    match err.kind() {
+        io::ErrorKind::UnexpectedEof => io::Error::other(NoReport::Ended),
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => {
+            io::Error::new(io::ErrorKind::TimedOut, NoReport::TimedOut(REPORT_TIMEOUT))
         }
+        _ => err,
+    }
+}
+
+/// Whether the shim's report `record` says that it started the command.
+fn started(record: [u8; RECORD_LEN]) -> io::Result<()> {
+    let [tag, errno @ ..] = record;
+    match (tag, i32::from_ne_bytes(errno)) {
+        (STARTED, _) => Ok(()),
+        (FAILED, 0) => Err(io::Error::other(NoReport::Unexplained)),
+        (FAILED, errno) => Err(io::Error::from_raw_os_error(errno)),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            NoReport::Malformed,
+        )),
     }
 }
 
@@ -312,6 +347,31 @@ mod tests {
         let error = start.wait().err().ok_or_eyre("the start succeeded")?;
         assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
         assert_eq!(error.raw_os_error(), Some(nix::libc::ENOENT));
+        Ok(())
+    }
+
+    /// The asynchronous wait reads the same reports as the blocking one: a failed start with its
+    /// errno, and a start whose handle then asks the shim to stop.
+    #[tokio::test]
+    async fn the_async_wait_reads_the_same_reports() -> eyre::Result<()> {
+        let (failed, failed_shim) = channel()?;
+        failed_shim.report_failure(Some(&std::io::Error::from_raw_os_error(nix::libc::ENOENT)));
+        let error = failed
+            .wait_async()
+            .await
+            .err()
+            .ok_or_eyre("the start succeeded")?;
+
+        let (started, started_shim) = channel()?;
+        started_shim.report_started();
+        let stop = started.wait_async().await?;
+        stop.request_stop();
+
+        assert_eq!(error.raw_os_error(), Some(nix::libc::ENOENT));
+        assert!(
+            started_shim.stop_requested(),
+            "the stop request was not read"
+        );
         Ok(())
     }
 

@@ -27,6 +27,10 @@ impl PendingStart {
     pub(crate) fn wait(self) -> io::Result<StopHandle> {
         match self {}
     }
+
+    pub(crate) fn wait_async(self) -> std::future::Ready<io::Result<StopHandle>> {
+        match self {}
+    }
 }
 
 /// A started launch's stop handle, which no launch here has.

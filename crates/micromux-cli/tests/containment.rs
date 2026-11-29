@@ -807,6 +807,28 @@ impl CleanupState {
     }
 }
 
+/// Runs `ctl ls` in the session of `directory` until it shows the run of `service` as exited.
+fn wait_for_exited(directory: &Path, service: &str, timeout: Duration) -> eyre::Result<()> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let output = common::micromux(directory)
+            .args(["ctl", "ls"])
+            .current_dir(directory)
+            .output()?;
+        let listing = String::from_utf8(output.stdout)?;
+        if listing.lines().any(|line| {
+            line.split_whitespace().next() == Some(service) && line.contains(" execution=Exited ")
+        }) {
+            return Ok(());
+        }
+        eyre::ensure!(
+            Instant::now() < deadline,
+            "{service} never exited: {listing}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 /// Waits until `path` holds at least `lines` lines, and returns its contents.
 fn read_lines(path: &Path, lines: usize, timeout: Duration) -> eyre::Result<String> {
     let deadline = Instant::now() + timeout;
@@ -974,10 +996,9 @@ fn a_stopped_services_cleanup_runs_once_by_the_live_supervisor() -> eyre::Result
         1,
         Duration::from_secs(60),
     );
-    // The supervisor runs its cleanup only after it reaped the shim, which runs one before it
-    // exits if it took the stop for a death, so once the log has the supervisor's footer every
-    // cleanup has ended.
-    let footer = read_lines(&state.log("svc"), 2, Duration::from_secs(60));
+    // The run reads as exited only once the supervisor's cleanup ended, which starts after the
+    // shim exited, so by then a cleanup the shim ran has ended as well.
+    let exited = wait_for_exited(directory.path(), "svc", Duration::from_secs(60));
     let cleanups = std::fs::read_to_string(directory.path().join("cleanups"));
     let log = std::fs::read_to_string(state.log("svc"));
     supervisor.kill()?;
@@ -985,7 +1006,7 @@ fn a_stopped_services_cleanup_runs_once_by_the_live_supervisor() -> eyre::Result
 
     assert!(disabled.success());
     cleaned?;
-    footer?;
+    exited?;
     assert_eq!(cleanups?, "cleaned\n");
     // The supervisor's log names the run the cleanup followed, which the shim cannot.
     let log = log?;

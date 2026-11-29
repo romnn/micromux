@@ -60,6 +60,8 @@
 //! probe detached before it ended.
 //! Where the process table cannot be read, as in a PID namespace whose `/proc` is the host's, the
 //! shim's stop reaches only its own process group.
+//! Its forced step then kills the shim's whole group, the shim included, so a cleanup after it
+//! does not run.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -1257,7 +1259,8 @@ mod shim {
         if reap(child, ended) {
             signal(Signal::SIGKILL, ended);
         }
-        // What the SIGKILL leaves to reap, the shim reaps before it exits.
+        // A shim that signalled only its command, or whose group kill failed, reaps what it can
+        // before it exits.
         for _ in 0..100 {
             if !reap(child, ended) {
                 return;

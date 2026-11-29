@@ -137,8 +137,8 @@ pub(crate) fn descendants(root: ProcessStamp) -> Vec<Descendant> {
 /// member lives). A single breadth-first traversal from that union then adds their
 /// live descendants — a group-recovered worker's own children count even when they
 /// moved to yet another group. Dead seeds are dropped; the result includes the roots
-/// and is deduplicated by pid. Each process found carries the group that same read saw
-/// it in.
+/// and is deduplicated by pid. Each process the read found carries the group it saw the
+/// process in; a seed carries none.
 ///
 /// Group membership shares `killpg`'s staleness risk: if an entire recorded group died
 /// and its id was recycled for an unrelated group, the members matched here are
@@ -151,7 +151,6 @@ pub(crate) fn expand_survivors(seeds: &[ProcessStamp], groups: &HashSet<u32>) ->
     let own_pid = std::process::id();
     let mut children_by_parent: HashMap<u32, Vec<Descendant>> = HashMap::new();
     let mut group_members: Vec<Descendant> = Vec::new();
-    let mut seed_groups: HashMap<u32, Option<u32>> = HashMap::new();
     for record in live_processes() {
         // Never signal the supervisor itself, however stale the group data is.
         if record.pid == own_pid {
@@ -164,9 +163,6 @@ pub(crate) fn expand_survivors(seeds: &[ProcessStamp], groups: &HashSet<u32>) ->
             },
             process_group: record.process_group,
         };
-        if seeds.contains(&found.stamp) {
-            seed_groups.insert(record.pid, record.process_group);
-        }
         children_by_parent
             .entry(record.parent)
             .or_default()
@@ -191,7 +187,7 @@ pub(crate) fn expand_survivors(seeds: &[ProcessStamp], groups: &HashSet<u32>) ->
         if visited.insert(seed.pid) {
             result.push(Descendant {
                 stamp: seed,
-                process_group: seed_groups.get(&seed.pid).copied().flatten(),
+                process_group: None,
             });
             frontier.push_back(seed.pid);
         }
@@ -784,10 +780,10 @@ mod tests {
         let root = child.id();
         let root_stamp = stamp(root).ok_or_eyre("expected a root stamp")?;
 
-        let escaped = wait_for_escaped_descendants(root_stamp, 1)
+        let escaped_found = wait_for_escaped_descendants(root_stamp, 1)
             .into_iter()
-            .find(|descendant| descendant.process_group != Some(root))
-            .map(|descendant| descendant.stamp);
+            .find(|descendant| descendant.process_group != Some(root));
+        let escaped = escaped_found.map(|descendant| descendant.stamp);
         let stamps = |found: Vec<super::Descendant>| {
             found
                 .into_iter()
@@ -795,12 +791,19 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let seed_found = expand_survivors(&[root_stamp], &HashSet::new());
-        let root_group = seed_found
+        let group_found = expand_survivors(&[], &HashSet::from([root]));
+        // The groups the expansion read for the escaped sleep, found by walking down from the
+        // seed, and for the shell, found as a member of its group.
+        let escaped_group = seed_found
+            .iter()
+            .find(|found| escaped.is_some_and(|escaped| found.stamp == escaped))
+            .map(|found| found.process_group);
+        let member_group = group_found
             .iter()
             .find(|found| found.stamp == root_stamp)
-            .and_then(|found| found.process_group);
+            .map(|found| found.process_group);
         let from_seed = stamps(seed_found);
-        let from_group = stamps(expand_survivors(&[], &HashSet::from([root])));
+        let from_group = stamps(group_found);
 
         // Kill the fixture before asserting so a failing run does not leak processes;
         // the escaped sleep is outside the root's group, so it is killed by stamp.
@@ -838,9 +841,11 @@ mod tests {
             after_death.is_empty(),
             "a dead seed with no groups must expand to nothing, found {after_death:?}"
         );
-        // The seed carries the group the same read saw it in, which still reaches its group's
-        // members once it is gone.
-        assert_eq!(root_group, Some(root));
+        // Each process the expansion found carries the group the same read saw it in, which the
+        // forced pass scans once its forker is gone.
+        let escaped_found = escaped_found.ok_or_eyre("the sleep never left the shell's group")?;
+        assert_eq!(escaped_group, Some(escaped_found.process_group));
+        assert_eq!(member_group, Some(Some(root)));
         Ok(())
     }
 

@@ -1040,13 +1040,8 @@ async fn run(
     // after; a shim that could not start it fails the attempt as a failed spawn would.
     // The wait for that report ends at the deadline or the cancellation, as the probe does.
     if let Some(pending_start) = pending_start {
-        let report = async {
-            tokio::task::spawn_blocking(move || pending_start.wait())
-                .await
-                .unwrap_or_else(|err| Err(std::io::Error::other(err)))
-        };
         match until_interrupted(
-            report,
+            pending_start.wait_async(),
             deadline.as_mut(),
             &params.shutdown,
             &params.terminate,

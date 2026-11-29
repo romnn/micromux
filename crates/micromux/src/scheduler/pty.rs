@@ -2581,7 +2581,7 @@ fn spawn_termination_task_with_timing(args: TerminationTaskArgs, timing: Termina
                     // verification tail; after escalation the retained set is empty and
                     // this reap contributes nothing further.
                     // A contained run's shim stops its processes itself once it read the stop
-                    // request, and exits only after that stop ended.
+                    // request, so the supervisor sweeps nothing after it.
                     #[cfg(unix)]
                     if termination_started && target.shim.is_none() {
                         drop(pty_shutdown.take());
