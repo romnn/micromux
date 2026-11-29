@@ -4,6 +4,8 @@
 
 - **`follow_logs` and `follow_all_logs` page through a long backlog instead of failing with
   `LimitExceeded`.**
+- **MCP tools reject arguments they do not declare instead of silently ignoring them.** The
+  error names the unknown arguments and lists the accepted ones.
 - **Linux release binaries use mimalloc, so long-running sessions keep far less memory.**
 - **Every micromux process runs four async worker threads instead of one per CPU.**
 
