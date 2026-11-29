@@ -327,7 +327,7 @@ fn stamp_impl(pid: u32) -> Option<ProcessStamp> {
 /// Returns `None` when the process is gone, is a zombie, or denies inspection —
 /// `proc_pidinfo` is uid-gated, so processes owned by another user are invisible.
 #[cfg(target_os = "macos")]
-fn bsdinfo(pid: i32) -> Option<nix::libc::proc_bsdinfo> {
+pub(crate) fn bsdinfo(pid: i32) -> Option<nix::libc::proc_bsdinfo> {
     use nix::libc;
     use std::mem::MaybeUninit;
 

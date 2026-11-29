@@ -40,21 +40,19 @@ pub(super) fn spawn(
         .stdin(Stdio::from(tty.try_clone()?))
         .stdout(Stdio::from(tty.try_clone()?))
         .stderr(Stdio::from(tty));
-    // Found before the fork, where reading a directory may allocate.
-    let fd_end = fd_sweep_end();
     #[expect(
         unsafe_code,
         reason = "`lead_session` makes only async-signal-safe calls and allocates nothing, as \
                   code between fork and exec must"
     )]
     unsafe {
-        command.pre_exec(move || lead_session(fd_end));
+        command.pre_exec(lead_session);
     }
     command.spawn()
 }
 
 /// The child's side of [`spawn`], between `fork` and `exec`.
-fn lead_session(fd_end: libc::c_int) -> io::Result<()> {
+fn lead_session() -> io::Result<()> {
     // The signals the supervisor handles itself are back to their defaults in the service, and
     // none is blocked.
     for signal in [
@@ -86,72 +84,102 @@ fn lead_session(fd_end: libc::c_int) -> io::Result<()> {
     // Fd 0 as such, since `io::stdin()` sets up a buffer on first use.
     rustix::process::ioctl_tiocsctty(rustix::stdio::stdin())?;
 
-    mark_inherited_fds_cloexec(fd_end);
+    mark_inherited_fds_cloexec()
+}
+
+/// Marks every fd from 3 up close-on-exec, so descriptors the supervisor inherited without the
+/// flag do not leak into the service.
+///
+/// It works from the child's own fd table, which holds exactly the fds the service would get,
+/// whatever the fd limit or another thread opened since.
+/// Marking rather than closing keeps the pipe through which std reports a failed `exec`, which is
+/// close-on-exec already.
+#[cfg(target_os = "linux")]
+fn mark_inherited_fds_cloexec() -> io::Result<()> {
+    #[expect(
+        unsafe_code,
+        reason = "`close_range` takes plain integers, and with `CLOSE_RANGE_CLOEXEC` it only \
+                  sets fd flags"
+    )]
+    let marked = unsafe {
+        libc::syscall(
+            libc::SYS_close_range,
+            3,
+            libc::c_uint::MAX,
+            libc::CLOSE_RANGE_CLOEXEC,
+        )
+    };
+    if marked == 0 {
+        return Ok(());
+    }
+    match io::Error::last_os_error().raw_os_error() {
+        // Kernels before 5.11 lack `close_range` or its `CLOSE_RANGE_CLOEXEC` flag.
+        Some(libc::ENOSYS | libc::EINVAL) => mark_listed_fds_cloexec(),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+/// Marks the fds from 3 up that `/proc/self/fd` lists close-on-exec, reading the directory into
+/// a buffer on the stack.
+#[cfg(target_os = "linux")]
+fn mark_listed_fds_cloexec() -> io::Result<()> {
+    let dir = rustix::fs::open(
+        c"/proc/self/fd",
+        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )?;
+    let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); 1024];
+    let mut entries = rustix::fs::RawDir::new(&dir, &mut buf);
+    while let Some(entry) = entries.next() {
+        // `.` and `..` are no fds and parse to none.
+        if let Some(fd) = parse_fd(entry?.file_name().to_bytes())
+            && fd >= 3
+        {
+            set_cloexec(fd)?;
+        }
+    }
     Ok(())
 }
 
-/// Marks every fd from 3 up to `fd_end` close-on-exec, so descriptors the supervisor inherited
-/// without the flag do not leak into the service.
-///
-/// Marking rather than closing keeps the pipe through which std reports a failed `exec`, which is
-/// close-on-exec already.
-fn mark_inherited_fds_cloexec(fd_end: libc::c_int) {
-    #[cfg(target_os = "linux")]
-    {
-        #[expect(
-            unsafe_code,
-            reason = "`close_range` takes plain integers, and with `CLOSE_RANGE_CLOEXEC` it only \
-                      sets fd flags"
-        )]
-        let marked = unsafe {
-            libc::syscall(
-                libc::SYS_close_range,
-                3,
-                libc::c_uint::MAX,
-                libc::CLOSE_RANGE_CLOEXEC,
-            )
-        };
-        if marked == 0 {
-            return;
-        }
+/// The fd a `/proc/self/fd` entry names, parsed without allocating.
+#[cfg(target_os = "linux")]
+fn parse_fd(name: &[u8]) -> Option<libc::c_int> {
+    if name.is_empty() {
+        return None;
     }
-    // Kernels without `close_range`, and other Unixes, take one call per possible fd.
-    for fd in 3..fd_end {
-        #[expect(
-            unsafe_code,
-            reason = "`fcntl` on an fd that is not open fails with `EBADF` and changes nothing"
-        )]
-        unsafe {
-            libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
-        }
-    }
+    name.iter().try_fold(0 as libc::c_int, |fd, &digit| {
+        let digit = libc::c_int::from(digit.checked_sub(b'0').filter(|digit| *digit <= 9)?);
+        fd.checked_mul(10)?.checked_add(digit)
+    })
 }
 
-/// One past the highest fd there may be to mark: the fd limit, or one past the highest fd the
-/// supervisor has open when that is higher.
-///
-/// Fds opened before the limit was lowered stay open above it.
-/// Below it, the sweep also covers fds another thread opens after this count and before it sets
-/// their close-on-exec flag, as `openpty` leaves a new PTY.
-fn fd_sweep_end() -> libc::c_int {
-    let limit = nix::unistd::sysconf(nix::unistd::SysconfVar::OPEN_MAX)
-        .ok()
-        .flatten()
-        .and_then(|limit| libc::c_int::try_from(limit).ok())
-        .unwrap_or(libc::c_int::MAX);
-    let highest_open = std::fs::read_dir("/dev/fd").ok().and_then(|entries| {
-        entries
-            .filter_map(|entry| {
-                entry
-                    .ok()?
-                    .file_name()
-                    .to_str()?
-                    .parse::<libc::c_int>()
-                    .ok()
-            })
-            .max()
-    });
-    highest_open.map_or(limit, |fd| limit.max(fd.saturating_add(1)))
+#[cfg(target_os = "macos")]
+fn mark_inherited_fds_cloexec() -> io::Result<()> {
+    // The kernel reports how many entries the process's fd table holds, open or not.
+    let info = crate::process_tree::bsdinfo(rustix::process::getpid().as_raw_nonzero().get())
+        .ok_or_else(|| io::Error::other("cannot read the size of the fd table"))?;
+    let entries = libc::c_int::try_from(info.pbi_nfiles).unwrap_or(libc::c_int::MAX);
+    for fd in 3..entries {
+        match set_cloexec(fd) {
+            Err(err) if err.raw_os_error() == Some(libc::EBADF) => {}
+            result => result?,
+        }
+    }
+    Ok(())
+}
+
+/// Sets the close-on-exec flag of `fd`.
+fn set_cloexec(fd: libc::c_int) -> io::Result<()> {
+    #[expect(
+        unsafe_code,
+        reason = "`fcntl` takes a plain fd number, and on one that is not open it fails with \
+                  `EBADF`"
+    )]
+    let result = unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+    if result == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -216,6 +244,19 @@ mod tests {
         assert!(status.success(), "{output}");
         let lines = output.lines().map(str::trim).collect::<Vec<_>>();
         assert_eq!(lines, ["controlling", "clean"]);
+        Ok(())
+    }
+
+    /// Without `close_range`, the fds `/proc/self/fd` lists are marked close-on-exec, from 3 up.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn listed_fds_are_marked_cloexec_from_3_up() -> eyre::Result<()> {
+        let fd = rustix::io::fcntl_dupfd_cloexec(std::fs::File::open("/dev/null")?, 200)?;
+        rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::empty())?;
+
+        super::mark_listed_fds_cloexec()?;
+
+        assert_eq!(rustix::io::fcntl_getfd(&fd)?, rustix::io::FdFlags::CLOEXEC);
         Ok(())
     }
 
