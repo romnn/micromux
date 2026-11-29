@@ -324,7 +324,10 @@ impl ServicePane {
     /// `wrap_width` columns.
     fn render(&mut self, wrap: bool, wrap_width: u16) {
         let changed_from = self.log.changed_from.take();
-        if !self.text.is_laid_out() || changed_from == Some(0) {
+        // A log that starts afresh keeps none of the text, so building it anew parses only the
+        // new lines, from the default style.
+        let restarted = std::mem::take(&mut self.log.restarted);
+        if !self.text.is_laid_out() || changed_from == Some(0) || restarted {
             self.rebuild(wrap, wrap_width);
             return;
         }
@@ -355,13 +358,9 @@ impl ServicePane {
             key.id.seq >= first_kept && changed_from.is_none_or(|from| key.id.seq < from)
         };
         let last_kept = self.text.last_record_where(keep).map(|key| key.id.seq);
-        // The newest record redrawn in place starts where the one it replaces did, and a log
-        // that starts afresh starts in the default style.
-        let restarted = std::mem::take(&mut self.log.restarted);
+        // The newest record redrawn in place starts where the one it replaces did.
         let mut carry = if changed_from.is_some() {
             self.carry_before_last
-        } else if restarted {
-            Style::default()
         } else {
             self.carry_end
         };
