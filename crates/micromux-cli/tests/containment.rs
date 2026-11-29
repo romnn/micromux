@@ -107,21 +107,27 @@ fn sigkilled_supervisor_takes_service_trees_with_it() -> eyre::Result<()> {
     // `perl` stands in for `setsid(1)`, which stock macOS lacks.
     std::fs::write(
         directory.path().join("tree.sh"),
-        r#"detach() {
-    perl -MPOSIX -e 'POSIX::setsid(); open(my $f, ">", $ARGV[0]); print $f $$; close $f; exec "sleep", "300"' "$1"
-}
-detach detached.pid &
-sh -c 'echo $$ > grouped.pid; exec sleep 300' &
-if [ "$(uname)" = Linux ]; then
-    (detach orphan.pid &)
-fi
-echo $$ > leader.pid
-wait
-"#,
+        indoc::indoc! {r#"
+            detach() {
+                perl -MPOSIX -e 'POSIX::setsid(); open(my $f, ">", $ARGV[0]); print $f $$; close $f; exec "sleep", "300"' "$1"
+            }
+            detach detached.pid &
+            sh -c 'echo $$ > grouped.pid; exec sleep 300' &
+            if [ "$(uname)" = Linux ]; then
+                (detach orphan.pid &)
+            fi
+            echo $$ > leader.pid
+            wait
+        "#},
     )?;
     std::fs::write(
         directory.path().join("micromux.yaml"),
-        "version: 1\nservices:\n  tree:\n    command: [\"sh\", \"./tree.sh\"]\n",
+        indoc::indoc! {"
+            version: 1
+            services:
+              tree:
+                command: [\"sh\", \"./tree.sh\"]
+        "},
     )?;
     let mut names = vec!["detached.pid", "grouped.pid", "leader.pid"];
     if cfg!(target_os = "linux") {
@@ -162,7 +168,12 @@ fn services_restart_after_the_binary_is_removed() -> eyre::Result<()> {
     std::fs::copy(MICROMUX, &binary)?;
     std::fs::write(
         directory.path().join("micromux.yaml"),
-        "version: 1\nservices:\n  svc:\n    command: [\"sh\", \"-c\", \"echo $$ > svc.pid; exec sleep 300\"]\n",
+        indoc::indoc! {"
+            version: 1
+            services:
+              svc:
+                command: [\"sh\", \"-c\", \"echo $$ > svc.pid; exec sleep 300\"]
+        "},
     )?;
     let mut supervisor = serve(&binary, directory.path())?;
     let first = read_pids(directory.path(), &["svc.pid"], &mut supervisor)?;
@@ -302,7 +313,13 @@ fn a_service_the_shim_cannot_exec_fails_to_start() -> eyre::Result<()> {
 
     let directory = tempfile::tempdir()?;
     let script = directory.path().join("script.sh");
-    std::fs::write(&script, "#!/nonexistent/interpreter\necho started\n")?;
+    std::fs::write(
+        &script,
+        indoc::indoc! {r"
+        #!/nonexistent/interpreter
+        echo started
+    "},
+    )?;
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
     std::fs::write(
         directory.path().join("micromux.yaml"),
@@ -636,14 +653,22 @@ fn sigkilled_supervisor_hangs_up_hup_services_once() -> eyre::Result<()> {
     let directory = tempfile::tempdir()?;
     std::fs::write(
         directory.path().join("hup.sh"),
-        r"trap 'echo hup >> hangups; exit 0' HUP
-echo $$ > svc.pid
-while :; do sleep 0.05; done
-",
+        indoc::indoc! {r"
+            trap 'echo hup >> hangups; exit 0' HUP
+            echo $$ > svc.pid
+            while :; do sleep 0.05; done
+        "},
     )?;
     std::fs::write(
         directory.path().join("micromux.yaml"),
-        "version: 1\nservices:\n  svc:\n    command: [\"sh\", \"./hup.sh\"]\n    stop_signal: SIGHUP\n    stop_grace_period: 60s\n",
+        indoc::indoc! {"
+            version: 1
+            services:
+              svc:
+                command: [\"sh\", \"./hup.sh\"]
+                stop_signal: SIGHUP
+                stop_grace_period: 60s
+        "},
     )?;
     let mut supervisor = serve(Path::new(MICROMUX), directory.path())?;
     let pids = read_pids(directory.path(), &["svc.pid"], &mut supervisor)?;
@@ -721,9 +746,10 @@ fn shim_spares_a_process_group_it_does_not_lead() -> eyre::Result<()> {
     let started = Command::new("sh")
         .args([
             "-c",
-            r#""$0" __shim --supervisor-pid $$ --grace-ms 200 &
-echo $! > shim.pid
-while [ ! -s command.pid ]; do sleep 0.02; done"#,
+            indoc::indoc! {r#"
+                "$0" __shim --supervisor-pid $$ --grace-ms 200 &
+                echo $! > shim.pid
+                while [ ! -s command.pid ]; do sleep 0.02; done"#},
             MICROMUX,
         ])
         .env("MICROMUX_SHIM_ARG_0", "sh")
@@ -807,28 +833,6 @@ impl CleanupState {
     }
 }
 
-/// Runs `ctl ls` in the session of `directory` until it shows the run of `service` as exited.
-fn wait_for_exited(directory: &Path, service: &str, timeout: Duration) -> eyre::Result<()> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        let output = common::micromux(directory)
-            .args(["ctl", "ls"])
-            .current_dir(directory)
-            .output()?;
-        let listing = String::from_utf8(output.stdout)?;
-        if listing.lines().any(|line| {
-            line.split_whitespace().next() == Some(service) && line.contains(" execution=Exited ")
-        }) {
-            return Ok(());
-        }
-        eyre::ensure!(
-            Instant::now() < deadline,
-            "{service} never exited: {listing}"
-        );
-        std::thread::sleep(Duration::from_millis(100));
-    }
-}
-
 /// Waits until `path` holds at least `lines` lines, and returns its contents.
 fn read_lines(path: &Path, lines: usize, timeout: Duration) -> eyre::Result<String> {
     let deadline = Instant::now() + timeout;
@@ -857,16 +861,17 @@ fn sigkilled_supervisor_runs_the_cleanup_exactly_once() -> eyre::Result<()> {
     std::fs::create_dir(&work)?;
     std::fs::write(
         directory.path().join("micromux.yaml"),
-        r#"version: 1
-services:
-  svc:
-    command: ["sh", "-c", "echo $$ > svc.pid; exec sleep 300"]
-    working_dir: work
-    environment:
-      CLEANUP_MARKER: from-service
-    cleanup:
-      command: ["sh", "-c", "echo $$CLEANUP_MARKER >> cleanups"]
-"#,
+        indoc::indoc! {r#"
+            version: 1
+            services:
+              svc:
+                command: ["sh", "-c", "echo $$ > svc.pid; exec sleep 300"]
+                working_dir: work
+                environment:
+                  CLEANUP_MARKER: from-service
+                cleanup:
+                  command: ["sh", "-c", "echo $$CLEANUP_MARKER >> cleanups"]
+        "#},
     )?;
     let state = CleanupState::of(directory.path())?;
 
@@ -908,17 +913,22 @@ fn shims_hold_the_cleanup_lock_through_the_whole_teardown() -> eyre::Result<()> 
     let directory = tempfile::tempdir()?;
     std::fs::write(
         directory.path().join("slow.sh"),
-        "trap 'sleep 3; exit 0' TERM HUP\necho $$ > svc.pid\nwhile :; do sleep 0.05; done\n",
+        indoc::indoc! {r"
+            trap 'sleep 3; exit 0' TERM HUP
+            echo $$ > svc.pid
+            while :; do sleep 0.05; done
+        "},
     )?;
     std::fs::write(
         directory.path().join("micromux.yaml"),
-        r#"version: 1
-services:
-  svc:
-    command: ["sh", "./slow.sh"]
-    cleanup:
-      command: ["sh", "-c", "echo done >> cleanups"]
-"#,
+        indoc::indoc! {r#"
+            version: 1
+            services:
+              svc:
+                command: ["sh", "./slow.sh"]
+                cleanup:
+                  command: ["sh", "-c", "echo done >> cleanups"]
+        "#},
     )?;
     let state = CleanupState::of(directory.path())?;
 
@@ -991,22 +1001,27 @@ fn a_stopped_services_cleanup_runs_once_by_the_live_supervisor() -> eyre::Result
         .current_dir(directory.path())
         .stdout(Stdio::null())
         .status()?;
-    let cleaned = read_lines(
-        &directory.path().join("cleanups"),
-        1,
-        Duration::from_secs(60),
-    );
     // The run reads as exited only once the supervisor's cleanup ended, which starts after the
     // shim exited, so by then a cleanup the shim ran has ended as well.
-    let exited = wait_for_exited(directory.path(), "svc", Duration::from_secs(60));
+    let exited = common::micromux(directory.path())
+        .args(["ctl", "wait", "svc", "--exit", "--timeout", "60s"])
+        .current_dir(directory.path())
+        .output();
     let cleanups = std::fs::read_to_string(directory.path().join("cleanups"));
     let log = std::fs::read_to_string(state.log("svc"));
     supervisor.kill()?;
     supervisor.wait()?;
 
     assert!(disabled.success());
-    cleaned?;
-    exited?;
+    let exited = exited?;
+    // Status 0 is a run that exited with code 0. Status 3 is one that exited with a non-zero or
+    // unknown status instead; either way the wait completed.
+    assert!(
+        matches!(exited.status.code(), Some(0 | 3)),
+        "{:?}: {}",
+        exited.status,
+        String::from_utf8_lossy(&exited.stderr)
+    );
     assert_eq!(cleanups?, "cleaned\n");
     // The supervisor's log names the run the cleanup followed, which the shim cannot.
     let log = log?;
@@ -1030,14 +1045,15 @@ fn cleanup_outlives_a_supervisor_killed_during_it() -> eyre::Result<()> {
     let directory = tempfile::tempdir()?;
     std::fs::write(
         directory.path().join("micromux.yaml"),
-        r#"version: 1
-services:
-  svc:
-    command: ["sh", "-c", "echo $$ > svc.pid; exec sleep 300"]
-    cleanup:
-      command: ["sh", "-c", "echo started >> cleanups; sleep 2; echo done >> cleanups"]
-      timeout: 30s
-"#,
+        indoc::indoc! {r#"
+            version: 1
+            services:
+              svc:
+                command: ["sh", "-c", "echo $$ > svc.pid; exec sleep 300"]
+                cleanup:
+                  command: ["sh", "-c", "echo started >> cleanups; sleep 2; echo done >> cleanups"]
+                  timeout: 30s
+        "#},
     )?;
     let state = CleanupState::of(directory.path())?;
     let mut supervisor = serve(Path::new(MICROMUX), directory.path())?;
@@ -1065,10 +1081,19 @@ services:
     )?;
     std::thread::sleep(Duration::from_secs(1));
     assert!(disabled.success());
-    assert_eq!(cleanups, "started\ndone\n");
+    assert_eq!(
+        cleanups,
+        indoc::indoc! {r"
+        started
+        done
+    "}
+    );
     assert_eq!(
         std::fs::read_to_string(directory.path().join("cleanups"))?,
-        "started\ndone\n"
+        indoc::indoc! {r"
+            started
+            done
+        "}
     );
     assert_eq!(
         survivors_after(&pids, Duration::from_secs(1)),
@@ -1153,7 +1178,12 @@ fn sessions_wait_for_a_previous_sessions_cleanup() -> eyre::Result<()> {
     let directory = tempfile::tempdir()?;
     std::fs::write(
         directory.path().join("micromux.yaml"),
-        "version: 1\nservices:\n  svc:\n    command: [\"sh\", \"-c\", \"echo $$ > svc.pid; exec sleep 300\"]\n",
+        indoc::indoc! {"
+            version: 1
+            services:
+              svc:
+                command: [\"sh\", \"-c\", \"echo $$ > svc.pid; exec sleep 300\"]
+        "},
     )?;
     let state = CleanupState::of(directory.path())?;
     let lock_path = state.lock("removed");
@@ -1284,10 +1314,17 @@ fn a_killed_holder_hands_its_resource_on_only_after_its_teardown() -> eyre::Resu
     // The service notes as it starts whether the holder's service had stopped by then, and on
     // the stop signal takes three seconds before it notes its stop and exits. It ends on its own
     // after a minute in any case.
-    let config = format!(
-        "version: 1\nservices:\n  app:\n    resource: desk\n    command:\n      - sh\n      - -c\n      \
-         - trap 'sleep 3; echo > {stopped}; exit 0' TERM; test -e {stopped} && echo after > \
-         order || echo before > order; echo $$ > app.pid; sleep 60 & wait\n",
+    let config = indoc::formatdoc!(
+        r"
+            version: 1
+            services:
+              app:
+                resource: desk
+                command:
+                  - sh
+                  - -c
+                  - trap 'sleep 3; echo > {stopped}; exit 0' TERM; test -e {stopped} && echo after > order || echo before > order; echo $$ > app.pid; sleep 60 & wait
+        ",
         stopped = stopped.display()
     );
     let started = root.path().join("a/app.pid");
@@ -1310,11 +1347,23 @@ fn a_killed_holder_hands_its_resource_on_only_after_its_cleanup() -> eyre::Resul
     let cleaned = root.path().join("cleaned");
     // The service notes as it starts whether the holder's cleanup had ended by then, and exits
     // on its own after a second; its cleanup takes three seconds.
-    let config = format!(
-        "version: 1\nservices:\n  app:\n    resource: desk\n    restart: \"no\"\n    command:\n      \
-         - sh\n      - -c\n      - test -e {cleaned} && echo after > order || echo before > order; \
-         echo $$ > app.pid; sleep 1\n    cleanup:\n      command:\n        - sh\n        - -c\n        \
-         - echo > {cleaning}; sleep 3; echo > {cleaned}\n",
+    let config = indoc::formatdoc!(
+        "
+            version: 1
+            services:
+              app:
+                resource: desk
+                restart: \"no\"
+                command:
+                  - sh
+                  - -c
+                  - test -e {cleaned} && echo after > order || echo before > order; echo $$ > app.pid; sleep 1
+                cleanup:
+                  command:
+                    - sh
+                    - -c
+                    - echo > {cleaning}; sleep 3; echo > {cleaned}
+        ",
         cleaning = cleaning.display(),
         cleaned = cleaned.display()
     );

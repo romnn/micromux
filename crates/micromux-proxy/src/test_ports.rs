@@ -19,9 +19,9 @@ const PORTS: u16 = 200;
 
 /// A port held for one test, until it is dropped.
 #[derive(Debug)]
-pub(crate) struct TestPort {
+pub struct TestPort {
     /// The held port.
-    pub(crate) port: u16,
+    pub port: u16,
     #[expect(
         dead_code,
         reason = "the lock on the port's file keeps parallel tests off the port while it is held"
@@ -34,7 +34,7 @@ pub(crate) struct TestPort {
 /// # Errors
 ///
 /// Fails when every port of the range is held or taken.
-pub(crate) fn hold_port() -> std::io::Result<TestPort> {
+pub fn hold_port() -> std::io::Result<TestPort> {
     let offset = u16::try_from(std::process::id() % u32::from(PORTS)).unwrap_or_default();
     for index in 0..PORTS {
         let port = FIRST_PORT + (offset + index) % PORTS;

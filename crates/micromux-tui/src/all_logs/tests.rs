@@ -440,7 +440,13 @@ fn display_names_change_tags_without_changing_service_identity_or_merge_order() 
 
 #[tokio::test]
 async fn service_rows_and_popups_show_display_names_and_keep_ids_available() -> eyre::Result<()> {
-    let yaml = SERVICES.replace("api:\n", "api:\n    name: API (local)\n");
+    let yaml = SERVICES.replace(
+        "api:\n",
+        indoc::indoc! {r"
+        api:
+            name: API (local)
+    "},
+    );
     let (mut app, _runner) = app_and_runner(&yaml)?;
     let shown = screen(&draw(&mut app));
     assert!(
@@ -483,7 +489,13 @@ async fn status_rename_refreshes_retained_combined_log_tags() -> eyre::Result<()
     set_lines(&mut app, 0, &[(1, 100, "retained line")])?;
     assert!(screen(&draw(&mut app)).contains("api │ retained line"));
 
-    let yaml = SERVICES.replace("api:\n", "api:\n    name: API (renamed)\n");
+    let yaml = SERVICES.replace(
+        "api:\n",
+        indoc::indoc! {r"
+        api:
+            name: API (renamed)
+    "},
+    );
     let (renamed, _renamed_runner) = app_and_runner(&yaml)?;
     app.source = renamed.source;
     app.apply_change(&micromux::SessionChange {
@@ -508,7 +520,16 @@ fn every_line_of_a_record_is_tagged_and_no_color_bleeds_into_the_next_record() {
     let services = [service("api"), service("worker")];
     let logs: [(&str, &[_]); 2] = [
         // A live screen is one record of several lines, and this one leaves red set.
-        ("api", &[(1, 100, "first row\nsecond row\x1b[31m red")]),
+        (
+            "api",
+            &[(
+                1,
+                100,
+                indoc::indoc! {"
+            first row
+            second row\x1b[31m red"},
+            )],
+        ),
         ("worker", &[(1, 200, "plain")]),
     ];
     let all_logs = built(&services, &logs);
@@ -581,7 +602,13 @@ fn editing_builds_the_same_text_as_building_it_whole_wrapped_or_not() {
             api_first_retained: 2,
         },
         Step {
-            api: &[(4, 350, "a4\nscreen row two")],
+            api: &[(
+                4,
+                350,
+                indoc::indoc! {r"
+                a4
+                screen row two"},
+            )],
             web: &[],
             api_first_retained: 3,
         },
@@ -856,7 +883,9 @@ async fn a_selection_and_a_scrolled_view_stay_while_a_service_joins() -> eyre::R
     let selected = app.selected_text();
     assert_eq!(
         selected.as_deref(),
-        Some("api │ api line 18\nweb │ web line 18")
+        Some(indoc::indoc! {r"
+            api │ api line 18
+            web │ web line 18"})
     );
 
     // A service that sorts first joins at the top of the sidebar, as a reconciled config or a
@@ -980,7 +1009,12 @@ async fn a_selection_copies_tagged_lines_and_stays_while_another_service_is_sele
     mouse(&mut app, MouseEventKind::Up(MouseButton::Left), last);
     assert_eq!(
         yank(&mut app),
-        vec!["api │ api first\nweb │ web second".to_string()]
+        vec![
+            indoc::indoc! {r"
+            api │ api first
+            web │ web second"}
+            .to_string()
+        ]
     );
 
     // Selecting another service leaves the pane as it is, and so the selection.
@@ -989,7 +1023,9 @@ async fn a_selection_copies_tagged_lines_and_stays_while_another_service_is_sele
     draw(&mut app);
     assert_eq!(
         app.selected_text().as_deref(),
-        Some("api │ api first\nweb │ web second")
+        Some(indoc::indoc! {r"
+            api │ api first
+            web │ web second"})
     );
     Ok(())
 }

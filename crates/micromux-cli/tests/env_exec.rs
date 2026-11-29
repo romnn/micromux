@@ -24,28 +24,32 @@ use common::MICROMUX;
 /// A session with one allocated port, a session-wide env file, a service whose environment
 /// mixes its own env file, an interpolated inline entry that needs quoting, and a key no shell
 /// can assign, and a service whose environment every dotenv reader takes.
-const CONFIG: &str = r#"version: 1
-allocate_ports: [EXEC_TEST_PORT]
-env_file: session.env
-services:
-  svc:
-    name: Display Name
-    command: ["sh", "-c", "exec sleep 300"]
-    env_file: svc.env
-    environment:
-      INLINE: "it's ${FROM_ENV_FILE}"
-      NOT-SHELL: "x"
-  plain:
-    command: ["sh", "-c", "exec sleep 300"]
-    environment:
-      PLAIN: "plain value"
-"#;
+const CONFIG: &str = indoc::indoc! {r#"
+    version: 1
+    allocate_ports: [EXEC_TEST_PORT]
+    env_file: session.env
+    services:
+      svc:
+        name: Display Name
+        command: ["sh", "-c", "exec sleep 300"]
+        env_file: svc.env
+        environment:
+          INLINE: "it's ${FROM_ENV_FILE}"
+          NOT-SHELL: "x"
+      plain:
+        command: ["sh", "-c", "exec sleep 300"]
+        environment:
+          PLAIN: "plain value"
+"#};
 
 const ENV_FILE: &str = "FROM_ENV_FILE=from env file\n";
 
 /// The session-wide env file, whose own definition of the allocated port loses to the session's.
-const SESSION_ENV_FILE: &str =
-    "SHARED=from session file\nEXEC_TEST_PORT=1\nSESSION_URL=http://127.0.0.1:${EXEC_TEST_PORT}/\n";
+const SESSION_ENV_FILE: &str = indoc::indoc! {r"
+        SHARED=from session file
+        EXEC_TEST_PORT=1
+        SESSION_URL=http://127.0.0.1:${EXEC_TEST_PORT}/
+    "};
 
 /// Writes the project's config and env files to `directory`.
 fn write_project(directory: &Path) -> eyre::Result<()> {
@@ -656,7 +660,10 @@ fn env_and_exec_refuse_a_session_of_another_protocol_line() -> eyre::Result<()> 
     let project = tempfile::tempdir()?;
     std::fs::write(
         project.path().join("micromux.yaml"),
-        "version: 1\nservices: {}\n",
+        indoc::indoc! {r"
+            version: 1
+            services: {}
+        "},
     )?;
     let _old = OldSession::bind(
         project.path(),
@@ -779,7 +786,10 @@ fn env_file_refuses_an_environment_a_reader_would_misread() -> eyre::Result<()> 
     // A value ending in a backslash, which godotenv cannot read back
     std::fs::write(
         session.path().join("session.env"),
-        "SHARED=edited\nTRAILING=secret\\\n",
+        indoc::indoc! {"
+            SHARED=edited
+            TRAILING=secret\\
+        "},
     )?;
     let output = session.run(&["env", "--file"])?;
     assert_eq!(output.status.code(), Some(1));
@@ -799,14 +809,20 @@ fn the_session_environment_reads_its_env_file_fresh() -> eyre::Result<()> {
 
     std::fs::write(
         session.path().join("session.env"),
-        "SHARED=edited\nADDED=since the session started\n",
+        indoc::indoc! {r"
+            SHARED=edited
+            ADDED=since the session started
+        "},
     )?;
 
     let output = session.run(&["env", "SHARED", "ADDED"])?;
     assert!(output.status.success(), "{}", stderr(&output));
     assert_eq!(
         stdout(&output),
-        "ADDED='since the session started'\nSHARED=edited\n"
+        indoc::indoc! {r"
+            ADDED='since the session started'
+            SHARED=edited
+        "}
     );
     assert_eq!(env_file(&session, &[])?, path);
     let contents = std::fs::read_to_string(&path)?;
@@ -973,13 +989,20 @@ fn if_running_fails_while_a_session_stops() -> eyre::Result<()> {
     // The service stops only once the test releases it.
     std::fs::write(
         directory.path().join("stubborn.sh"),
-        "trap 'while [ ! -e release ]; do sleep 0.05; done; exit 0' TERM\n\
-         while :; do sleep 0.05; done\n",
+        indoc::indoc! {r"
+            trap 'while [ ! -e release ]; do sleep 0.05; done; exit 0' TERM
+            while :; do sleep 0.05; done
+        "},
     )?;
     std::fs::write(
         directory.path().join("micromux.yaml"),
-        "version: 1\nservices:\n  stubborn:\n    command: [\"sh\", \"./stubborn.sh\"]\n    \
-         stop_grace_period: 60s\n",
+        indoc::indoc! {"
+            version: 1
+            services:
+              stubborn:
+                command: [\"sh\", \"./stubborn.sh\"]
+                stop_grace_period: 60s
+        "},
     )?;
     let config =
         micromux_control::CanonicalConfigPath::new(directory.path().join("micromux.yaml"))?;

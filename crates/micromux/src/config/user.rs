@@ -176,7 +176,11 @@ mod tests {
     fn reads_the_mouse_settings() -> eyre::Result<()> {
         let mut diagnostics = Vec::new();
         let config = parse_user_config(
-            "ui:\n  mouse: false\n  copy_on_select: true\n",
+            indoc::indoc! {r"
+                ui:
+                  mouse: false
+                  copy_on_select: true
+            "},
             0usize,
             &mut diagnostics,
         )?;
@@ -271,9 +275,28 @@ mod tests {
     #[test]
     fn a_mouse_setting_that_is_not_a_bool_is_an_error() {
         let mut diagnostics = Vec::new();
-        assert!(parse_user_config("ui:\n  mouse: sometimes\n", 0usize, &mut diagnostics).is_err());
         assert!(
-            parse_user_config("ui:\n  mouse:\n    scroll: 1\n", 0usize, &mut diagnostics).is_err()
+            parse_user_config(
+                indoc::indoc! {r"
+            ui:
+              mouse: sometimes
+        "},
+                0usize,
+                &mut diagnostics
+            )
+            .is_err()
+        );
+        assert!(
+            parse_user_config(
+                indoc::indoc! {r"
+                ui:
+                  mouse:
+                    scroll: 1
+            "},
+                0usize,
+                &mut diagnostics
+            )
+            .is_err()
         );
         assert!(parse_user_config("- ui\n", 0usize, &mut diagnostics).is_err());
     }

@@ -144,9 +144,9 @@ A human driving the TUI alone holds the resource uncontested, and with contested
 - `crates/micromux/src/session/reservations.rs`: the ledger, the fence, `judge`
 - `crates/micromux/src/scheduler/reservations.rs`: `Standing`, `admit`, `check_due_grants`, `begin_release`, `settle_releases`, `shutdown_for`, `start_ready`
 - `crates/micromux/src/scheduler/schedule.rs`: admission inside the readiness traversal, the fence lock at spawn
-- `crates/micromux/src/scheduler/pty.rs` and `crates/micromux/src/cleanup.rs`: the held fence and its hand-over to the cleanup-only shim
+- `crates/micromux/src/scheduler/pty/mod.rs` and `crates/micromux/src/cleanup.rs`: the held fence and its hand-over to the cleanup-only shim
 - `crates/micromux/src/scheduler/input.rs`: input bound to a run
-- `crates/micromux-control/src/server/unix.rs`: `Identify`, the shutdown path
+- `crates/micromux-control/src/server/unix/mod.rs`: `Identify`, the shutdown path
 - `crates/micromux-control/src/client.rs`: `Client::describe_identified`, `connect_identified`, `require_reservations`
 - `crates/micromux-cli/tests/containment.rs`: the hand-over tests after a `SIGKILL`
 - `docs/content/docs/configuration/services.md` and `docs/content/docs/agent-control/control-plane.md`, "Shared resources"

@@ -52,7 +52,6 @@ use filedescriptor::{
 use portable_pty::unix::RawFd;
 
 #[cfg(unix)]
-#[path = "pty/spawn.rs"]
 mod spawn;
 
 #[cfg(unix)]

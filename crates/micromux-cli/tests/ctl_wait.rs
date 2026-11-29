@@ -11,22 +11,23 @@ use std::os::unix::process::CommandExt as _;
 
 mod common;
 
-const CONFIG: &str = r#"version: 1
-services:
-  seed:
-    command: ["sh", "-c", "exit 3"]
-    restart: "no"
-  api:
-    command: ["sh", "-c", "exec sleep 300"]
-    depends_on:
-      - name: seed
-        condition: completed
-  web:
-    command: ["sh", "-c", "exec sleep 300"]
-  off:
-    command: ["sh", "-c", "exec sleep 300"]
-    disabled: true
-"#;
+const CONFIG: &str = indoc::indoc! {r#"
+    version: 1
+    services:
+      seed:
+        command: ["sh", "-c", "exit 3"]
+        restart: "no"
+      api:
+        command: ["sh", "-c", "exec sleep 300"]
+        depends_on:
+          - name: seed
+            condition: completed
+      web:
+        command: ["sh", "-c", "exec sleep 300"]
+      off:
+        command: ["sh", "-c", "exec sleep 300"]
+        disabled: true
+"#};
 
 fn ctl(directory: &Path, args: &[&str]) -> eyre::Result<Output> {
     Ok(common::micromux(directory)
@@ -135,22 +136,23 @@ fn ctl_wait_exit_codes_tell_the_outcomes_apart() -> eyre::Result<()> {
     Ok(())
 }
 
-const JOBS_CONFIG: &str = r#"version: 1
-services:
-  seed:
-    kind: job
-    command: ["sh", "-c", "sleep 0.2"]
-  reset:
-    kind: job
-    run: manual
-    command: ["sh", "-c", "exit 0"]
-  migrate:
-    kind: job
-    command: ["sh", "-c", "exit 7"]
-  api:
-    command: ["sh", "-c", "exec sleep 300"]
-    depends_on: [seed]
-"#;
+const JOBS_CONFIG: &str = indoc::indoc! {r#"
+    version: 1
+    services:
+      seed:
+        kind: job
+        command: ["sh", "-c", "sleep 0.2"]
+      reset:
+        kind: job
+        run: manual
+        command: ["sh", "-c", "exit 0"]
+      migrate:
+        kind: job
+        command: ["sh", "-c", "exit 7"]
+      api:
+        command: ["sh", "-c", "exec sleep 300"]
+        depends_on: [seed]
+"#};
 
 /// A completed job is a successful wait, a failed one an exit, and a manual job that never ran
 /// fails fast until a restart runs it.

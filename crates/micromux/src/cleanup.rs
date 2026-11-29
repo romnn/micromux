@@ -1079,7 +1079,14 @@ mod tests {
             ..wait.clone()
         };
         assert_eq!(
-            reported_previous_cleanup_waits(&format!("starting\n{wait}\nmore\n{later}\n")),
+            reported_previous_cleanup_waits(&indoc::formatdoc!(
+                r"
+                starting
+                {wait}
+                more
+                {later}
+            "
+            )),
             vec![Duration::from_secs(85), Duration::from_secs(120)]
         );
         assert_eq!(reported_previous_cleanup_waits("starting\n"), Vec::new());
@@ -1090,8 +1097,14 @@ mod tests {
     #[test]
     fn the_wait_is_bounded_by_the_longest_cleanup() -> eyre::Result<()> {
         let config = |cleanup: &str| -> eyre::Result<crate::ConfigFile<usize>> {
-            let yaml = format!(
-                "version: 1\nservices:\n  db:\n    command: [\"true\"]\n    stop_grace_period: 30s\n{cleanup}"
+            let yaml = indoc::formatdoc!(
+                "
+                    version: 1
+                    services:
+                      db:
+                        command: [\"true\"]
+                        stop_grace_period: 30s
+                    {cleanup}"
             );
             Ok(crate::from_str(
                 &yaml,

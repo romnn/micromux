@@ -34,7 +34,6 @@ const INPUT_DROP_REPORT_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_RETIRED_SERVICES: usize = 8;
 const IDEMPOTENCY_WINDOW: usize = 64;
 
-#[path = "scheduler/types.rs"]
 mod types;
 #[cfg(test)]
 pub(crate) use types::Event;
@@ -44,14 +43,12 @@ pub use types::{
 };
 pub(crate) use types::{LogUpdateKind, ProcessEvent, RunId, State};
 
-#[path = "scheduler/input.rs"]
 mod input;
 pub use input::{
     PreparedPtyInput, PtyInputKind, PtyInputPrepareError, PtyInputSendError, TerminalControl,
     TerminalForwarding, TerminalSize,
 };
 
-#[path = "scheduler/control.rs"]
 mod control;
 pub use control::{
     Caller, CommandRejection, DynamicServiceAck, DynamicServiceResult, EnvironmentResult,
@@ -60,13 +57,10 @@ pub use control::{
     ServiceCommandResult, ServiceControl,
 };
 
-#[path = "scheduler/pty.rs"]
 mod pty;
 
-#[path = "scheduler/reservations.rs"]
 mod reservations;
 
-#[path = "scheduler/schedule.rs"]
 mod schedule;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3577,5 +3571,4 @@ pub(crate) async fn scheduler(input: SchedulerInput) -> Result<(), crate::graph:
 }
 
 #[cfg(all(test, unix))]
-#[path = "scheduler/tests.rs"]
 mod tests;

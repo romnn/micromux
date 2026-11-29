@@ -717,7 +717,10 @@ mod tests {
         // The shadowed line references an unset variable: it must be skipped, not expanded.
         fs::write(
             &env_path,
-            "API_PORT=${UNSET_IN_TEST}\nAPI_URL=http://127.0.0.1:${API_PORT}\n",
+            indoc::indoc! {r"
+                API_PORT=${UNSET_IN_TEST}
+                API_URL=http://127.0.0.1:${API_PORT}
+            "},
         )?;
 
         let mut cfg = service_config("svc", ("echo", &["${API_PORT}", "${MICROMUX_SESSION}"]));
@@ -768,12 +771,20 @@ mod tests {
         fs::create_dir_all(&dir)?;
         fs::write(
             dir.join("session.env"),
-            "SHARED=session\nFROM_SESSION=session\nAPI_PORT=9540\n\
-             DATABASE_URL=postgres://127.0.0.1:${API_PORT}/app\nINLINE=session\n",
+            indoc::indoc! {r"
+                SHARED=session
+                FROM_SESSION=session
+                API_PORT=9540
+                DATABASE_URL=postgres://127.0.0.1:${API_PORT}/app
+                INLINE=session
+            "},
         )?;
         fs::write(
             dir.join("svc.env"),
-            "SHARED=service\nFROM_SERVICE=${FROM_SESSION}+service\n",
+            indoc::indoc! {r"
+                SHARED=service
+                FROM_SERVICE=${FROM_SESSION}+service
+            "},
         )?;
         let pinned = SessionEnvironment::from_pairs(&[("API_PORT", "20001")]);
         let supervisor = base_environment(&[("API_PORT", "1")]);
@@ -921,7 +932,13 @@ mod tests {
     fn config_service_materializes_one_complete_normalized_spec() -> eyre::Result<()> {
         let dir = unique_tmp_dir("normalized-spec");
         fs::create_dir_all(dir.join("work"))?;
-        fs::write(dir.join("service.env"), "BASE=10\nFROM_FILE=yes\n")?;
+        fs::write(
+            dir.join("service.env"),
+            indoc::indoc! {r"
+            BASE=10
+            FROM_FILE=yes
+        "},
+        )?;
         let mut cfg = service_config("worker", ("sh", &["-c", "echo ok"]));
         cfg.working_dir = Some(spanned_string("work"));
         cfg.env_file = vec![config::EnvFile {
@@ -1014,7 +1031,10 @@ mod tests {
         fs::create_dir_all(&dir)?;
         fs::write(
             dir.join(".env"),
-            "SPICEDB_PORT=50051\nDEMO_API_SPICEDB_ENDPOINT=\"http://0.0.0.0:${SPICEDB_PORT}\"\n",
+            indoc::indoc! {"
+                SPICEDB_PORT=50051
+                DEMO_API_SPICEDB_ENDPOINT=\"http://0.0.0.0:${SPICEDB_PORT}\"
+            "},
         )?;
 
         let mut cfg = service_config("svc", ("sh", &["-c", "true"]));
@@ -1244,8 +1264,21 @@ mod tests {
     fn optional_env_file_named_by_a_variable_is_layered_or_skipped() -> eyre::Result<()> {
         let dir = unique_tmp_dir("optional-shared-env");
         fs::create_dir_all(&dir)?;
-        fs::write(dir.join(".env"), "A=repo\nB=repo\nC=repo\n")?;
-        fs::write(dir.join("shared.env"), "B=shared\nC=shared\n")?;
+        fs::write(
+            dir.join(".env"),
+            indoc::indoc! {r"
+            A=repo
+            B=repo
+            C=repo
+        "},
+        )?;
+        fs::write(
+            dir.join("shared.env"),
+            indoc::indoc! {r"
+            B=shared
+            C=shared
+        "},
+        )?;
         fs::write(dir.join(".env.local"), "C=local\n")?;
         let cfg = || {
             let mut cfg = service_config("svc", ("true", &[]));

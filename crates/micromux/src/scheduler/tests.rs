@@ -1849,38 +1849,41 @@ async fn commands_do_not_depend_on_event_subscribers() -> eyre::Result<()> {
 }
 
 fn reload_test_yaml(message: &str) -> String {
-    format!(
-        r#"version: "1"
-services:
-  svc:
-    command: ["sh", "-c", "echo {message}; sleep 60"]
-"#
+    indoc::formatdoc!(
+        r#"
+            version: "1"
+            services:
+              svc:
+                command: ["sh", "-c", "echo {message}; sleep 60"]
+        "#
     )
 }
 
 fn auto_reload_test_yaml(command: &str) -> eyre::Result<String> {
     let command = serde_json::to_string(command)?;
-    Ok(format!(
-        r#"version: "1"
-services:
-  svc:
-    command: ["sh", "-c", {command}]
-    restart: always
-"#
+    Ok(indoc::formatdoc!(
+        r#"
+            version: "1"
+            services:
+              svc:
+                command: ["sh", "-c", {command}]
+                restart: always
+        "#
     ))
 }
 
 fn reload_two_service_yaml(b_command: &str, b_port: u16) -> eyre::Result<String> {
     let b_command = serde_json::to_string(b_command)?;
-    Ok(format!(
-        r#"version: "1"
-services:
-  a:
-    command: ["sh", "-c", "sleep 60"]
-  b:
-    command: ["sh", "-c", {b_command}]
-    ports: [{b_port}]
-"#
+    Ok(indoc::formatdoc!(
+        r#"
+            version: "1"
+            services:
+              a:
+                command: ["sh", "-c", "sleep 60"]
+              b:
+                command: ["sh", "-c", {b_command}]
+                ports: [{b_port}]
+        "#
     ))
 }
 
@@ -1919,14 +1922,15 @@ fn reload_re_reads_file_strict_mode() -> eyre::Result<()> {
     let dir = tempfile::tempdir()?;
     let config_path = dir.path().join("micromux.yaml");
     let yaml = |strict| {
-        format!(
-            r#"version: "1"
-strict: {strict}
-services:
-  svc:
-    command: ["sh", "-c", "true"]
-    unknown_key: true
-"#
+        indoc::formatdoc!(
+            r#"
+                version: "1"
+                strict: {strict}
+                services:
+                  svc:
+                    command: ["sh", "-c", "true"]
+                    unknown_key: true
+            "#
         )
     };
     let reload = reload_config(&config_path)?;
@@ -1941,7 +1945,10 @@ services:
 }
 
 fn ordered_service_yaml(ids: &[&str]) -> String {
-    let mut yaml = String::from("version: 1\nservices:\n");
+    let mut yaml = String::from(indoc::indoc! {r"
+        version: 1
+        services:
+    "});
     for id in ids {
         let definition = format!(
             indoc! {r#"
@@ -2222,18 +2229,19 @@ async fn apply_reconcile_and_assert(
 
     fs::write(
         config_path,
-        r#"version: 1
-services:
-  x:
-    command: ["sh", "-c", "echo x-revived; sleep 60"]
-  y:
-    command: ["sh", "-c", "echo y-new; sleep 60"]
-    disabled: true
-    logs:
-      retained_runs: 2
-  z:
-    command: ["sh", "-c", "echo z-new; sleep 60"]
-"#,
+        indoc::indoc! {r#"
+            version: 1
+            services:
+              x:
+                command: ["sh", "-c", "echo x-revived; sleep 60"]
+              y:
+                command: ["sh", "-c", "echo y-new; sleep 60"]
+                disabled: true
+                logs:
+                  retained_runs: 2
+              z:
+                command: ["sh", "-c", "echo z-new; sleep 60"]
+        "#},
     )?;
     let implicit_revival = harness
         .control
@@ -2266,13 +2274,14 @@ async fn reconcile_dry_run_and_apply_cover_add_remove_change_reload_and_revival(
     let config_path = dir.path().join("micromux.yaml");
     fs::write(
         &config_path,
-        r#"version: 1
-services:
-  x:
-    command: ["sh", "-c", "echo x-old; sleep 60"]
-  y:
-    command: ["sh", "-c", "echo y-old; sleep 60"]
-"#,
+        indoc::indoc! {r#"
+            version: 1
+            services:
+              x:
+                command: ["sh", "-c", "echo x-old; sleep 60"]
+              y:
+                command: ["sh", "-c", "echo y-old; sleep 60"]
+        "#},
     )?;
     let services = services_from_config_path(&config_path)?;
     let harness = spawn_harness(services, Some(reload_config(&config_path)?));
@@ -2289,16 +2298,17 @@ services:
 
     fs::write(
         &config_path,
-        r#"version: 1
-services:
-  y:
-    command: ["sh", "-c", "echo y-new; sleep 60"]
-    disabled: true
-    logs:
-      retained_runs: 2
-  z:
-    command: ["sh", "-c", "echo z-new; sleep 60"]
-"#,
+        indoc::indoc! {r#"
+            version: 1
+            services:
+              y:
+                command: ["sh", "-c", "echo y-new; sleep 60"]
+                disabled: true
+                logs:
+                  retained_runs: 2
+              z:
+                command: ["sh", "-c", "echo z-new; sleep 60"]
+        "#},
     )?;
     let dry_run = assert_reconcile_dry_run(&harness, &before_x, &before_y).await?;
     apply_reconcile_and_assert(&harness, &config_path, &before_x, &before_y, &dry_run).await?;
@@ -2324,16 +2334,17 @@ fn variables(pairs: &[(&str, &str)]) -> std::collections::BTreeMap<String, Strin
 }
 
 fn environment_yaml(inline: &str) -> String {
-    format!(
-        r#"version: 1
-services:
-  svc:
-    name: Display Name
-    command: ["sh", "-c", "sleep 60"]
-    env_file: svc.env
-    environment:
-      INLINE: {inline}
-"#
+    indoc::formatdoc!(
+        r#"
+            version: 1
+            services:
+              svc:
+                name: Display Name
+                command: ["sh", "-c", "sleep 60"]
+                env_file: svc.env
+                environment:
+                  INLINE: {inline}
+        "#
     )
 }
 
@@ -2344,7 +2355,10 @@ async fn spawn_environment_harness(dir: &Path) -> eyre::Result<Harness> {
     // The pinned port shadows the env file's definition.
     fs::write(
         dir.join("svc.env"),
-        "FROM_ENV_FILE=from-file\nSESSION_PORT=1\n",
+        indoc::indoc! {r"
+            FROM_ENV_FILE=from-file
+            SESSION_PORT=1
+        "},
     )?;
     fs::write(&config_path, environment_yaml("before"))?;
     let session = std::sync::Arc::new(crate::session::SessionContext {
@@ -2454,7 +2468,10 @@ async fn reconcile_marks_a_changed_env_file_stale() -> eyre::Result<()> {
     // Only the env file changes; the config file stays byte for byte the same.
     fs::write(
         dir.path().join("svc.env"),
-        "FROM_ENV_FILE=changed\nSESSION_PORT=1\n",
+        indoc::indoc! {r"
+            FROM_ENV_FILE=changed
+            SESSION_PORT=1
+        "},
     )?;
     let receipt = reconcile_accepted(harness.control.reconcile_config(Caller::Local, false).await)?;
     assert_eq!(
@@ -2485,9 +2502,14 @@ async fn reconcile_marks_a_changed_env_file_stale() -> eyre::Result<()> {
 
 /// The config of [`spawn_session_env_file_harness`], whose session-wide `env_file` is `env_file`.
 fn session_env_file_yaml(env_file: &str) -> String {
-    format!(
-        "version: 1\nenv_file: {env_file}\nservices:\n  svc:\n    command: [\"sh\", \"-c\", \
-         \"sleep 60\"]\n"
+    indoc::formatdoc!(
+        "
+            version: 1
+            env_file: {env_file}
+            services:
+              svc:
+                command: [\"sh\", \"-c\", \"sleep 60\"]
+        "
     )
 }
 
@@ -2546,7 +2568,11 @@ async fn session_environment_reads_the_session_env_file_fresh() -> eyre::Result<
     let dir = tempfile::tempdir()?;
     fs::write(
         dir.path().join("session.env"),
-        "SHARED=one\nSESSION_PORT=1\nURL=http://127.0.0.1:${SESSION_PORT}\n",
+        indoc::indoc! {r"
+            SHARED=one
+            SESSION_PORT=1
+            URL=http://127.0.0.1:${SESSION_PORT}
+        "},
     )?;
     let harness =
         spawn_session_env_file_harness(dir.path(), DynamicServicesPolicy::default()).await?;
@@ -2575,7 +2601,13 @@ async fn session_environment_reads_the_session_env_file_fresh() -> eyre::Result<
     );
 
     // An edit shows at once, a running service keeps what it got.
-    fs::write(dir.path().join("session.env"), "SHARED=two\nADDED=new\n")?;
+    fs::write(
+        dir.path().join("session.env"),
+        indoc::indoc! {r"
+        SHARED=two
+        ADDED=new
+    "},
+    )?;
     let edited = environment_accepted(harness.control.session_environment().await)?;
     assert_eq!(
         edited.variables,
@@ -2634,7 +2666,14 @@ async fn session_environment_reads_the_session_env_file_fresh() -> eyre::Result<
 async fn dynamic_services_sit_on_the_loaded_session_env_file() -> eyre::Result<()> {
     let dir = tempfile::tempdir()?;
     let file = dir.path().join("session.env");
-    fs::write(&file, "SHARED=file\nOWN=file\nSESSION_PORT=1\n")?;
+    fs::write(
+        &file,
+        indoc::indoc! {r"
+        SHARED=file
+        OWN=file
+        SESSION_PORT=1
+    "},
+    )?;
     let harness =
         spawn_session_env_file_harness(dir.path(), enabled_dynamic_policy(dir.path())?).await?;
 
@@ -2792,6 +2831,16 @@ async fn reconcile_applies_log_display_without_a_restart() -> eyre::Result<()> {
     Ok(())
 }
 
+/// Declares `job` as a configured service, which collides with a live dynamic service of that name.
+const JOB_COLLISION_CONFIG: &str = indoc::indoc! {r#"
+    version: 1
+    services:
+      svc:
+        command: ["sh", "-c", "echo base-running; sleep 60"]
+      job:
+        command: ["true"]
+"#};
+
 #[tokio::test]
 async fn reconcile_rejects_dynamic_dependencies_collisions_and_invalid_files_without_mutation()
 -> eyre::Result<()> {
@@ -2817,7 +2866,13 @@ async fn reconcile_rejects_dynamic_dependencies_collisions_and_invalid_files_wit
     })
     .await?;
 
-    fs::write(&config_path, "version: 1\nservices: {}\n")?;
+    fs::write(
+        &config_path,
+        indoc::indoc! {r"
+        version: 1
+        services: {}
+    "},
+    )?;
     let depended_on = harness
         .control
         .reconcile_config(Caller::Local, false)
@@ -2828,16 +2883,7 @@ async fn reconcile_rejects_dynamic_dependencies_collisions_and_invalid_files_wit
     );
     assert!(harness.reader.service("svc").is_some());
 
-    fs::write(
-        &config_path,
-        r#"version: 1
-services:
-  svc:
-    command: ["sh", "-c", "echo base-running; sleep 60"]
-  job:
-    command: ["true"]
-"#,
-    )?;
+    fs::write(&config_path, JOB_COLLISION_CONFIG)?;
     let collision = harness
         .control
         .reconcile_config(Caller::Local, false)
@@ -2872,11 +2918,12 @@ services:
         .ok_or_else(|| eyre::eyre!("missing svc"))?;
     fs::write(
         &config_path,
-        r"version: 1
-services:
-  svc:
-    working_dir: ./
-",
+        indoc::indoc! {r"
+            version: 1
+            services:
+              svc:
+                working_dir: ./
+        "},
     )?;
     let invalid = harness
         .control
@@ -2917,17 +2964,24 @@ async fn reconcile_requires_a_reloadable_config_path() -> eyre::Result<()> {
 async fn reconcile_add_honors_disabled_startup_mode() -> eyre::Result<()> {
     let dir = tempfile::tempdir()?;
     let config_path = dir.path().join("micromux.yaml");
-    fs::write(&config_path, "version: 1\nservices: {}\n")?;
+    fs::write(
+        &config_path,
+        indoc::indoc! {r"
+        version: 1
+        services: {}
+    "},
+    )?;
     let services = services_from_config_path(&config_path)?;
     let harness = spawn_harness(services, Some(reload_config(&config_path)?));
     fs::write(
         &config_path,
-        r#"version: 1
-services:
-  parked:
-    command: ["sh", "-c", "sleep 60"]
-    disabled: true
-"#,
+        indoc::indoc! {r#"
+            version: 1
+            services:
+              parked:
+                command: ["sh", "-c", "sleep 60"]
+                disabled: true
+        "#},
     )?;
 
     reconcile_accepted(harness.control.reconcile_config(Caller::Local, false).await)?;
@@ -3013,13 +3067,14 @@ async fn reload_preserves_dynamic_roster_and_rejects_collisions() -> eyre::Resul
 
     fs::write(
         &config_path,
-        r#"version: 1
-services:
-  svc:
-    command: ["sh", "-c", "sleep 60"]
-  debug:
-    command: ["true"]
-"#,
+        indoc::indoc! {r#"
+            version: 1
+            services:
+              svc:
+                command: ["sh", "-c", "sleep 60"]
+              debug:
+                command: ["true"]
+        "#},
     )?;
     let collision = harness
         .control
@@ -3051,11 +3106,12 @@ async fn restart_rejects_invalid_reloaded_config_without_killing_current_run() -
     .await?;
     fs::write(
         &config_path,
-        r#"version: "1"
-services:
-  svc:
-    working_dir: ./
-"#,
+        indoc::indoc! {r#"
+            version: "1"
+            services:
+              svc:
+                working_dir: ./
+        "#},
     )?;
 
     let rejected = harness
@@ -3348,23 +3404,24 @@ async fn healthcheck_keeps_working_dir_anchor_after_config_reconciliation() -> e
     let config_path = directory.path().join("micromux.yaml");
     fs::write(directory.path().join("marker.txt"), "ok")?;
     let yaml = |value| {
-        format!(
-            r#"version: "1"
-services:
-  svc:
-    command: ["sh", "-c", "sleep 60"]
-    working_dir: "."
-    environment:
-      VALUE: "{value}"
-    healthcheck:
-      test: ["CMD-SHELL", "test -f marker.txt"]
-      interval: "25ms"
-      # Generous relative to the property under test (spawn cwd validity, not
-      # latency): under a loaded parallel test run a probe can take hundreds of
-      # milliseconds just to spawn, and a timeout recorded as failure fails the test.
-      timeout: "5s"
-      retries: 1
-"#
+        indoc::formatdoc!(
+            r#"
+                version: "1"
+                services:
+                  svc:
+                    command: ["sh", "-c", "sleep 60"]
+                    working_dir: "."
+                    environment:
+                      VALUE: "{value}"
+                    healthcheck:
+                      test: ["CMD-SHELL", "test -f marker.txt"]
+                      interval: "25ms"
+                      # Generous relative to the property under test (spawn cwd validity, not
+                      # latency): under a loaded parallel test run a probe can take hundreds of
+                      # milliseconds just to spawn, and a timeout recorded as failure fails the test.
+                      timeout: "5s"
+                      retries: 1
+            "#
         )
     };
     fs::write(&config_path, yaml("before"))?;
@@ -5614,7 +5671,13 @@ async fn programs_with_a_directory_part_run_from_the_working_directory() -> eyre
     let config_dir = unique_tmp_dir("relative-program");
     let script = config_dir.join("bin").join("hello.sh");
     fs::create_dir_all(config_dir.join("bin"))?;
-    fs::write(&script, "#!/bin/sh\necho \"hello from $0\"\n")?;
+    fs::write(
+        &script,
+        indoc::indoc! {"
+        #!/bin/sh
+        echo \"hello from $0\"
+    "},
+    )?;
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
 
     let mut services: ServiceMap = ServiceMap::new();
@@ -5889,7 +5952,10 @@ async fn restarts_wait_for_the_cleanup() -> eyre::Result<()> {
     // The second run found the marker the first run's cleanup left.
     assert_eq!(
         fs::read_to_string(dir.path().join("starts"))?,
-        "fresh\ncleaned\n"
+        indoc::indoc! {r"
+            fresh
+            cleaned
+        "}
     );
 
     harness.shutdown.cancel();
@@ -6461,17 +6527,18 @@ async fn a_missing_healthcheck_is_judged_by_the_running_process() -> eyre::Resul
     let dir = tempfile::tempdir()?;
     let config_path = dir.path().join("micromux.yaml");
     let yaml = |healthcheck: &str| {
-        format!(
-            r#"version: "1"
-services:
-  db:
-    command: ["sh", "-c", "sleep 60"]{healthcheck}
-  api:
-    command: ["sh", "-c", "sleep 60"]
-    depends_on:
-      - name: db
-        condition: healthy
-"#
+        indoc::formatdoc!(
+            r#"
+                version: "1"
+                services:
+                  db:
+                    command: ["sh", "-c", "sleep 60"]{healthcheck}
+                  api:
+                    command: ["sh", "-c", "sleep 60"]
+                    depends_on:
+                      - name: db
+                        condition: healthy
+            "#
         )
     };
     fs::write(&config_path, yaml(""))?;
@@ -7156,10 +7223,19 @@ mod reservations {
         // `db` has no healthcheck, so `app` never becomes ready on its own.
         let config_path = root.path().join("own").join("micromux.yaml");
         let yaml = |resource: &str| {
-            format!(
-                "version: \"1\"\nservices:\n  db:\n    command: [\"sh\", \"-c\", \"sleep 60\"]\n  \
-                 app:\n    command: [\"sh\", \"-c\", \"sleep 60\"]\n    resource: {resource}\n    \
-                 depends_on:\n      - name: db\n        condition: healthy\n"
+            indoc::formatdoc!(
+                "
+                    version: \"1\"
+                    services:
+                      db:
+                        command: [\"sh\", \"-c\", \"sleep 60\"]
+                      app:
+                        command: [\"sh\", \"-c\", \"sleep 60\"]
+                        resource: {resource}
+                        depends_on:
+                          - name: db
+                            condition: healthy
+                "
             )
         };
         fs::write(&config_path, yaml("desk"))?;
@@ -7708,8 +7784,13 @@ mod reservations {
         let dir = tempfile::tempdir()?;
         let config_path = dir.path().join("micromux.yaml");
         let yaml = |resource: &str| {
-            format!(
-                "version: \"1\"\nservices:\n  app:\n    command: [\"sh\", \"-c\", \"sleep 60\"]\n{resource}"
+            indoc::formatdoc!(
+                "
+                    version: \"1\"
+                    services:
+                      app:
+                        command: [\"sh\", \"-c\", \"sleep 60\"]
+                    {resource}"
             )
         };
         fs::write(&config_path, yaml(""))?;
@@ -7798,8 +7879,14 @@ mod reservations {
         let own = registered(&registry, root.path(), "own")?;
         let config_path = root.path().join("micromux.yaml");
         let yaml = |command: &str| {
-            format!(
-                "version: \"1\"\nservices:\n  app:\n    command: [\"sh\", \"-c\", \"{command}\"]\n    resource: desk\n"
+            indoc::formatdoc!(
+                "
+                    version: \"1\"
+                    services:
+                      app:
+                        command: [\"sh\", \"-c\", \"{command}\"]
+                        resource: desk
+                "
             )
         };
         fs::write(&config_path, yaml("sleep 60"))?;

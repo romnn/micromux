@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use color_eyre::eyre;
 use micromux_proxy::protocol::{Registration, RouteTarget};
+use micromux_proxy::test_ports;
 use micromux_proxy::{
     PortPreference, ProxyLauncher, ProxyPaths, Registrar, ServeOptions, ensure_proxy, serve,
 };
@@ -12,9 +13,6 @@ use similar_asserts::assert_eq;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_util::sync::CancellationToken;
-
-#[path = "../src/test_ports.rs"]
-mod test_ports;
 
 /// A proxy running in this process on an ephemeral port.
 struct Proxy {

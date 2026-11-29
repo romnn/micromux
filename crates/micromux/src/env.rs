@@ -705,7 +705,11 @@ mod tests {
 
     #[test]
     fn dotenv_parse_basic() -> eyre::Result<()> {
-        let env = parse_dotenv("FOO=bar\n# comment\nexport BAZ=qux\n")?;
+        let env = parse_dotenv(indoc::indoc! {r"
+            FOO=bar
+            # comment
+            export BAZ=qux
+        "})?;
         assert_eq!(env.inner.get("FOO").map(RawValue::as_str), Some("bar"));
         assert_eq!(env.inner.get("BAZ").map(RawValue::as_str), Some("qux"));
         Ok(())
@@ -870,7 +874,10 @@ mod tests {
 
     #[test]
     fn dotenv_allows_export_with_extra_whitespace() -> eyre::Result<()> {
-        let env = parse_dotenv("export   FOO=bar\nexport\tBAZ=qux\n")?;
+        let env = parse_dotenv(indoc::indoc! {"
+            export   FOO=bar
+            export\tBAZ=qux
+        "})?;
         assert_eq!(env.inner.get("FOO").map(RawValue::as_str), Some("bar"));
         assert_eq!(env.inner.get("BAZ").map(RawValue::as_str), Some("qux"));
         Ok(())
@@ -878,7 +885,10 @@ mod tests {
 
     #[test]
     fn dotenv_strips_inline_comments_outside_quotes() -> eyre::Result<()> {
-        let env = parse_dotenv("FOO=bar # comment\nBAR=\"x # y\" # z\n")?;
+        let env = parse_dotenv(indoc::indoc! {"
+            FOO=bar # comment
+            BAR=\"x # y\" # z
+        "})?;
         assert_eq!(env.inner.get("FOO").map(RawValue::as_str), Some("bar"));
         assert_eq!(env.inner.get("BAR").map(RawValue::as_str), Some("x # y"));
         Ok(())
@@ -889,14 +899,20 @@ mod tests {
         let env = parse_dotenv("A=\"x\\n\\\"y\\\"\\\\z\"\n")?;
         assert_eq!(
             env.inner.get("A").map(RawValue::as_str),
-            Some("x\n\"y\"\\z")
+            Some(indoc::indoc! {"
+                x
+                \"y\"\\z"})
         );
         Ok(())
     }
 
     #[test]
     fn single_quoted_values_are_literal_after_expansion() -> eyre::Result<()> {
-        let env = parse_dotenv("PASS='s3cr$t!'\nLIT='${X}'\nDOLLARS='$$'\n")?;
+        let env = parse_dotenv(indoc::indoc! {r"
+            PASS='s3cr$t!'
+            LIT='${X}'
+            DOLLARS='$$'
+        "})?;
         let out = expand_env_values(&env, &HashMap::new(), &|_| false)?;
         assert_eq!(out.inner.get("PASS").map(String::as_str), Some("s3cr$t!"));
         assert_eq!(out.inner.get("LIT").map(String::as_str), Some("${X}"));
@@ -919,7 +935,10 @@ mod tests {
 
     #[test]
     fn dotenv_stray_quote_does_not_disable_comment_stripping() -> eyre::Result<()> {
-        let env = parse_dotenv("FOO=don't # comment\nPRICE=5\" # usd\n")?;
+        let env = parse_dotenv(indoc::indoc! {"
+            FOO=don't # comment
+            PRICE=5\" # usd
+        "})?;
         assert_eq!(env.inner.get("FOO").map(RawValue::as_str), Some("don't"));
         assert_eq!(env.inner.get("PRICE").map(RawValue::as_str), Some("5\""));
         Ok(())
@@ -990,10 +1009,14 @@ mod tests {
         "$(date)",
         "C:\\new\\table",
         "\\\\ in the middle",
-        "line\nbreak",
+        indoc::indoc! {r"
+            line
+            break"},
         "crlf\r\nbreak",
         "trailing newline\n",
-        "newline\nthen a quote\"",
+        indoc::indoc! {"
+            newline
+            then a quote\""},
         "\\n is no newline",
         "tab\there",
         "carriage\rreturn",
@@ -1022,7 +1045,12 @@ mod tests {
             ("PLAIN", "20001"),
             ("EMPTY", ""),
             ("URL", "postgres://u:p@127.0.0.1:${PORT}/db"),
-            ("ESCAPED", "a\"b\\c\nd$e"),
+            (
+                "ESCAPED",
+                indoc::indoc! {"
+                a\"b\\c
+                d$e"},
+            ),
             ("RAW", "tab\tand\rcarriage"),
             ("ENDS_IN_QUOTE", "--flag=\"x\""),
         ])?;

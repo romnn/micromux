@@ -290,73 +290,74 @@ fn breakable(text: &str) -> String {
 ///
 /// Without JavaScript the filter and the theme switch stay hidden and the page works as a plain
 /// list.
-const SCRIPT: &str = r#"<script>
-(() => {
-  const root = document.documentElement;
-  const button = document.getElementById("theme");
-  const themes = ["auto", "light", "dark"];
-  const labels = { auto: "◐ Auto", light: "☀ Light", dark: "☾ Dark" };
-  const show = (theme) => {
-    if (theme === "auto") delete root.dataset.theme; else root.dataset.theme = theme;
-    button.textContent = labels[theme];
-  };
-  // A browser that denies storage throws; the switch then works without remembering
-  let theme = "auto";
-  try { theme = localStorage.getItem("micromux-theme"); } catch {}
-  if (!themes.includes(theme)) theme = "auto";
-  show(theme);
-  button.hidden = false;
-  button.addEventListener("click", () => {
-    theme = themes[(themes.indexOf(theme) + 1) % themes.length];
-    try { localStorage.setItem("micromux-theme", theme); } catch {}
-    show(theme);
-  });
+const SCRIPT: &str = indoc::indoc! {r#"
+    <script>
+    (() => {
+      const root = document.documentElement;
+      const button = document.getElementById("theme");
+      const themes = ["auto", "light", "dark"];
+      const labels = { auto: "◐ Auto", light: "☀ Light", dark: "☾ Dark" };
+      const show = (theme) => {
+        if (theme === "auto") delete root.dataset.theme; else root.dataset.theme = theme;
+        button.textContent = labels[theme];
+      };
+      // A browser that denies storage throws; the switch then works without remembering
+      let theme = "auto";
+      try { theme = localStorage.getItem("micromux-theme"); } catch {}
+      if (!themes.includes(theme)) theme = "auto";
+      show(theme);
+      button.hidden = false;
+      button.addEventListener("click", () => {
+        theme = themes[(themes.indexOf(theme) + 1) % themes.length];
+        try { localStorage.setItem("micromux-theme", theme); } catch {}
+        show(theme);
+      });
 
-  const filter = document.getElementById("filter");
-  if (!filter) return;
-  filter.hidden = false;
-  const sessions = [...document.querySelectorAll("details")];
-  // Which sessions were unfolded when a search began, restored once it is cleared
-  let unfolded = null;
-  filter.addEventListener("input", () => {
-    const query = filter.value.trim().toLowerCase();
-    if (query && !unfolded) unfolded = sessions.map((session) => session.open);
-    sessions.forEach((session, index) => {
-      const rows = [...session.querySelectorAll("tr")];
-      if (!query) {
-        session.hidden = false;
-        if (unfolded) session.open = unfolded[index];
-        rows.forEach((row) => (row.hidden = false));
-        return;
-      }
-      const about = session.querySelector("summary").textContent + " " +
-        session.querySelector(".path").textContent;
-      const named = about.toLowerCase().includes(query);
-      const matching = rows.filter((row) =>
-        (row.querySelector("a").href + " " + row.textContent).toLowerCase().includes(query));
-      session.hidden = !named && matching.length === 0;
-      session.open = !session.hidden;
-      rows.forEach((row) => (row.hidden = matching.length > 0 && !matching.includes(row)));
-    });
-    if (!query) unfolded = null;
-  });
-  filter.addEventListener("keydown", (event) => {
-    if (event.key === "Enter" && filter.value.trim()) {
-      const link = document.querySelector("details[open]:not([hidden]) tr:not([hidden]) a");
-      if (link) location.href = link.href;
-    } else if (event.key === "Escape") {
-      filter.value = "";
-      filter.dispatchEvent(new Event("input"));
-    }
-  });
-  document.addEventListener("keydown", (event) => {
-    if (event.key === "/" && document.activeElement !== filter) {
-      event.preventDefault();
-      filter.focus();
-    }
-  });
-})();
-</script>"#;
+      const filter = document.getElementById("filter");
+      if (!filter) return;
+      filter.hidden = false;
+      const sessions = [...document.querySelectorAll("details")];
+      // Which sessions were unfolded when a search began, restored once it is cleared
+      let unfolded = null;
+      filter.addEventListener("input", () => {
+        const query = filter.value.trim().toLowerCase();
+        if (query && !unfolded) unfolded = sessions.map((session) => session.open);
+        sessions.forEach((session, index) => {
+          const rows = [...session.querySelectorAll("tr")];
+          if (!query) {
+            session.hidden = false;
+            if (unfolded) session.open = unfolded[index];
+            rows.forEach((row) => (row.hidden = false));
+            return;
+          }
+          const about = session.querySelector("summary").textContent + " " +
+            session.querySelector(".path").textContent;
+          const named = about.toLowerCase().includes(query);
+          const matching = rows.filter((row) =>
+            (row.querySelector("a").href + " " + row.textContent).toLowerCase().includes(query));
+          session.hidden = !named && matching.length === 0;
+          session.open = !session.hidden;
+          rows.forEach((row) => (row.hidden = matching.length > 0 && !matching.includes(row)));
+        });
+        if (!query) unfolded = null;
+      });
+      filter.addEventListener("keydown", (event) => {
+        if (event.key === "Enter" && filter.value.trim()) {
+          const link = document.querySelector("details[open]:not([hidden]) tr:not([hidden]) a");
+          if (link) location.href = link.href;
+        } else if (event.key === "Escape") {
+          filter.value = "";
+          filter.dispatchEvent(new Event("input"));
+        }
+      });
+      document.addEventListener("keydown", (event) => {
+        if (event.key === "/" && document.activeElement !== filter) {
+          event.preventDefault();
+          filter.focus();
+        }
+      });
+    })();
+    </script>"#};
 
 /// The page's style: light or dark as the browser prefers, unless the theme switch chose one.
 const STYLE: &str = "\

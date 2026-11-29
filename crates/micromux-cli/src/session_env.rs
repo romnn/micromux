@@ -246,9 +246,10 @@ async fn not_running_or(
             return Ok(None);
         }
     }
-    Err(crate::Error::Message(format!(
-        "{err}\nnote: a session runs for {}, so --if-running does not skip it; it is starting, \
-         stopping, or runs without a control plane",
+    Err(crate::Error::Message(indoc::formatdoc!(
+        r"
+            {err}
+            note: a session runs for {}, so --if-running does not skip it; it is starting, stopping, or runs without a control plane",
         config_path.display()
     )))
 }
@@ -454,7 +455,14 @@ mod tests {
         assert_eq!(shell_quote(""), "''");
         assert_eq!(shell_quote("two words"), "'two words'");
         assert_eq!(shell_quote("it's"), r"'it'\''s'");
-        assert_eq!(shell_quote("line\nbreak"), "'line\nbreak'");
+        assert_eq!(
+            shell_quote(indoc::indoc! {r"
+            line
+            break"}),
+            indoc::indoc! {r"
+            'line
+            break'"}
+        );
         assert_eq!(shell_quote("$HOME"), "'$HOME'");
         assert_eq!(shell_quote("~/dir"), "'~/dir'");
         assert_eq!(shell_quote("a\"b"), "'a\"b'");
@@ -470,7 +478,9 @@ mod tests {
             "two words",
             "it's",
             "a'b'c",
-            "line\nbreak",
+            indoc::indoc! {r"
+                line
+                break"},
             "$(echo x)",
             "\\",
         ] {
@@ -490,13 +500,25 @@ mod tests {
         // Default lines
         assert_eq!(
             env(&variables, &[], EnvFormat::Env)?,
-            rendered("A=1\nB='two words'\n", &["NOT-SHELL"])
+            rendered(
+                indoc::indoc! {r"
+                A=1
+                B='two words'
+            "},
+                &["NOT-SHELL"]
+            )
         );
 
         // Export lines
         assert_eq!(
             env(&variables, &[], EnvFormat::Shell)?,
-            rendered("export A=1\nexport B='two words'\n", &["NOT-SHELL"])
+            rendered(
+                indoc::indoc! {r"
+                export A=1
+                export B='two words'
+            "},
+                &["NOT-SHELL"]
+            )
         );
         Ok(())
     }
@@ -528,7 +550,13 @@ mod tests {
         // Several names, or another format, keep the format's shape.
         assert_eq!(
             env(&variables, &names(&["C", "A"]), EnvFormat::Env)?,
-            rendered("A='one value'\nC=3\n", &[])
+            rendered(
+                indoc::indoc! {r"
+                A='one value'
+                C=3
+            "},
+                &[]
+            )
         );
         assert_eq!(
             env(&variables, &names(&["B"]), EnvFormat::Shell)?,
@@ -536,7 +564,14 @@ mod tests {
         );
         assert_eq!(
             env(&variables, &names(&["B"]), EnvFormat::Json)?,
-            rendered("{\n  \"B\": \"2\"\n}\n", &[])
+            rendered(
+                indoc::indoc! {"
+                {
+                  \"B\": \"2\"
+                }
+            "},
+                &[]
+            )
         );
         Ok(())
     }

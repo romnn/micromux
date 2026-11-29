@@ -44,8 +44,14 @@ struct Session {
 }
 
 fn build_session(dir: &Path, command: &str) -> eyre::Result<Session> {
-    let yaml =
-        format!("version: 1\nservices:\n  svc:\n    command: [\"sh\", \"-c\", \"{command}\"]\n");
+    let yaml = indoc::formatdoc!(
+        "
+            version: 1
+            services:
+              svc:
+                command: [\"sh\", \"-c\", \"{command}\"]
+        "
+    );
     build_session_yaml(dir, &yaml)
 }
 
@@ -130,7 +136,12 @@ async fn describe_reports_the_session_name_and_allocated_ports() -> eyre::Result
     let dir = unique_dir("describe-session")?;
     let session = build_session_yaml(
         dir.path(),
-        "version: 1\nsession: { name: described }\nallocate_ports: [APP_PORT]\nservices: {}\n",
+        indoc::indoc! {r"
+            version: 1
+            session: { name: described }
+            allocate_ports: [APP_PORT]
+            services: {}
+        "},
     )?;
 
     let mut client = Client::connect(&session.endpoint).await?;
@@ -162,17 +173,18 @@ async fn environment_crosses_the_socket() -> eyre::Result<()> {
     std::fs::write(dir.path().join("svc.env"), "FROM_ENV_FILE=from-file\n")?;
     let session = build_session_yaml(
         dir.path(),
-        r#"version: 1
-allocate_ports: [ENVIRONMENT_TEST_PORT]
-services:
-  svc:
-    name: Display Name
-    command: ["sh", "-c", "sleep 60"]
-    env_file: svc.env
-    environment:
-      INLINE: "inline ${FROM_ENV_FILE}"
-      ENVIRONMENT_TEST_PORT: "1"
-"#,
+        indoc::indoc! {r#"
+            version: 1
+            allocate_ports: [ENVIRONMENT_TEST_PORT]
+            services:
+              svc:
+                name: Display Name
+                command: ["sh", "-c", "sleep 60"]
+                env_file: svc.env
+                environment:
+                  INLINE: "inline ${FROM_ENV_FILE}"
+                  ENVIRONMENT_TEST_PORT: "1"
+        "#},
     )?;
     let mut client = Client::connect(&session.endpoint).await?;
 
@@ -265,8 +277,13 @@ async fn only_the_session_environment_carries_the_session_env_file() -> eyre::Re
     std::fs::write(dir.path().join("session.env"), "SESSION_SECRET=s3cr3t\n")?;
     let session = build_session_yaml(
         dir.path(),
-        "version: 1\nenv_file: session.env\nservices:\n  svc:\n    command: [\"sh\", \"-c\", \
-         \"sleep 60\"]\n",
+        indoc::indoc! {"
+            version: 1
+            env_file: session.env
+            services:
+              svc:
+                command: [\"sh\", \"-c\", \"sleep 60\"]
+        "},
     )?;
     let mut client = Client::connect(&session.endpoint).await?;
 
@@ -297,17 +314,18 @@ async fn health_history_is_oldest_first_and_unknown_services_are_typed() -> eyre
     let dir = unique_dir("health-history")?;
     let session = build_session_yaml(
         dir.path(),
-        r#"version: 1
-services:
-  svc:
-    command: ["sh", "-c", "sleep 60"]
-    healthcheck:
-      test: ["CMD-SHELL", "echo unhealthy; exit 1"]
-      start_delay: "10ms"
-      interval: "100ms"
-      timeout: "1s"
-      retries: 20
-"#,
+        indoc::indoc! {r#"
+            version: 1
+            services:
+              svc:
+                command: ["sh", "-c", "sleep 60"]
+                healthcheck:
+                  test: ["CMD-SHELL", "echo unhealthy; exit 1"]
+                  start_delay: "10ms"
+                  interval: "100ms"
+                  timeout: "1s"
+                  retries: 20
+        "#},
     )?;
 
     let response = request_until(
@@ -581,7 +599,13 @@ async fn descriptions_include_live_git_context() -> eyre::Result<()> {
         .status()
         .await?;
     assert!(initialized.success());
-    let session = build_session_yaml(directory.path(), "version: 1\nservices: {}\n")?;
+    let session = build_session_yaml(
+        directory.path(),
+        indoc::indoc! {r"
+        version: 1
+        services: {}
+    "},
+    )?;
     let mut client = Client::connect(&session.endpoint).await?;
     let git = client
         .describe()
@@ -739,13 +763,14 @@ async fn reconcile_dry_run_and_apply_cross_the_socket() -> eyre::Result<()> {
     let config_path = dir.path().join("micromux.yaml");
     std::fs::write(
         &config_path,
-        r#"version: 1
-services:
-  svc:
-    command: ["sh", "-c", "sleep 60"]
-  added:
-    command: ["sh", "-c", "sleep 60"]
-"#,
+        indoc::indoc! {r#"
+            version: 1
+            services:
+              svc:
+                command: ["sh", "-c", "sleep 60"]
+              added:
+                command: ["sh", "-c", "sleep 60"]
+        "#},
     )?;
     let mut client = Client::connect(&session.endpoint).await?;
 
@@ -788,12 +813,13 @@ services:
 #[tokio::test]
 async fn reconcile_order_is_visible_over_the_socket_without_new_runs() -> eyre::Result<()> {
     let dir = unique_dir("reconcile-order")?;
-    let yaml = r#"version: 1
-services:
-  api: {command: ["sh", "-c", "sleep 60"]}
-  worker: {command: ["sh", "-c", "sleep 60"]}
-  query: {command: ["sh", "-c", "sleep 60"]}
-"#;
+    let yaml = indoc::indoc! {r#"
+        version: 1
+        services:
+          api: {command: ["sh", "-c", "sleep 60"]}
+          worker: {command: ["sh", "-c", "sleep 60"]}
+          query: {command: ["sh", "-c", "sleep 60"]}
+    "#};
     let session = build_session_yaml(dir.path(), yaml)?;
     let Response::Services(before) = request_until(&session.endpoint, Request::ListServices, |response| {
         matches!(response, Response::Services(services) if services.iter().all(|service| service.execution == micromux::Execution::Running))
@@ -802,12 +828,13 @@ services:
     };
     std::fs::write(
         dir.path().join("micromux.yaml"),
-        r#"version: 1
-services:
-  api: {command: ["sh", "-c", "sleep 60"]}
-  query: {command: ["sh", "-c", "sleep 60"]}
-  worker: {command: ["sh", "-c", "sleep 60"]}
-"#,
+        indoc::indoc! {r#"
+            version: 1
+            services:
+              api: {command: ["sh", "-c", "sleep 60"]}
+              query: {command: ["sh", "-c", "sleep 60"]}
+              worker: {command: ["sh", "-c", "sleep 60"]}
+        "#},
     )?;
     let mut client = Client::connect(&session.endpoint).await?;
     let Response::Reconcile(preview) = client
@@ -865,44 +892,46 @@ fn routed_owners(routes: &[micromux::Route]) -> Vec<(&str, u16, Option<&str>)> {
 }
 
 /// Routes `app` to `web`, `api` to `api`, and `admin` to a port no service lists.
-const ROUTED_BEFORE: &str = r#"version: 1
-routes:
-  - host: app
-    port: 41001
-  - host: api
-    port: 41002
-  - host: admin
-    port: 41003
-services:
-  web:
-    command: ["sh", "-c", "sleep 60"]
-    ports: [41001]
-  api:
-    command: ["sh", "-c", "sleep 60"]
-    ports: [41002]
-"#;
+const ROUTED_BEFORE: &str = indoc::indoc! {r#"
+    version: 1
+    routes:
+      - host: app
+        port: 41001
+      - host: api
+        port: 41002
+      - host: admin
+        port: 41003
+    services:
+      web:
+        command: ["sh", "-c", "sleep 60"]
+        ports: [41001]
+      api:
+        command: ["sh", "-c", "sleep 60"]
+        ports: [41002]
+"#};
 
 /// Removes `api`, moves port 41001 from `web` to the new `frontend`, and adds `admin` for the
 /// port nothing listed before.
-const ROUTED_AFTER: &str = r#"version: 1
-routes:
-  - host: app
-    port: 41001
-  - host: api
-    port: 41002
-  - host: admin
-    port: 41003
-services:
-  web:
-    command: ["sh", "-c", "sleep 60"]
-    ports: [41004]
-  frontend:
-    command: ["sh", "-c", "sleep 60"]
-    ports: [41001]
-  admin:
-    command: ["sh", "-c", "sleep 60"]
-    ports: [41003]
-"#;
+const ROUTED_AFTER: &str = indoc::indoc! {r#"
+    version: 1
+    routes:
+      - host: app
+        port: 41001
+      - host: api
+        port: 41002
+      - host: admin
+        port: 41003
+    services:
+      web:
+        command: ["sh", "-c", "sleep 60"]
+        ports: [41004]
+      frontend:
+        command: ["sh", "-c", "sleep 60"]
+        ports: [41001]
+      admin:
+        command: ["sh", "-c", "sleep 60"]
+        ports: [41003]
+"#};
 
 /// After a reconcile, `Describe` (behind `ctl describe` and MCP `get_session_urls`) and the
 /// in-process summary the TUI reads name each route's new owner, exactly as a session started
@@ -961,9 +990,14 @@ async fn reconcile_republishes_route_owners() -> eyre::Result<()> {
     // `restart_all` reloads the config too, so swapping the ports back moves `app` back to `web`.
     std::fs::write(
         dir.path().join("micromux.yaml"),
-        ROUTED_AFTER
-            .replace("[41004]", "[41001]")
-            .replace("ports: [41001]\n  admin", "ports: [41004]\n  admin"),
+        ROUTED_AFTER.replace("[41004]", "[41001]").replace(
+            indoc::indoc! {r"
+                ports: [41001]
+                  admin"},
+            indoc::indoc! {r"
+                ports: [41004]
+                  admin"},
+        ),
     )?;
     let restarted = client.request(Request::RestartAll).await?;
     assert!(
@@ -993,19 +1027,20 @@ async fn dynamic_service_lifecycle_and_capabilities_cross_the_socket() -> eyre::
     let dir = unique_dir("dynamic")?;
     let session = build_session_yaml(
         dir.path(),
-        r#"version: 1
-control:
-  dynamic_services:
-    enabled: true
-    allowed_working_roots: [.]
-    max_services: 2
-    max_lifetime: 1h
-services:
-  svc:
-    command: ["sh", "-c", "sleep 60"]
-    environment:
-      CLONED_SECRET: hidden
-"#,
+        indoc::indoc! {r#"
+            version: 1
+            control:
+              dynamic_services:
+                enabled: true
+                allowed_working_roots: [.]
+                max_services: 2
+                max_lifetime: 1h
+            services:
+              svc:
+                command: ["sh", "-c", "sleep 60"]
+                environment:
+                  CLONED_SECRET: hidden
+        "#},
     )?;
     let mut client = Client::connect(&session.endpoint).await?;
     let before_caps = dynamic_caps(&mut client).await?;
@@ -1097,14 +1132,15 @@ async fn renew_preserves_revision_and_guards_stale_replacements_over_the_socket(
     let dir = unique_dir("renew")?;
     let session = build_session_yaml(
         dir.path(),
-        r#"version: 1
-control:
-  dynamic_services:
-    enabled: true
-services:
-  svc:
-    command: ["sh", "-c", "sleep 60"]
-"#,
+        indoc::indoc! {r#"
+            version: 1
+            control:
+              dynamic_services:
+                enabled: true
+            services:
+              svc:
+                command: ["sh", "-c", "sleep 60"]
+        "#},
     )?;
     let mut client = Client::connect(&session.endpoint).await?;
     let created = client
@@ -1155,14 +1191,15 @@ async fn service_events_page_and_bound_over_the_socket() -> eyre::Result<()> {
     let dir = unique_dir("events")?;
     let session = build_session_yaml(
         dir.path(),
-        r#"version: 1
-control:
-  dynamic_services:
-    enabled: true
-services:
-  svc:
-    command: ["sh", "-c", "sleep 60"]
-"#,
+        indoc::indoc! {r#"
+            version: 1
+            control:
+              dynamic_services:
+                enabled: true
+            services:
+              svc:
+                command: ["sh", "-c", "sleep 60"]
+        "#},
     )?;
     let mut client = Client::connect(&session.endpoint).await?;
     let created = client
@@ -1532,8 +1569,13 @@ async fn shutdown_request_stops_the_session_and_removes_the_endpoint() -> eyre::
 #[tokio::test]
 async fn a_reservation_wait_confirms_a_grant_without_extending_it() -> eyre::Result<()> {
     let dir = unique_dir("reservation-wait")?;
-    let yaml = "version: 1\nservices:\n  svc:\n    command: [\"sh\", \"-c\", \"sleep 60\"]\n    \
-                resource: desk\n";
+    let yaml = indoc::indoc! {"
+        version: 1
+        services:
+          svc:
+            command: [\"sh\", \"-c\", \"sleep 60\"]
+            resource: desk
+    "};
     let session = build_session_yaml(dir.path(), yaml)?;
     request_until(&session.endpoint, Request::ListServices, |response| {
         matches!(response, Response::Services(services)
@@ -1592,8 +1634,13 @@ async fn a_reservation_wait_confirms_a_grant_without_extending_it() -> eyre::Res
 #[tokio::test]
 async fn only_the_own_project_controls_tagged_services_over_the_socket() -> eyre::Result<()> {
     let dir = unique_dir("identify")?;
-    let yaml = "version: 1\nservices:\n  svc:\n    command: [\"sh\", \"-c\", \"sleep 60\"]\n    \
-                resource: desk\n";
+    let yaml = indoc::indoc! {"
+        version: 1
+        services:
+          svc:
+            command: [\"sh\", \"-c\", \"sleep 60\"]
+            resource: desk
+    "};
     let session = build_session_yaml(dir.path(), yaml)?;
     request_until(&session.endpoint, Request::ListServices, |response| {
         matches!(response, Response::Services(services)

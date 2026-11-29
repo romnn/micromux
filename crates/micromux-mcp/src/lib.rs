@@ -4036,20 +4036,21 @@ mod tests {
     fn boot_dynamic_mcp_session(
         project_dir: &std::path::Path,
     ) -> eyre::Result<(RunningMcpSession, String)> {
-        let yaml = r#"version: 1
-control:
-  dynamic_services:
-    enabled: true
-    allowed_working_roots: [.]
-    max_services: 2
-    max_lifetime: 1m
-services:
-  base:
-    command: ["sh", "-c", "sleep 60"]
-  disabled:
-    command: ["sh", "-c", "sleep 60"]
-    disabled: true
-"#;
+        let yaml = indoc::indoc! {r#"
+            version: 1
+            control:
+              dynamic_services:
+                enabled: true
+                allowed_working_roots: [.]
+                max_services: 2
+                max_lifetime: 1m
+            services:
+              base:
+                command: ["sh", "-c", "sleep 60"]
+              disabled:
+                command: ["sh", "-c", "sleep 60"]
+                disabled: true
+        "#};
         boot_mcp_session_with_yaml(project_dir, "mcp-dynamic-test", yaml)
     }
 
@@ -4583,17 +4584,18 @@ services:
     #[tokio::test]
     async fn get_health_history_returns_attempts_oldest_first() -> eyre::Result<()> {
         let project = tempfile::tempdir()?;
-        let yaml = r#"version: 1
-services:
-  svc:
-    command: ["sh", "-c", "sleep 60"]
-    healthcheck:
-      test: ["CMD-SHELL", "echo probe-output; exit 1"]
-      start_delay: "10ms"
-      interval: "50ms"
-      timeout: "1s"
-      retries: 50
-"#;
+        let yaml = indoc::indoc! {r#"
+            version: 1
+            services:
+              svc:
+                command: ["sh", "-c", "sleep 60"]
+                healthcheck:
+                  test: ["CMD-SHELL", "echo probe-output; exit 1"]
+                  start_delay: "10ms"
+                  interval: "50ms"
+                  timeout: "1s"
+                  retries: 50
+        "#};
         let (session, selector) =
             boot_mcp_session_with_yaml(project.path(), "mcp-health-history-test", yaml)?;
         let mut server = session.server();
@@ -4645,16 +4647,17 @@ services:
     fn boot_env_session(project: &std::path::Path) -> eyre::Result<(RunningMcpSession, String)> {
         std::fs::write(project.join("svc.env"), "FROM_ENV_FILE=from-file\n")?;
         std::fs::write(project.join("session.env"), "SESSION_SECRET=s3ss10n\n")?;
-        let yaml = r#"version: 1
-allocate_ports: [MCP_ENV_TEST_PORT]
-env_file: session.env
-services:
-  svc:
-    command: ["sh", "-c", "sleep 60"]
-    env_file: svc.env
-    environment:
-      SECRET: "s3cr3t"
-"#;
+        let yaml = indoc::indoc! {r#"
+            version: 1
+            allocate_ports: [MCP_ENV_TEST_PORT]
+            env_file: session.env
+            services:
+              svc:
+                command: ["sh", "-c", "sleep 60"]
+                env_file: svc.env
+                environment:
+                  SECRET: "s3cr3t"
+        "#};
         boot_mcp_session_with_yaml(project, "mcp-env-test", yaml)
     }
 
@@ -4736,9 +4739,17 @@ services:
         let project = tempfile::tempdir()?;
         // `viewer` needs the same resource but does not run, which a grant once listed as a
         // service to start.
-        let yaml = "version: 1\nservices:\n  app:\n    command: [\"sh\", \"-c\", \"sleep 60\"]\n    \
-                    resource: desk\n  viewer:\n    command: [\"sh\", \"-c\", \"sleep 60\"]\n    \
-                    resource: desk\n    disabled: true\n";
+        let yaml = indoc::indoc! {"
+            version: 1
+            services:
+              app:
+                command: [\"sh\", \"-c\", \"sleep 60\"]
+                resource: desk
+              viewer:
+                command: [\"sh\", \"-c\", \"sleep 60\"]
+                resource: desk
+                disabled: true
+        "};
         let (session, _) =
             boot_mcp_session_with_yaml(project.path(), "mcp-reservation-test", yaml)?;
         let mut server = session.server();
@@ -4865,22 +4876,23 @@ services:
         server.cwd = project.path().to_path_buf();
         std::fs::write(
             project.path().join("micromux.yaml"),
-            r#"version: 1
-control:
-  dynamic_services:
-    enabled: true
-    allowed_working_roots: [.]
-    max_services: 2
-    max_lifetime: 1m
-services:
-  base:
-    command: ["sh", "-c", "sleep 60"]
-  disabled:
-    command: ["sh", "-c", "sleep 60"]
-    disabled: true
-  added:
-    command: ["sh", "-c", "sleep 60"]
-"#,
+            indoc::indoc! {r#"
+                version: 1
+                control:
+                  dynamic_services:
+                    enabled: true
+                    allowed_working_roots: [.]
+                    max_services: 2
+                    max_lifetime: 1m
+                services:
+                  base:
+                    command: ["sh", "-c", "sleep 60"]
+                  disabled:
+                    command: ["sh", "-c", "sleep 60"]
+                    disabled: true
+                  added:
+                    command: ["sh", "-c", "sleep 60"]
+            "#},
         )?;
 
         let Json(dry_run) = server
@@ -5091,20 +5103,21 @@ services:
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn ensure_ready_runs_jobs_to_completion() -> eyre::Result<()> {
         let project = tempfile::tempdir()?;
-        let yaml = r#"version: 1
-services:
-  seed:
-    kind: job
-    command: ["sh", "-c", "sleep 2"]
-  reset:
-    kind: job
-    run: manual
-    command: ["sh", "-c", "true"]
-  off:
-    kind: job
-    disabled: true
-    command: ["sh", "-c", "true"]
-"#;
+        let yaml = indoc::indoc! {r#"
+            version: 1
+            services:
+              seed:
+                kind: job
+                command: ["sh", "-c", "sleep 2"]
+              reset:
+                kind: job
+                run: manual
+                command: ["sh", "-c", "true"]
+              off:
+                kind: job
+                disabled: true
+                command: ["sh", "-c", "true"]
+        "#};
         let (session, selector) =
             boot_mcp_session_with_yaml(project.path(), "mcp-jobs-test", yaml)?;
         let mut server = session.server();

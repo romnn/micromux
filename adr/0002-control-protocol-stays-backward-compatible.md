@@ -63,7 +63,7 @@ It follows the same idea: every proxy accepts older sessions, and a session whos
 
 - `crates/micromux-control/src/protocol.rs`: `PROTOCOL_VERSION`, `ProtocolVersion::is_compatible_with`, `ProtocolVersion::supports`, and their tests; the 4.x line has no revision constant yet
 - `crates/micromux-control/src/client.rs`: `Client::describe` and the versioned subscription
-- `crates/micromux-control/src/server/unix.rs`: `handle_connection`, which rejects an unknown request with `BadRequest`
+- `crates/micromux-control/src/server/unix/mod.rs`: `handle_connection`, which rejects an unknown request with `BadRequest`
 - `docs/content/docs/agent-control/control-plane.md`, "Protocol compatibility"
 - `docs/content/docs/installation.md`, on `micromux --version`
 - `AGENTS.md`, section "Versioning"

@@ -99,7 +99,9 @@ mod tests {
         "",
         " ",
         "\t",
-        "line one\nline two",
+        indoc::indoc! {r"
+            line one
+            line two"},
         "bell\u{7}",
         "~user",
         "KEY=value",

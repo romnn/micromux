@@ -20,25 +20,28 @@ struct Session {
     _runner: tokio::task::JoinHandle<Result<(), micromux::Error>>,
 }
 
-const SESSION_YAML: &str = r#"version: 1
-services:
-  svc:
-    command: ["sh", "-c", "echo attached-line-$$; sleep 60"]
-"#;
+const SESSION_YAML: &str = indoc::indoc! {r#"
+    version: 1
+    services:
+      svc:
+        command: ["sh", "-c", "echo attached-line-$$; sleep 60"]
+"#};
 
 /// A service that keeps emitting so its seq space grows well past a fresh instance's first seqs.
-const TICKER_YAML: &str = r#"version: 1
-services:
-  svc:
-    command: ["sh", "-c", "echo attached-line-$$; while true; do echo tick; sleep 0.1; done"]
-"#;
+const TICKER_YAML: &str = indoc::indoc! {r#"
+    version: 1
+    services:
+      svc:
+        command: ["sh", "-c", "echo attached-line-$$; while true; do echo tick; sleep 0.1; done"]
+"#};
 
 /// An interactive service that reports its PTY size after each line it reads.
-const INTERACTIVE_YAML: &str = r#"version: 1
-services:
-  svc:
-    command: ["sh", "-c", "while read line; do echo got:$$line; stty size; done"]
-"#;
+const INTERACTIVE_YAML: &str = indoc::indoc! {r#"
+    version: 1
+    services:
+      svc:
+        command: ["sh", "-c", "while read line; do echo got:$$line; stty size; done"]
+"#};
 
 fn unique_dir(prefix: &str) -> eyre::Result<tempfile::TempDir> {
     Ok(tempfile::Builder::new()

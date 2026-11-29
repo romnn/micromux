@@ -7,12 +7,16 @@
 //! PTY input and resize requests reach the session only through the [`TerminalControl`] given to
 //! [`ControlServer::with_terminal`]; without one the server refuses them.
 
-#[cfg(not(unix))]
-#[path = "server/unsupported.rs"]
-mod platform;
-#[cfg(unix)]
-#[path = "server/unix.rs"]
-mod platform;
+cfg_select! {
+    unix => {
+        mod unix;
+        use unix as platform;
+    }
+    _ => {
+        mod unsupported;
+        use unsupported as platform;
+    }
+}
 
 use std::path::Path;
 use std::sync::Arc;

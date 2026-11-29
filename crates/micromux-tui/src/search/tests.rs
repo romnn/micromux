@@ -634,7 +634,12 @@ async fn clicks_on_hints_only_close_the_prompt() -> eyre::Result<()> {
 async fn pastes_extend_the_query_up_to_its_limit() -> eyre::Result<()> {
     let mut app = app(SERVICES)?;
     press(&mut app, KeyCode::Char('/'));
-    app.handle_crossterm_event(&crossterm::event::Event::Paste("nee\ndle".to_string()));
+    app.handle_crossterm_event(&crossterm::event::Event::Paste(
+        indoc::indoc! {r"
+        nee
+        dle"}
+        .to_string(),
+    ));
     assert_eq!(app.search.prompt.as_deref(), Some("nee"));
 
     let long = format!("{}end", "x".repeat(1_000));

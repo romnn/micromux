@@ -13,9 +13,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
-#[path = "unix/environment_files.rs"]
 mod environment_files;
-#[path = "unix/log_reads.rs"]
 mod log_reads;
 
 use environment_files::EnvironmentFiles;
@@ -2119,7 +2117,12 @@ mod tests {
     fn unscheduled_session(directory: &std::path::Path) -> eyre::Result<UnscheduledSession> {
         use std::sync::Arc;
 
-        let yaml = "version: 1\nservices:\n  svc:\n    command: [\"true\"]\n";
+        let yaml = indoc::indoc! {"
+            version: 1
+            services:
+              svc:
+                command: [\"true\"]
+        "};
         let config_path = directory.join("micromux.yaml");
         std::fs::write(&config_path, yaml)?;
         let config_path = CanonicalConfigPath::new(config_path)?;
@@ -2280,7 +2283,10 @@ mod tests {
         use std::time::Duration;
 
         let directory = tempfile::tempdir()?;
-        let yaml = "version: 1\nservices: {}\n";
+        let yaml = indoc::indoc! {r"
+            version: 1
+            services: {}
+        "};
         let config_path = directory.path().join("micromux.yaml");
         std::fs::write(&config_path, yaml)?;
         let config_path = CanonicalConfigPath::new(config_path)?;

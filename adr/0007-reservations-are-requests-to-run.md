@@ -122,7 +122,7 @@ A dynamic clone keeps its inherited resource and fence, and a hand-over disables
 
 - `crates/micromux/src/scheduler/schedule.rs`: `has_pending_start`, the waiting start in `start_service_if_ready`, `record_resource_wait`
 - `crates/micromux/src/scheduler/reservations.rs`: `queue_for`, `admit`, `needs_resource`, `give_up_claims`, `start_ready`, `release`, `reserve`, `reservation_group`, `track`, `remove_idle_claims_on_stop`
-- `crates/micromux/src/scheduler.rs`: the run loop's command drain, `apply_enable`, `apply_restart`, `apply_restart_all`, `reject_resource_changes_of_started_services`, `await_handling_events`
+- `crates/micromux/src/scheduler/mod.rs`: the run loop's command drain, `apply_enable`, `apply_restart`, `apply_restart_all`, `reject_resource_changes_of_started_services`, `await_handling_events`
 - `crates/micromux/src/session/reservations.rs`: `join`, `reserve`, `yield_turn`, `poll`, `status`, `judge`
 - `crates/micromux-control/src/protocol.rs`: `PROTOCOL_VERSION`, `Request::ReservationStatus`
 - `crates/micromux-control/src/wait.rs`: `wait_for_reservation`

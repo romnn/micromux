@@ -302,19 +302,20 @@ mod tests {
     /// A config whose only route goes to `port`, which `web` lists, or `frontend` once `moved`.
     fn config(port: u16, moved: bool) -> String {
         let (web, frontend) = if moved { (0, port) } else { (port, 0) };
-        format!(
-            r#"version: 1
-routes:
-  - host: app
-    port: {port}
-services:
-  web:
-    command: ["sh", "-c", "sleep 60"]
-    ports: [{web}]
-  frontend:
-    command: ["sh", "-c", "sleep 60"]
-    ports: [{frontend}]
-"#
+        indoc::formatdoc!(
+            r#"
+                version: 1
+                routes:
+                  - host: app
+                    port: {port}
+                services:
+                  web:
+                    command: ["sh", "-c", "sleep 60"]
+                    ports: [{web}]
+                  frontend:
+                    command: ["sh", "-c", "sleep 60"]
+                    ports: [{frontend}]
+            "#
         )
     }
 

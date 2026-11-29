@@ -61,10 +61,16 @@ pub(crate) fn format_select_error(error: SelectError, client: &str) -> String {
     match error {
         SelectError::NoSession(report) => format_no_session(&report, client),
         SelectError::Ambiguous(ambiguous) => format_ambiguous(&ambiguous),
-        SelectError::Busy(message) if message.contains("protocol mismatch") => format!(
-            "{message}\nupgrade one side so the {client} client and session use compatible control protocol versions"
+        SelectError::Busy(message) if message.contains("protocol mismatch") => indoc::formatdoc!(
+            r"
+                {message}
+                upgrade one side so the {client} client and session use compatible control protocol versions"
         ),
-        SelectError::Busy(message) => format!("{message}\ntry again, or choose another session"),
+        SelectError::Busy(message) => indoc::formatdoc!(
+            r"
+            {message}
+            try again, or choose another session"
+        ),
         SelectError::Unsupported => {
             "the micromux control plane is not supported on this platform".to_string()
         }
@@ -75,10 +81,17 @@ pub(crate) fn format_select_error(error: SelectError, client: &str) -> String {
 fn format_no_session(report: &ProbeReport, client: &str) -> String {
     let mut message = report.summary.clone();
     if let Some(config_path) = &report.config_path {
-        let _ = write!(message, "\nconfig: {config_path}");
+        let _ = indoc::writedoc!(
+            message,
+            r"
+
+            config: {config_path}"
+        );
     }
     if !report.runtime_dirs.is_empty() {
-        message.push_str("\nruntime directories:");
+        message.push_str(indoc::indoc! {r"
+
+            runtime directories:"});
         for runtime_dir in &report.runtime_dirs {
             let status = if runtime_dir.usable {
                 "usable".to_string()
@@ -92,7 +105,9 @@ fn format_no_session(report: &ProbeReport, client: &str) -> String {
         }
     }
     if !report.socket_probes.is_empty() {
-        message.push_str("\nsocket probes:");
+        message.push_str(indoc::indoc! {r"
+
+            socket probes:"});
         for probe in &report.socket_probes {
             let _ = write!(message, "\n  {}", format_probe(probe));
         }
@@ -109,9 +124,11 @@ fn format_no_session(report: &ProbeReport, client: &str) -> String {
             "\n  … and {unlisted_absent} more endpoint(s) with nothing listening"
         );
     }
-    let _ = write!(
+    let _ = indoc::writedoc!(
         message,
-        "\nstart the session with `micromux serve` or the MCP `start_session` tool, then run `micromux {client}` again"
+        r"
+
+            start the session with `micromux serve` or the MCP `start_session` tool, then run `micromux {client}` again"
     );
     message
 }
@@ -131,7 +148,9 @@ fn format_probe(probe: &SocketProbeDetail) -> String {
 
 fn format_ambiguous(ambiguous: &AmbiguousSelection) -> String {
     let mut message = ambiguous.message.clone();
-    message.push_str("\nmatching sessions:");
+    message.push_str(indoc::indoc! {r"
+
+        matching sessions:"});
     for session in &ambiguous.candidates {
         let _ = write!(
             message,

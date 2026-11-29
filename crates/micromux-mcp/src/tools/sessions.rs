@@ -259,12 +259,18 @@ pub(crate) fn start_failure_message(base: &str, stderr_path: &Path) -> String {
         || "session log directory could not be resolved".to_string(),
         |directory| format!("session logs directory: {}", directory.display()),
     );
-    let mut message = format!(
-        "{base}\ncaptured stderr file: {}\n{log_hint}",
+    let mut message = indoc::formatdoc!(
+        r"
+            {base}
+            captured stderr file: {}
+            {log_hint}",
         stderr_path.display()
     );
     if !stderr.trim().is_empty() {
-        message.push_str("\n--- captured stderr (tail) ---\n");
+        message.push_str(indoc::indoc! {r"
+
+            --- captured stderr (tail) ---
+        "});
         message.push_str(stderr.trim());
     }
     if message.len() > MAX_MESSAGE {
@@ -273,7 +279,12 @@ pub(crate) fn start_failure_message(base: &str, stderr_path: &Path) -> String {
         while start < message.len() && !message.is_char_boundary(start) {
             start += 1;
         }
-        message = format!("…\n{}", message.get(start..).unwrap_or_default());
+        message = indoc::formatdoc!(
+            r"
+            …
+            {}",
+            message.get(start..).unwrap_or_default()
+        );
     }
     message
 }

@@ -1009,7 +1009,12 @@ mod tests {
             let mut diagnostics = Vec::new();
             let project = super::from_str(&yaml, Path::new("."), 0usize, None, &mut diagnostics)?;
             let user = super::user::parse_user_config(
-                &format!("git:\n  metadata: {enabled}\n"),
+                &indoc::formatdoc!(
+                    r"
+                    git:
+                      metadata: {enabled}
+                "
+                ),
                 0usize,
                 &mut diagnostics,
             )?;
@@ -1018,7 +1023,13 @@ mod tests {
             assert_eq!(diagnostics, Vec::new());
             assert!(validator.is_valid(&serde_yaml::from_str::<serde_json::Value>(&yaml)?));
         }
-        for invalid in ["git: false\n", "git:\n  metadata: sometimes\n"] {
+        for invalid in [
+            "git: false\n",
+            indoc::indoc! {r"
+            git:
+              metadata: sometimes
+        "},
+        ] {
             let mut diagnostics = Vec::new();
             assert!(
                 super::from_str(invalid, Path::new("."), 0usize, None, &mut diagnostics).is_err()
@@ -1034,8 +1045,15 @@ mod tests {
     fn schema_takes_the_mouse_as_a_bool_or_its_parts() -> eyre::Result<()> {
         let validator = compiled_schema()?;
         let config = |mouse: &str| -> eyre::Result<serde_json::Value> {
-            Ok(serde_yaml::from_str(&format!(
-                "version: 1\nui:\n  mouse: {mouse}\nservices:\n  app:\n    command: 'true'\n"
+            Ok(serde_yaml::from_str(&indoc::formatdoc!(
+                r"
+                    version: 1
+                    ui:
+                      mouse: {mouse}
+                    services:
+                      app:
+                        command: 'true'
+                "
             ))?)
         };
         for valid in [
@@ -1225,8 +1243,16 @@ mod tests {
         use codespan_reporting::diagnostic::Severity;
 
         let config = |strict: bool, mouse: &str| {
-            let yaml = format!(
-                "version: 1\nstrict: {strict}\nui:\n  mouse: {mouse}\nservices:\n  app:\n    command: \"true\"\n"
+            let yaml = indoc::formatdoc!(
+                "
+                    version: 1
+                    strict: {strict}
+                    ui:
+                      mouse: {mouse}
+                    services:
+                      app:
+                        command: \"true\"
+                "
             );
             let mut diagnostics = vec![];
             let parsed = super::from_str(&yaml, Path::new("."), 0usize, None, &mut diagnostics);
@@ -1477,7 +1503,11 @@ mod tests {
                 ---
                 services: {}
             "#},
-            "version: 1\nservices: {}\n---\n",
+            indoc::indoc! {r"
+                version: 1
+                services: {}
+                ---
+            "},
         ] {
             let mut diagnostics = Vec::new();
 

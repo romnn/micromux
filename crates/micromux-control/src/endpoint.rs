@@ -421,7 +421,13 @@ mod tests {
         let project = root.path().join("project");
         std::fs::create_dir(&project)?;
         let config = project.join("micromux.yaml");
-        std::fs::write(&config, "version: 1\nservices: {}\n")?;
+        std::fs::write(
+            &config,
+            indoc::indoc! {r"
+            version: 1
+            services: {}
+        "},
+        )?;
         let alias = root.path().join("alias");
         std::os::unix::fs::symlink(&project, &alias)?;
 

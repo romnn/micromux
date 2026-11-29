@@ -992,7 +992,11 @@ mod tests {
     fn live_sessions_without_allocations_still_need_distinct_names() -> eyre::Result<()> {
         let directory = tempfile::tempdir()?;
         let registry = PortRegistry::at(directory.path().join("registry"));
-        let raw = "version: 1\nsession: { name: qa }\nservices: {}\n";
+        let raw = indoc::indoc! {r"
+            version: 1
+            session: { name: qa }
+            services: {}
+        "};
         let mut configs = Vec::new();
         for project in ["one", "two"] {
             let project = directory.path().join(project);
@@ -1155,7 +1159,10 @@ mod tests {
     fn programmatic_dynamic_policy_defaults_resolve_from_the_config_directory() -> eyre::Result<()>
     {
         let directory = tempfile::tempdir()?;
-        let raw = "version: 1\nservices: {}\n";
+        let raw = indoc::indoc! {r"
+            version: 1
+            services: {}
+        "};
         let mut diagnostics = Vec::new();
         let mut config = from_str(raw, directory.path(), 0usize, None, &mut diagnostics)?;
         config.config.control.dynamic_services = DynamicServicesPolicy::default();
@@ -1175,14 +1182,15 @@ mod tests {
         let config_path = dir.path().join("micromux.yaml");
         std::fs::write(
             &config_path,
-            r#"version: 1
-future_option: true
-services:
-  api:
-    command: ["true"]
-    depends_on: [missing]
-    future_option: true
-"#,
+            indoc::indoc! {r#"
+                version: 1
+                future_option: true
+                services:
+                  api:
+                    command: ["true"]
+                    depends_on: [missing]
+                    future_option: true
+            "#},
         )?;
 
         let report = validate_config_file(&config_path, None)?;
@@ -1208,24 +1216,25 @@ services:
         let config_path = dir.path().join("micromux.yaml");
         std::fs::write(
             &config_path,
-            r#"version: 1
-services:
-  in-command:
-    command: "echo ${MICROMUX_TEST_UNSET_IN_COMMAND}"
-  in-ports:
-    command: ["sleep", "1"]
-    ports: ["${MICROMUX_TEST_UNSET_IN_PORTS}"]
-  in-script:
-    command: ["sh", "-c", "for f in *; do echo $f; done"]
-    env_file:
-      - path: "${MICROMUX_TEST_UNSET_SHARED_ENV}"
-        optional: true
-  no-dir:
-    command: ["true"]
-    working_dir: ./definitely-missing
-  fine:
-    command: ["true"]
-"#,
+            indoc::indoc! {r#"
+                version: 1
+                services:
+                  in-command:
+                    command: "echo ${MICROMUX_TEST_UNSET_IN_COMMAND}"
+                  in-ports:
+                    command: ["sleep", "1"]
+                    ports: ["${MICROMUX_TEST_UNSET_IN_PORTS}"]
+                  in-script:
+                    command: ["sh", "-c", "for f in *; do echo $f; done"]
+                    env_file:
+                      - path: "${MICROMUX_TEST_UNSET_SHARED_ENV}"
+                        optional: true
+                  no-dir:
+                    command: ["true"]
+                    working_dir: ./definitely-missing
+                  fine:
+                    command: ["true"]
+            "#},
         )?;
 
         let report = validate_config_file(&config_path, None)?;
@@ -1307,17 +1316,18 @@ services:
         )?;
         std::fs::write(
             &config_path,
-            r#"version: 1
-env_file:
-  - path: "${MICROMUX_TEST_UNSET_ENV_DIR}/.env"
-    optional: true
-  - shared.env
-services:
-  first:
-    command: ["true"]
-  second:
-    command: ["true"]
-"#,
+            indoc::indoc! {r#"
+                version: 1
+                env_file:
+                  - path: "${MICROMUX_TEST_UNSET_ENV_DIR}/.env"
+                    optional: true
+                  - shared.env
+                services:
+                  first:
+                    command: ["true"]
+                  second:
+                    command: ["true"]
+            "#},
         )?;
 
         let report = validate_config_file(&config_path, None)?;
@@ -1362,13 +1372,14 @@ services:
         let config_path = dir.path().join("micromux.yaml");
         std::fs::write(
             &config_path,
-            r#"version: 1
-strict: true
-services:
-  api:
-    command: ["true"]
-    future_option: true
-"#,
+            indoc::indoc! {r#"
+                version: 1
+                strict: true
+                services:
+                  api:
+                    command: ["true"]
+                    future_option: true
+            "#},
         )?;
 
         // With `strict: true` in the config, an unknown key must invalidate the config exactly

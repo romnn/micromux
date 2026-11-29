@@ -38,6 +38,7 @@ mark-fds-on-every-spawn = ["micromux/mark-fds-on-every-spawn"]
 
 [dependencies]
 color-eyre.workspace = true
+indoc.workspace = true
 thiserror.workspace = true
 
 # logging
@@ -81,7 +82,6 @@ color-eyre.workspace = true
 tempfile.workspace = true
 
 [target.'cfg(unix)'.dev-dependencies]
-indoc.workspace = true
 nix = { workspace = true, features = ["signal"] }
 # Drive the TUI in a pseudo-terminal and read back the terminal modes it leaves.
 portable-pty.workspace = true

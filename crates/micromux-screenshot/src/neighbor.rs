@@ -10,8 +10,13 @@ use std::time::{Duration, Instant};
 const RESOURCE: &str = "browser";
 
 /// The neighbor's config: one service that needs the demo's resource.
-const CONFIG: &str = "version: 1\nservices:\n  e2e:\n    command: [\"sleep\", \"1000000\"]\n    \
-                      resource: browser\n";
+const CONFIG: &str = indoc::indoc! {"
+    version: 1
+    services:
+      e2e:
+        command: [\"sleep\", \"1000000\"]
+        resource: browser
+"};
 
 /// A headless `micromux serve` in a sibling worktree that holds [`RESOURCE`], stopped when
 /// dropped.

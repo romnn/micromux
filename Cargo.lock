@@ -1622,6 +1622,7 @@ dependencies = [
  "directories",
  "fs2",
  "futures",
+ "indoc",
  "micromux",
  "nix 0.31.3",
  "schemars",
@@ -1642,6 +1643,7 @@ dependencies = [
  "chrono",
  "color-eyre",
  "fs2",
+ "indoc",
  "micromux",
  "micromux-control",
  "nix 0.31.3",
@@ -1669,8 +1671,10 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "indoc",
  "micromux",
  "micromux-control",
+ "micromux-proxy",
  "nix 0.31.3",
  "semver",
  "serde",
@@ -1688,6 +1692,7 @@ dependencies = [
 name = "micromux-screenshot"
 version = "0.5.2"
 dependencies = [
+ "indoc",
  "portable-pty",
  "thiserror 2.0.21",
  "vt100",

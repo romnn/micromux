@@ -52,3 +52,4 @@ nix = { workspace = true, features = ["fs", "user"] }
 [dev-dependencies]
 similar-asserts.workspace = true
 color-eyre.workspace = true
+indoc.workspace = true
