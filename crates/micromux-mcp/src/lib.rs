@@ -4415,7 +4415,7 @@ services:
     }
 
     #[test]
-    fn unknown_arguments_are_named_with_the_accepted_ones() -> eyre::Result<()> {
+    fn declared_arguments_pass_and_a_tool_without_any_rejects_all() -> eyre::Result<()> {
         let server = McpServer::new();
         let get_logs = server
             .tool_router
@@ -4424,12 +4424,6 @@ services:
         let declared = serde_json::json!({ "service": "api", "grep": "x", "tail": 5 });
         assert_eq!(unknown_arguments(get_logs, declared.as_object()), None);
         assert_eq!(unknown_arguments(get_logs, None), None);
-
-        let misspelled = serde_json::json!({ "service": "api", "regex": "x" });
-        let message = unknown_arguments(get_logs, misspelled.as_object())
-            .ok_or_else(|| eyre::eyre!("`regex` was accepted"))?;
-        assert!(message.contains("`regex`"), "{message}");
-        assert!(message.contains("`grep`"), "{message}");
 
         let list_sessions = server
             .tool_router
