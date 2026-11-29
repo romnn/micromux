@@ -81,8 +81,9 @@ mod tests {
         (reader, writer.run_sink(&id, run_generation))
     }
 
+    /// A probe past its timeout is killed, and its attempt finishes as failed, not cancelled.
     #[cfg(unix)]
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn timeout_kills_child_and_emits_finished() -> eyre::Result<()> {
         use nix::errno::Errno;
         use nix::sys::signal::kill;
@@ -107,8 +108,7 @@ mod tests {
         let terminate = CancellationToken::new();
         let env = std::collections::HashMap::new();
 
-        let start = tokio::time::Instant::now();
-        let res = super::run(
+        let probe = super::run(
             &hc,
             1,
             RunParams {
@@ -119,8 +119,35 @@ mod tests {
                 terminate,
                 stop: crate::containment::StopPolicy::default(),
             },
-        )
-        .await;
+        );
+        // A paused clock stands still while a blocking task runs, so the timeout cannot kill the
+        // probe before it recorded its pid, however slowly `sh` starts.
+        // Then the clock runs in real time again, for the timeout and the cleanup alike.
+        let recorded = async {
+            let pid_path = pid_path.clone();
+            let pid = tokio::task::spawn_blocking(move || -> eyre::Result<i32> {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                loop {
+                    // `echo` writes its line at once, so a line without its newline is still
+                    // being written.
+                    if let Ok(line) = std::fs::read_to_string(&pid_path)
+                        && line.ends_with('\n')
+                    {
+                        return Ok(line.trim().parse()?);
+                    }
+                    eyre::ensure!(
+                        std::time::Instant::now() < deadline,
+                        "the probe never recorded its pid"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            })
+            .await;
+            tokio::time::resume();
+            pid
+        };
+        let (res, pid) = tokio::join!(probe, recorded);
+        let pid = pid??;
         assert!(matches!(
             res,
             Err(Error {
@@ -128,10 +155,6 @@ mod tests {
                 ..
             })
         ));
-        assert!(start.elapsed() < std::time::Duration::from_secs(1));
-
-        let pid_str = std::fs::read_to_string(&pid_path)?;
-        let pid: i32 = pid_str.trim().parse()?;
 
         let history = reader.healthchecks("svc");
         let result = history
@@ -141,6 +164,8 @@ mod tests {
         assert!(!result.success);
         assert!(!result.cancelled);
 
+        // The probe's `sleep` outlasts the cleanup's wait for it, so a probe already gone when the
+        // run returns was killed, not waited out.
         match kill(Pid::from_raw(pid), None) {
             Err(Errno::ESRCH) => {}
             other => {
