@@ -1,10 +1,26 @@
-# micromux
+<h1 align="center">micromux</h1>
 
-[<img alt="build status" src="https://img.shields.io/github/actions/workflow/status/romnn/micromux/build.yaml?branch=main&label=build">](https://github.com/romnn/micromux/actions/workflows/build.yaml)
-[<img alt="test status" src="https://img.shields.io/github/actions/workflow/status/romnn/micromux/test.yaml?branch=main&label=test">](https://github.com/romnn/micromux/actions/workflows/test.yaml)
-[![dependency status](https://deps.rs/repo/github/romnn/micromux/status.svg)](https://deps.rs/repo/github/romnn/micromux)
-[<img alt="docs.rs" src="https://img.shields.io/docsrs/micromux/latest?label=docs.rs">](https://docs.rs/micromux)
-[<img alt="crates.io" src="https://img.shields.io/crates/v/micromux">](https://crates.io/crates/micromux)
+<p align="center">
+  <a href="https://github.com/romnn/micromux/actions/workflows/build.yaml"
+    ><img
+      alt="build status"
+      src="https://img.shields.io/github/actions/workflow/status/romnn/micromux/build.yaml?branch=main&label=build"
+  /></a>
+  <a href="https://github.com/romnn/micromux/actions/workflows/test.yaml"
+    ><img
+      alt="test status"
+      src="https://img.shields.io/github/actions/workflow/status/romnn/micromux/test.yaml?branch=main&label=test"
+  /></a>
+  <a href="https://deps.rs/repo/github/romnn/micromux"
+    ><img alt="dependency status" src="https://deps.rs/repo/github/romnn/micromux/status.svg"
+  /></a>
+  <a href="https://docs.rs/micromux"
+    ><img alt="docs.rs" src="https://img.shields.io/docsrs/micromux/latest?label=docs.rs"
+  /></a>
+  <a href="https://crates.io/crates/micromux"
+    ><img alt="crates.io" src="https://img.shields.io/crates/v/micromux"
+  /></a>
+</p>
 
 Micromux is a **local process supervisor with a terminal UI**: Docker Compose for the processes of
 your dev stack, without the containers.
@@ -27,10 +43,13 @@ your dev stack, without the containers.
 
 ## Install
 
+Pick one:
+
 ```bash
+# With Homebrew
 brew install --cask romnn/tap/micromux
 
-# Or from source
+# From source, which compiles it and takes a few minutes
 cargo install --locked micromux-cli
 ```
 
