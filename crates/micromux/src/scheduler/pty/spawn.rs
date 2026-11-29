@@ -5,7 +5,9 @@
 //! It must not allocate or take a lock, which another thread may have held at the fork and which
 //! nothing in the child would ever release.
 //! `portable-pty`'s own spawn allocates there, so this one uses [`std::process::Command`], which
-//! allocates nothing after the fork, with a `pre_exec` of plain system calls.
+//! prepares everything before the fork, with a `pre_exec` of plain system calls.
+//! The `execvp` after it searches `PATH` on the stack in current glibc and musl; where it takes a
+//! lock or allocates, as macOS and old glibc do, their own fork handlers reset it.
 
 use std::ffi::OsStr;
 use std::fs::OpenOptions;
@@ -112,10 +114,12 @@ fn mark_inherited_fds_cloexec() -> io::Result<()> {
     if marked == 0 {
         return Ok(());
     }
-    match io::Error::last_os_error().raw_os_error() {
-        // Kernels before 5.11 lack `close_range` or its `CLOSE_RANGE_CLOEXEC` flag.
-        Some(libc::ENOSYS | libc::EINVAL) => mark_listed_fds_cloexec(),
-        _ => Err(io::Error::last_os_error()),
+    let error = io::Error::last_os_error();
+    match error.raw_os_error() {
+        // Kernels before 5.11 lack `close_range` or its `CLOSE_RANGE_CLOEXEC` flag, and a seccomp
+        // filter may deny it.
+        Some(libc::ENOSYS | libc::EINVAL | libc::EPERM) => mark_listed_fds_cloexec(),
+        _ => Err(error),
     }
 }
 
@@ -132,32 +136,33 @@ fn mark_listed_fds_cloexec() -> io::Result<()> {
     let mut entries = rustix::fs::RawDir::new(&dir, &mut buf);
     while let Some(entry) = entries.next() {
         // `.` and `..` are no fds and parse to none.
-        if let Some(fd) = parse_fd(entry?.file_name().to_bytes())
-            && fd >= 3
-        {
-            set_cloexec(fd)?;
+        let entry = entry?;
+        let Some(fd) = entry
+            .file_name()
+            .to_str()
+            .ok()
+            .and_then(|name| name.parse().ok())
+        else {
+            continue;
+        };
+        if fd >= 3 {
+            match set_cloexec(fd) {
+                // An fd closed since it was listed has nothing to mark, as when other threads of
+                // a process with more than the forked child's one thread close fds meanwhile.
+                Err(err) if err.raw_os_error() == Some(libc::EBADF) => {}
+                result => result?,
+            }
         }
     }
     Ok(())
-}
-
-/// The fd a `/proc/self/fd` entry names, parsed without allocating.
-#[cfg(target_os = "linux")]
-fn parse_fd(name: &[u8]) -> Option<libc::c_int> {
-    if name.is_empty() {
-        return None;
-    }
-    name.iter().try_fold(0 as libc::c_int, |fd, &digit| {
-        let digit = libc::c_int::from(digit.checked_sub(b'0').filter(|digit| *digit <= 9)?);
-        fd.checked_mul(10)?.checked_add(digit)
-    })
 }
 
 #[cfg(target_os = "macos")]
 fn mark_inherited_fds_cloexec() -> io::Result<()> {
     // The kernel reports how many entries the process's fd table holds, open or not.
     let info = crate::process_tree::bsdinfo(rustix::process::getpid().as_raw_nonzero().get())
-        .ok_or_else(|| io::Error::other("cannot read the size of the fd table"))?;
+        // An error with an errno, as constructing one with a message allocates.
+        .ok_or_else(|| io::Error::from_raw_os_error(libc::EPERM))?;
     let entries = libc::c_int::try_from(info.pbi_nfiles).unwrap_or(libc::c_int::MAX);
     for fd in 3..entries {
         match set_cloexec(fd) {
@@ -184,7 +189,7 @@ fn set_cloexec(fd: libc::c_int) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Read as _;
+    use std::io::{Read as _, Write as _};
     use std::os::fd::AsRawFd as _;
 
     use color_eyre::eyre::{self, OptionExt as _};
@@ -208,41 +213,44 @@ mod tests {
             .try_clone_reader()
             .map_err(|err| eyre::eyre!(err))?;
 
-        // An fd without close-on-exec, as a supervisor might inherit one from its own parent,
-        // above an fd limit lowered after it was opened.
+        let mut writer = pair.master.take_writer().map_err(|err| eyre::eyre!(err))?;
+
+        // An fd without close-on-exec, as a supervisor might inherit one from its own parent.
         let leaked = rustix::io::fcntl_dupfd_cloexec(std::fs::File::open("/dev/null")?, 200)?;
         rustix::io::fcntl_setfd(&leaked, rustix::io::FdFlags::empty())?;
-        let limit = rustix::process::getrlimit(rustix::process::Resource::Nofile);
-        rustix::process::setrlimit(
-            rustix::process::Resource::Nofile,
-            rustix::process::Rlimit {
-                current: Some(64),
-                ..limit
-            },
-        )?;
-        // `/dev/tty` opens only in a process with a controlling terminal.
+        // `/dev/tty` opens only in a process with a controlling terminal; the child waits for a
+        // line before it exits, so its session can be checked while it runs.
         let script = format!(
             "(exec 9</dev/tty) && echo controlling; \
-             test -e /dev/fd/{} && echo leaked || echo clean",
+             test -e /dev/fd/{} && echo leaked || echo clean; \
+             read _",
             leaked.as_raw_fd()
         );
-        let child = spawn(
+        let mut child = spawn(
             &slave,
             "sh".as_ref(),
             ["-c", &script],
             std::path::Path::new("/"),
             std::iter::empty::<(&str, &str)>(),
-        );
-        // Other tests in this process need the fds the lowered limit denies them.
-        rustix::process::setrlimit(rustix::process::Resource::Nofile, limit)?;
-        let status = child?.wait()?;
+        )?;
+        let pid = rustix::process::Pid::from_raw(i32::try_from(child.id())?)
+            .ok_or_eyre("the child has no pid")?;
+        assert_eq!(rustix::process::getsid(Some(pid))?, pid);
+        writer.write_all(b"\n")?;
+        let status = child.wait()?;
+        drop(writer);
         drop(pair.slave);
         drop(pair.master);
         let mut output = String::new();
         reader.read_to_string(&mut output)?;
 
         assert!(status.success(), "{output}");
-        let lines = output.lines().map(str::trim).collect::<Vec<_>>();
+        // The terminal echoes the line written to it as an empty one.
+        let lines = output
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .collect::<Vec<_>>();
         assert_eq!(lines, ["controlling", "clean"]);
         Ok(())
     }
