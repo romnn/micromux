@@ -2,6 +2,7 @@ use super::{LogUpdateKind, OutputStream, ProcessEvent, RunId, ServiceID, input::
 use crate::{health_check, model::RunSink, service::Service};
 use parking_lot::Mutex;
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::io::{self, Read, Write};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -49,6 +50,10 @@ use filedescriptor::{
 
 #[cfg(unix)]
 use portable_pty::unix::RawFd;
+
+#[cfg(unix)]
+#[path = "pty/spawn.rs"]
+mod spawn;
 
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
@@ -2640,7 +2645,9 @@ fn spawn_termination_task_with_timing(args: TerminationTaskArgs, timing: Termina
 pub(super) fn start_service_with_pty_size(
     params: StartServiceParams<'_>,
 ) -> Result<StartedPty, Error> {
-    use portable_pty::{CommandBuilder, PtySize};
+    #[cfg(not(unix))]
+    use portable_pty::CommandBuilder;
+    use portable_pty::PtySize;
 
     let StartServiceParams {
         service,
@@ -2699,7 +2706,7 @@ pub(super) fn start_service_with_pty_size(
     };
     let path = env_vars
         .get("PATH")
-        .map(std::ffi::OsString::from)
+        .map(OsString::from)
         .or_else(|| std::env::var_os("PATH"));
     let wrapped = crate::containment::wrap(
         &program,
@@ -2711,27 +2718,37 @@ pub(super) fn start_service_with_pty_size(
         working_dir.as_path(),
     )
     .map_err(|err| Error::operation("failed to spawn in pty", err))?;
-    let (mut cmd, carriers) = if let Some(wrapped) = wrapped {
-        let mut cmd = CommandBuilder::new(wrapped.program);
-        cmd.args(wrapped.args);
-        (cmd, wrapped.env)
-    } else {
-        let mut cmd = CommandBuilder::new(&program);
-        cmd.args(args);
-        (cmd, Vec::new())
+    let (program, args, carriers) = match wrapped {
+        Some(wrapped) => (wrapped.program, wrapped.args, wrapped.env),
+        None => (program, args.iter().map(OsString::from).collect(), Vec::new()),
     };
-    cmd.cwd(working_dir.as_path());
-    for (k, v) in &env_vars {
-        cmd.env(k, v);
-    }
-    for (name, value) in carriers {
-        cmd.env(name, value);
-    }
+    let env = env_vars
+        .iter()
+        .map(|(name, value)| (OsString::from(name), OsString::from(value)))
+        .chain(carriers.into_iter().map(|(name, value)| (OsString::from(name), value)));
 
-    let child = pair
-        .slave
-        .spawn_command(cmd)
-        .map_err(|err| Error::operation("failed to spawn in pty", err))?;
+    #[cfg(unix)]
+    let child: Box<dyn portable_pty::Child + Send + Sync> = {
+        let slave = pair.master.tty_name().ok_or_else(|| {
+            Error::operation("failed to spawn in pty", "the pty has no slave device path")
+        })?;
+        Box::new(
+            spawn::spawn(&slave, program.as_os_str(), args, working_dir.as_path(), env)
+                .map_err(|err| Error::operation("failed to spawn in pty", err))?,
+        )
+    };
+    #[cfg(not(unix))]
+    let child = {
+        let mut cmd = CommandBuilder::new(program);
+        cmd.args(args);
+        cmd.cwd(working_dir.as_path());
+        for (name, value) in env {
+            cmd.env(name, value);
+        }
+        pair.slave
+            .spawn_command(cmd)
+            .map_err(|err| Error::operation("failed to spawn in pty", err))?
+    };
 
     let pid = child.process_id();
     let killer = child.clone_killer();
