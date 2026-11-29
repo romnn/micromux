@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **A PTY service's child no longer allocates between fork and exec, where mimalloc could hang
+  it.** A program that fails to exec now fails the start instead of reading as started.
 - **`follow_logs` and `follow_all_logs` page through a long backlog instead of failing with
   `LimitExceeded`.**
 - **MCP tools reject arguments they do not declare instead of silently ignoring them.** The
