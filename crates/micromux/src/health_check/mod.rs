@@ -8,6 +8,19 @@ use tokio::process::Command;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+cfg_select! {
+    unix => {
+        mod unix;
+        use unix as platform;
+    }
+    windows => {
+        mod windows;
+        use windows as platform;
+    }
+}
+
+pub(crate) use platform::{lead_own_group, wait_for_probe_status};
+
 #[derive(
     Debug,
     Clone,
@@ -82,7 +95,6 @@ mod tests {
     }
 
     /// A probe past its timeout is killed, and its attempt finishes as failed, not cancelled.
-    #[cfg(unix)]
     #[tokio::test(start_paused = true)]
     async fn timeout_kills_child_and_emits_finished() -> eyre::Result<()> {
         use nix::errno::Errno;
@@ -229,7 +241,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn successful_probe_kills_its_background_process_group_before_reaping() -> eyre::Result<()>
     {
@@ -780,65 +791,8 @@ struct Running {
     /// A contained probe's channel to its shim, which takes a closed channel for the supervisor's
     /// death and would stop the probe.
     shim: Option<crate::containment::StopHandle>,
-    #[cfg(windows)]
-    process_job: Option<win32job::Job>,
-}
-
-#[cfg(unix)]
-fn child_exit_is_pending(pid: i32) -> std::io::Result<bool> {
-    let pid = rustix::process::Pid::from_raw(pid)
-        .ok_or_else(|| std::io::Error::other("healthcheck pid must be positive"))?;
-    loop {
-        match rustix::process::waitid(
-            rustix::process::WaitId::Pid(pid),
-            rustix::process::WaitIdOptions::EXITED
-                | rustix::process::WaitIdOptions::NOWAIT
-                | rustix::process::WaitIdOptions::NOHANG,
-        ) {
-            Ok(status) => return Ok(status.is_some()),
-            Err(rustix::io::Errno::INTR) => {}
-            Err(err) => return Err(err.into()),
-        }
-    }
-}
-
-#[cfg(unix)]
-async fn wait_for_exit_without_reaping(pid: i32) -> std::io::Result<()> {
-    let mut child_signal =
-        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child()).ok();
-    loop {
-        if child_exit_is_pending(pid)? {
-            return Ok(());
-        }
-        if let Some(signal) = child_signal.as_mut() {
-            if signal.recv().await.is_none() {
-                child_signal = None;
-            }
-        } else {
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-    }
-}
-
-/// Waits for a child that leads its own process group, then kills what is left of the group
-/// before reaping the leader, while its pid still names the group.
-#[cfg(unix)]
-pub(crate) async fn wait_for_probe_status(
-    process: &mut tokio::process::Child,
-) -> Result<std::process::ExitStatus, std::io::Error> {
-    let Some(pid) = process.id().and_then(|pid| i32::try_from(pid).ok()) else {
-        return process.wait().await;
-    };
-    wait_for_exit_without_reaping(pid).await?;
-    kill_process_group(pid);
-    process.wait().await
-}
-
-#[cfg(not(unix))]
-async fn wait_for_probe_status(
-    process: &mut tokio::process::Child,
-) -> Result<std::process::ExitStatus, std::io::Error> {
-    process.wait().await
+    /// The job holding the probe's process tree on Windows, which dropping it kills.
+    process_job: Option<platform::ProcessJob>,
 }
 
 /// Awaits `work` until it finishes, `deadline` passes, or the probe is cancelled.
@@ -882,14 +836,8 @@ async fn interrupted(running: &mut Running, interruption: Interruption) -> Resul
 }
 
 async fn cleanup_after_cancel(running: &mut Running) {
-    #[cfg(unix)]
-    if let Some(pid) = running.process.id().and_then(|pid| i32::try_from(pid).ok()) {
-        // The owned child has not been waited yet, so its PID and process-group id cannot be
-        // recycled before this signal.
-        kill_process_group(pid);
-    }
-    #[cfg(windows)]
-    drop(running.process_job.take());
+    platform::kill_group(&running.process);
+    running.process_job = None;
     let already_exited = running.process.try_wait().ok().flatten().is_some();
     if !already_exited {
         let _ = running.process.start_kill();
@@ -902,8 +850,7 @@ async fn cleanup_after_cancel(running: &mut Running) {
 }
 
 async fn finish_with_exit(running: &mut Running, success: bool, exit_code: i32) {
-    #[cfg(windows)]
-    drop(running.process_job.take());
+    running.process_job = None;
     let drained = running.output_readers.drain(OUTPUT_DRAIN_TIMEOUT).await;
 
     if !drained {
@@ -915,13 +862,6 @@ async fn finish_with_exit(running: &mut Running, success: bool, exit_code: i32) 
     running
         .sink
         .finish_health_attempt(running.attempt, success, exit_code, false);
-}
-
-#[cfg(unix)]
-fn kill_process_group(pid: i32) {
-    let pid = nix::unistd::Pid::from_raw(pid);
-    let _ = nix::sys::signal::killpg(pid, nix::sys::signal::Signal::SIGKILL);
-    let _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGKILL);
 }
 
 #[expect(
@@ -980,10 +920,7 @@ async fn run(
         .stdin(Stdio::null())
         .stderr(Stdio::piped())
         .stdout(Stdio::piped());
-    #[cfg(unix)]
-    {
-        cmd.process_group(0);
-    }
+    lead_own_group(&mut cmd);
     if let Some(dir) = params.working_dir {
         cmd.current_dir(dir);
     }
@@ -999,27 +936,13 @@ async fn run(
             source: ErrorReason::Spawn(source),
         }
     })?;
-    #[cfg(windows)]
-    let process_job = {
-        let handle = process.raw_handle().ok_or_else(|| {
-            let source = std::io::Error::other("healthcheck child exposed no process handle");
-            emit_spawn_failed(&params.sink, attempt, &source);
-            Error {
-                command: command.clone(),
-                source: ErrorReason::Spawn(source),
-            }
-        })?;
-        Some(
-            crate::windows_job::attach_kill_on_close(handle as isize).map_err(|message| {
-                let source = std::io::Error::other(message);
-                emit_spawn_failed(&params.sink, attempt, &source);
-                Error {
-                    command: command.clone(),
-                    source: ErrorReason::Spawn(source),
-                }
-            })?,
-        )
-    };
+    let process_job = platform::ProcessJob::attach(&process).map_err(|source| {
+        emit_spawn_failed(&params.sink, attempt, &source);
+        Error {
+            command: command.clone(),
+            source: ErrorReason::Spawn(source),
+        }
+    })?;
 
     let mut running = Running {
         sink: params.sink,
@@ -1028,8 +951,7 @@ async fn run(
         output_readers: OutputReaders::default(),
         process,
         shim: None,
-        #[cfg(windows)]
-        process_job,
+        process_job: Some(process_job),
     };
 
     // The timeout runs from the launch, so a contained probe's start counts against it.

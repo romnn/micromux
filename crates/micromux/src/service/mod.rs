@@ -11,8 +11,17 @@ use crate::{
 use codespan_reporting::diagnostic::{Diagnostic, Label};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-#[cfg(unix)]
-use std::sync::Arc;
+
+cfg_select! {
+    unix => {
+        mod unix;
+        use unix as platform;
+    }
+    windows => {
+        mod windows;
+        use windows as platform;
+    }
+}
 
 /// Errors from materializing a runnable service definition.
 ///
@@ -935,9 +944,9 @@ mod tests {
         fs::write(
             dir.join("service.env"),
             indoc::indoc! {r"
-            BASE=10
-            FROM_FILE=yes
-        "},
+                BASE=10
+                FROM_FILE=yes
+            "},
         )?;
         let mut cfg = service_config("worker", ("sh", &["-c", "echo ok"]));
         cfg.working_dir = Some(spanned_string("work"));
@@ -1267,17 +1276,17 @@ mod tests {
         fs::write(
             dir.join(".env"),
             indoc::indoc! {r"
-            A=repo
-            B=repo
-            C=repo
-        "},
+                A=repo
+                B=repo
+                C=repo
+            "},
         )?;
         fs::write(
             dir.join("shared.env"),
             indoc::indoc! {r"
-            B=shared
-            C=shared
-        "},
+                B=shared
+                C=shared
+            "},
         )?;
         fs::write(dir.join(".env.local"), "C=local\n")?;
         let cfg = || {
@@ -1535,12 +1544,11 @@ pub(crate) struct SpawnWorkingDirectory {
     /// Where the directory really is, which stays reachable after a PTY child closes its
     /// inherited descriptors.
     real_path: PathBuf,
-    #[cfg(unix)]
     #[expect(
         dead_code,
         reason = "held for RAII: the open directory keeps the descriptor-backed spawn path valid"
     )]
-    directory: Arc<std::fs::File>,
+    anchor: platform::Anchor,
 }
 
 impl SpawnWorkingDirectory {
@@ -1788,78 +1796,19 @@ impl Service {
     /// # Errors
     ///
     /// Returns an error when the anchored directory's current path cannot be read back.
-    #[cfg_attr(
-        not(unix),
-        expect(
-            clippy::unnecessary_wraps,
-            reason = "only the unix anchor resolution can fail; the fallible signature is shared across platforms"
-        )
-    )]
     pub(crate) fn spawn_working_directory(
         &self,
     ) -> Result<SpawnWorkingDirectory, WorkingDirectoryError> {
-        #[cfg(unix)]
-        {
-            let WorkingDirectory {
-                path: configured,
-                anchor,
-            } = &self.working_directory;
-
-            #[cfg(target_vendor = "apple")]
-            let path = {
-                use std::ffi::OsString;
-                use std::os::unix::ffi::OsStringExt as _;
-
-                // macOS exposes `/dev/fd/N` as the directory itself but does not allow path
-                // traversal below it, so recover the anchored vnode's current path.
-                let path = rustix::fs::getpath(anchor.as_ref()).map_err(|source| {
-                    WorkingDirectoryError {
-                        path: configured.clone(),
-                        source: source.into(),
-                    }
-                })?;
-                PathBuf::from(OsString::from_vec(path.into_bytes()))
-            };
-
-            #[cfg(not(target_vendor = "apple"))]
-            let path = {
-                use std::os::fd::AsRawFd as _;
-
-                let fd = anchor.as_raw_fd().to_string();
-                #[cfg(target_os = "linux")]
-                let base = "/proc/self/fd";
-                #[cfg(not(target_os = "linux"))]
-                let base = "/dev/fd";
-                Path::new(base).join(fd)
-            };
-
-            // Linux spawns from the descriptor path, so read back where the directory really is
-            // for the program paths a PTY child resolves without it.
-            #[cfg(target_os = "linux")]
-            let real_path = std::fs::read_link(&path).map_err(|source| WorkingDirectoryError {
+        let WorkingDirectory {
+            path: configured,
+            anchor,
+        } = &self.working_directory;
+        anchor
+            .spawn_directory(configured)
+            .map_err(|source| WorkingDirectoryError {
                 path: configured.clone(),
                 source,
-            })?;
-            // macOS already spawns from the real path, and other Unix systems offer no portable
-            // way to read one back.
-            #[cfg(not(target_os = "linux"))]
-            let real_path = path.clone();
-
-            Ok(SpawnWorkingDirectory {
-                path,
-                real_path,
-                directory: Arc::clone(anchor),
             })
-        }
-
-        #[cfg(not(unix))]
-        {
-            let path = self.working_directory.path.clone();
-            Ok(SpawnWorkingDirectory {
-                real_path: path.clone(),
-                path,
-            })
-        }
     }
 
     /// Replaces the definition of a dynamic service, which runs in `working_dir` from its next
@@ -1886,9 +1835,8 @@ impl Service {
 struct WorkingDirectory {
     path: PathBuf,
     /// Keeps each spawn tied to the directory that passed validation even if its path is
-    /// replaced.
-    #[cfg(unix)]
-    anchor: Arc<std::fs::File>,
+    /// replaced, where the platform supports it.
+    anchor: platform::Anchor,
 }
 
 impl WorkingDirectory {
@@ -1897,23 +1845,20 @@ impl WorkingDirectory {
             path: path.clone(),
             source,
         };
-        #[cfg(unix)]
-        let anchor = std::fs::File::open(&path).map_err(error)?;
-        #[cfg(unix)]
-        let metadata = anchor.metadata().map_err(error)?;
-        #[cfg(not(unix))]
-        let metadata = std::fs::metadata(&path).map_err(error)?;
-        if !metadata.is_dir() {
-            return Err(error(std::io::Error::new(
-                std::io::ErrorKind::NotADirectory,
-                "path is not a directory",
-            )));
-        }
-        Ok(Self {
-            path,
-            #[cfg(unix)]
-            anchor: Arc::new(anchor),
-        })
+        let anchor = platform::Anchor::open(&path).map_err(error)?;
+        Ok(Self { path, anchor })
+    }
+}
+
+/// Fails unless `metadata` describes a directory.
+fn ensure_directory(metadata: &std::fs::Metadata) -> std::io::Result<()> {
+    if metadata.is_dir() {
+        Ok(())
+    } else {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::NotADirectory,
+            "path is not a directory",
+        ))
     }
 }
 

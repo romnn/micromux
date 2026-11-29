@@ -1,7 +1,22 @@
-//! The lifecycle channel's stand-in on platforms without a shim, where no launch is contained.
+//! The stand-ins for the shim and its lifecycle channel on platforms without a shim, where no
+//! launch is contained.
 
 use std::ffi::OsString;
 use std::io;
+
+/// Reports that this platform has no shim, and returns the usage error status.
+///
+/// # Safety
+///
+/// None here; it is `unsafe` only to match the Unix shim, whose caller vouches for its fd table.
+#[expect(
+    unsafe_code,
+    reason = "the same signature as the Unix shim, so its one caller compiles on every platform"
+)]
+pub(super) unsafe fn run_shim(_args: impl Iterator<Item = OsString>) -> i32 {
+    eprintln!("micromux shim: not supported on this platform");
+    2
+}
 
 /// A contained launch's channel before the shim reported, which no launch here has.
 #[derive(Debug)]

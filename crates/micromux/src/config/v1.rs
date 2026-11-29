@@ -2138,52 +2138,59 @@ mod tests {
 
     #[test]
     fn jobs_reject_what_only_services_can_have() {
+        // Each case is a set of the service's keys, which the template indents below `app`.
         let cases = [
             (
-                indoc::indoc! {"
+                indoc::indoc! {r#"
                     kind: job
-                        healthcheck:
-                          test: \"true\""},
+                    healthcheck:
+                      test: "true"
+                "#},
                 "cannot have a healthcheck",
             ),
             (
-                indoc::indoc! {r"
+                indoc::indoc! {"
                     kind: job
-                        restart: always"},
+                    restart: always
+                "},
                 "must be `no` or `on-failure`",
             ),
             (
-                indoc::indoc! {r"
+                indoc::indoc! {"
                     kind: job
-                        restart: unless-stopped"},
+                    restart: unless-stopped
+                "},
                 "must be `no` or `on-failure`",
             ),
             ("run: manual", "applies only to jobs"),
             ("kind: cron", "invalid kind"),
             (
-                indoc::indoc! {r"
-                kind: job
-                    run: later"},
+                indoc::indoc! {"
+                    kind: job
+                    run: later
+                "},
                 "invalid run",
             ),
             (
-                indoc::indoc! {r"
+                indoc::indoc! {"
                     kind: job
-                        run: manual
-                        disabled: true"},
+                    run: manual
+                    disabled: true
+                "},
                 "drop `disabled: true`",
             ),
         ];
         for (extra, expected) in cases {
-            let yaml = indoc::formatdoc!(
-                "
-                    version: 1
-                    services:
-                      app:
-                        command: \"true\"
-                        {extra}
-                "
-            );
+            let keys = extra
+                .lines()
+                .flat_map(|line| ["    ", line, "\n"])
+                .collect::<String>();
+            let yaml = indoc::formatdoc! {r#"
+                version: 1
+                services:
+                  app:
+                    command: "true"
+                {keys}"#};
             let mut diagnostics: Vec<Diagnostic<usize>> = Vec::new();
             let error = config::from_str(&yaml, Path::new("."), 0, None, &mut diagnostics)
                 .expect_err("a job setting that cannot apply should be rejected");
@@ -2685,25 +2692,17 @@ mod tests {
         let Some(hc) = svc.healthcheck.as_ref() else {
             return Err(eyre::eyre!("missing healthcheck"));
         };
-        #[cfg(unix)]
-        {
-            assert_eq!(hc.test.0.as_ref(), "sh");
-            assert_eq!(hc.test.1.first().map(|v| v.as_ref().as_str()), Some("-c"));
-            assert_eq!(
-                hc.test.1.get(1).map(|v| v.as_ref().as_str()),
-                Some("echo \"a b\"")
-            );
-        }
-        #[cfg(windows)]
-        {
-            assert_eq!(hc.test.0.as_ref(), "cmd.exe");
-            assert_eq!(hc.test.1.first().map(|v| v.as_ref().as_str()), Some("/S"));
-            assert_eq!(hc.test.1.get(1).map(|v| v.as_ref().as_str()), Some("/C"));
-            assert_eq!(
-                hc.test.1.get(2).map(|v| v.as_ref().as_str()),
-                Some("echo \"a b\"")
-            );
-        }
+        let (program, arguments) = &hc.test;
+        let argv = std::iter::once(program)
+            .chain(arguments)
+            .map(|value| value.as_ref().as_str())
+            .collect::<Vec<_>>();
+        let expected = if cfg!(windows) {
+            vec!["cmd.exe", "/S", "/C", "echo \"a b\""]
+        } else {
+            vec!["sh", "-c", "echo \"a b\""]
+        };
+        assert_eq!(argv, expected);
         Ok(())
     }
 
@@ -3396,25 +3395,17 @@ mod tests {
         let Some(hc) = svc.healthcheck.as_ref() else {
             return Err(eyre::eyre!("missing healthcheck"));
         };
-        #[cfg(unix)]
-        {
-            assert_eq!(hc.test.0.as_ref(), "sh");
-            assert_eq!(hc.test.1.first().map(|v| v.as_ref().as_str()), Some("-c"));
-            assert_eq!(
-                hc.test.1.get(1).map(|v| v.as_ref().as_str()),
-                Some("echo a b")
-            );
-        }
-        #[cfg(windows)]
-        {
-            assert_eq!(hc.test.0.as_ref(), "cmd.exe");
-            assert_eq!(hc.test.1.first().map(|v| v.as_ref().as_str()), Some("/S"));
-            assert_eq!(hc.test.1.get(1).map(|v| v.as_ref().as_str()), Some("/C"));
-            assert_eq!(
-                hc.test.1.get(2).map(|v| v.as_ref().as_str()),
-                Some("echo a b")
-            );
-        }
+        let (program, arguments) = &hc.test;
+        let argv = std::iter::once(program)
+            .chain(arguments)
+            .map(|value| value.as_ref().as_str())
+            .collect::<Vec<_>>();
+        let expected = if cfg!(windows) {
+            vec!["cmd.exe", "/S", "/C", "echo a b"]
+        } else {
+            vec!["sh", "-c", "echo a b"]
+        };
+        assert_eq!(argv, expected);
         Ok(())
     }
 

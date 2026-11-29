@@ -29,6 +29,18 @@ use crate::scheduler::{LogUpdateKind, OutputStream, ServiceID};
 use crate::service::SpawnWorkingDirectory;
 use crate::spec::{CleanupFiles, CleanupSpec, StopSignal};
 
+cfg_select! {
+    unix => {
+        mod unix;
+        use unix as platform;
+        pub(crate) use unix::{lock, record_deadline, try_lock};
+    }
+    windows => {
+        mod windows;
+        use windows as platform;
+    }
+}
+
 /// How long a timed-out cleanup's processes get between the stop signal and `SIGKILL`.
 pub(crate) const CLEANUP_STOP_GRACE: Duration = Duration::from_secs(5);
 
@@ -116,56 +128,6 @@ pub(crate) const CLEANUP_LOCK_SLACK: Duration = CLEANUP_STOP_GRACE
     .saturating_add(SHIM_SLACK)
     .saturating_add(KILL_WAIT);
 
-/// Takes the cleanup lock at `path` if nobody holds it, for at most `hold` plus
-/// [`CLEANUP_LOCK_SLACK`].
-///
-/// Returns `None` when it is held, or cannot be opened.
-#[cfg(unix)]
-pub(crate) fn try_lock(path: &Path, hold: Duration) -> Option<File> {
-    let file = open_lock(path).ok()?;
-    file.try_lock().ok()?;
-    record_deadline(&file, hold);
-    Some(file)
-}
-
-/// Takes the cleanup lock at `path`, waiting for its holder to release it, for at most `hold`
-/// plus [`CLEANUP_LOCK_SLACK`].
-///
-/// # Errors
-///
-/// Returns an error when the lock file cannot be opened or locked.
-#[cfg(unix)]
-pub(crate) fn lock(path: &Path, hold: Duration) -> std::io::Result<File> {
-    let file = open_lock(path)?;
-    file.lock()?;
-    record_deadline(&file, hold);
-    Ok(file)
-}
-
-/// Records in the held lock `file` that its holder holds it for at most `hold` plus
-/// [`CLEANUP_LOCK_SLACK`] from now, as Unix milliseconds, so a starting session knows how long to
-/// wait for it.
-///
-/// A deadline that cannot be recorded leaves the session to its own estimate.
-#[cfg(unix)]
-pub(crate) fn record_deadline(file: &File, hold: Duration) {
-    use std::io::Seek as _;
-
-    let deadline = std::time::SystemTime::now() + hold + CLEANUP_LOCK_SLACK;
-    let millis = deadline
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis();
-    let mut file = file;
-    if let Err(err) = file
-        .set_len(0)
-        .and_then(|()| file.rewind())
-        .and_then(|()| write!(file, "{millis}"))
-    {
-        eprintln!("micromux shim: cannot record the cleanup lock's deadline: {err}");
-    }
-}
-
 /// Opens a cleanup log for writing, creating it and its private directory when missing.
 ///
 /// With `truncate` the previous cleanup's output is dropped; otherwise writes append.
@@ -208,10 +170,6 @@ pub(crate) enum Ending {
     /// It exited with this status.
     Exited(i32),
     /// A signal killed it.
-    #[cfg_attr(
-        not(unix),
-        expect(dead_code, reason = "only Unix processes die of signals")
-    )]
     Signaled(String),
     /// It ran past this timeout and was stopped.
     TimedOut(Duration),
@@ -574,8 +532,7 @@ impl CleanupTask {
             .stderr(Stdio::null());
         // Out of the terminal's foreground group, so a Ctrl-C meant for the supervisor does not
         // interrupt the cleanup; and not killed on drop, so it outlives a supervisor that exits.
-        #[cfg(unix)]
-        command.process_group(0);
+        crate::health_check::lead_own_group(&mut command);
         let mut child = command.spawn()?;
         let go = child.stdin.take();
         Ok(Launch::Shim(Box::new(ShimProcess { child, go })))
@@ -653,13 +610,7 @@ async fn run_shim(
 
 /// Kills a cleanup-only shim together with the cleanup in its process group.
 fn kill_group(child: &mut tokio::process::Child) {
-    #[cfg(unix)]
-    if let Some(pid) = child.id().and_then(|pid| i32::try_from(pid).ok()) {
-        let _ = nix::sys::signal::killpg(
-            nix::unistd::Pid::from_raw(pid),
-            nix::sys::signal::Signal::SIGKILL,
-        );
-    }
+    platform::kill_group(child);
     let _ = child.start_kill();
 }
 
@@ -693,41 +644,24 @@ async fn run_direct(task: &CleanupTask, tail: &mut Option<LogTail>) -> CleanupOu
         .stdout(stdout)
         .stderr(stderr)
         .kill_on_drop(true);
-    #[cfg(unix)]
-    command.process_group(0);
+    crate::health_check::lead_own_group(&mut command);
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(err) => return cannot_run(err.to_string()),
     };
-    #[cfg(windows)]
-    let job = {
-        let attached = child
-            .raw_handle()
-            .ok_or_else(|| "the cleanup exposed no process handle".to_string())
-            .and_then(|handle| {
-                crate::windows_job::attach_kill_on_close(handle as isize)
-                    .map_err(|err| err.to_string())
-            });
-        match attached {
-            Ok(job) => job,
-            Err(error) => {
-                let _ = child.start_kill();
-                let _ = child.wait().await;
-                return cannot_run(error);
-            }
+    let job = match platform::ProcessJob::attach(&child) {
+        Ok(job) => job,
+        Err(error) => {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            return cannot_run(error);
         }
     };
 
     let (status, timed_out) = tail_while(
         &task.sink,
         tail,
-        wait_direct(
-            &mut child,
-            task.spec.timeout,
-            task.stop_signal,
-            #[cfg(windows)]
-            job,
-        ),
+        platform::wait_direct(&mut child, task.spec.timeout, task.stop_signal, job),
     )
     .await;
 
@@ -754,69 +688,10 @@ async fn run_direct(task: &CleanupTask, tail: &mut Option<LogTail>) -> CleanupOu
 }
 
 fn ending_of(status: std::process::ExitStatus) -> Ending {
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::ExitStatusExt as _;
-
-        if let Some(signal) = status.signal() {
-            return Ending::Signaled(nix::sys::signal::Signal::try_from(signal).map_or_else(
-                |_| format!("signal {signal}"),
-                |signal| signal.as_str().to_string(),
-            ));
-        }
+    if let Some(signal) = platform::signal_name(status) {
+        return Ending::Signaled(signal);
     }
     Ending::Exited(status.code().unwrap_or(-1))
-}
-
-/// Waits for a directly run cleanup, stopping it once it runs past `timeout`, and returns its
-/// status and whether it timed out.
-///
-/// Whatever the cleanup leaves in its process group is killed once it exits.
-#[cfg(unix)]
-async fn wait_direct(
-    child: &mut tokio::process::Child,
-    timeout: Duration,
-    stop_signal: StopSignal,
-) -> (std::io::Result<std::process::ExitStatus>, bool) {
-    use crate::health_check::wait_for_probe_status;
-    use nix::sys::signal::Signal;
-
-    let signal_group = |child: &tokio::process::Child, signal: Signal| {
-        // The leader is not reaped yet, so its pid still names its group.
-        if let Some(pid) = child.id().and_then(|pid| i32::try_from(pid).ok()) {
-            let _ = nix::sys::signal::killpg(nix::unistd::Pid::from_raw(pid), signal);
-        }
-    };
-    if let Ok(status) = tokio::time::timeout(timeout, wait_for_probe_status(child)).await {
-        return (status, false);
-    }
-    signal_group(child, stop_signal.to_nix());
-    if let Ok(status) = tokio::time::timeout(CLEANUP_STOP_GRACE, wait_for_probe_status(child)).await
-    {
-        return (status, true);
-    }
-    signal_group(child, Signal::SIGKILL);
-    (wait_for_probe_status(child).await, true)
-}
-
-/// Waits for a directly run cleanup, terminating its job once it runs past `timeout`, and
-/// returns its status and whether it timed out.
-///
-/// Closing the job also kills whatever the cleanup leaves behind once it exits.
-#[cfg(windows)]
-async fn wait_direct(
-    child: &mut tokio::process::Child,
-    timeout: Duration,
-    _stop_signal: StopSignal,
-    job: win32job::Job,
-) -> (std::io::Result<std::process::ExitStatus>, bool) {
-    if let Ok(status) = tokio::time::timeout(timeout, child.wait()).await {
-        drop(job);
-        return (status, false);
-    }
-    drop(job);
-    let _ = child.start_kill();
-    (child.wait().await, true)
 }
 
 /// Waits for `wait`, mirroring new cleanup output into the run's log meanwhile.
@@ -1079,14 +954,12 @@ mod tests {
             ..wait.clone()
         };
         assert_eq!(
-            reported_previous_cleanup_waits(&indoc::formatdoc!(
-                r"
+            reported_previous_cleanup_waits(&indoc::formatdoc! {"
                 starting
                 {wait}
                 more
                 {later}
-            "
-            )),
+            "}),
             vec![Duration::from_secs(85), Duration::from_secs(120)]
         );
         assert_eq!(reported_previous_cleanup_waits("starting\n"), Vec::new());

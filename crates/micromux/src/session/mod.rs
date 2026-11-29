@@ -12,6 +12,17 @@ mod reservations;
 mod routes;
 mod status;
 
+cfg_select! {
+    unix => {
+        mod unix;
+        use unix as platform;
+    }
+    windows => {
+        mod windows;
+        use windows as platform;
+    }
+}
+
 use std::path::{Path, PathBuf};
 
 use indexmap::IndexMap;
@@ -19,9 +30,8 @@ use indexmap::IndexMap;
 use crate::config::{ConfigFile, SessionConfig};
 
 pub use git::{GitContext, GitOverview, PullRequest};
-pub(crate) use registry::{
-    DEFAULT_PORT_RANGE, Lease, PortRequest, create_private_dir, user_state_directory,
-};
+pub(crate) use platform::create_private_dir;
+pub(crate) use registry::{DEFAULT_PORT_RANGE, Lease, PortRequest, user_state_directory};
 pub use registry::{PortRegistry, STATE_DIR_VARIABLE, state_directory_override};
 pub use reservations::{Claim, Owner, ReservationReply, ReservationState, ResourceView};
 pub(crate) use reservations::{Fence, Holder, Request, ReservationError, ResourceStore};
@@ -676,25 +686,13 @@ pub fn allocation_name_problem(name: &str) -> Option<&'static str> {
 pub fn config_path_key(path: &Path) -> String {
     use sha2::{Digest as _, Sha256};
 
-    let digest = Sha256::digest(path_bytes(path).as_ref());
+    let digest = Sha256::digest(platform::path_bytes(path).as_ref());
     let mut out = String::with_capacity(16);
     for byte in digest.iter().take(8) {
         use std::fmt::Write as _;
         let _ = write!(out, "{byte:02x}");
     }
     out
-}
-
-#[cfg(unix)]
-fn path_bytes(path: &Path) -> std::borrow::Cow<'_, [u8]> {
-    use std::os::unix::ffi::OsStrExt as _;
-
-    std::borrow::Cow::Borrowed(path.as_os_str().as_bytes())
-}
-
-#[cfg(not(unix))]
-fn path_bytes(path: &Path) -> std::borrow::Cow<'_, [u8]> {
-    std::borrow::Cow::Owned(path.to_string_lossy().into_owned().into_bytes())
 }
 
 #[cfg(test)]

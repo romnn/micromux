@@ -74,7 +74,6 @@ struct Harness {
     handle: tokio::task::JoinHandle<Result<(), crate::GraphError>>,
 }
 
-#[cfg(unix)]
 fn raise_test_file_descriptor_limit() {
     use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 
@@ -98,9 +97,6 @@ fn raise_test_file_descriptor_limit() {
         }
     });
 }
-
-#[cfg(not(unix))]
-fn raise_test_file_descriptor_limit() {}
 
 fn spawn_harness(services: ServiceMap, reload_config: Option<ReloadConfig>) -> Harness {
     spawn_harness_with_policy(
@@ -1461,7 +1457,6 @@ async fn reviving_retired_dynamic_requires_a_free_live_slot() -> eyre::Result<()
     Ok(())
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn dynamic_working_root_rejects_symlink_escape() -> eyre::Result<()> {
     let dir = tempfile::tempdir()?;
@@ -3397,7 +3392,6 @@ async fn healthcheck_inherits_working_dir() -> eyre::Result<()> {
 /// Applying a changed config replaces the `Service` and drops its anchored directory
 /// descriptor; the running health loop must retain its own anchor or its `/proc/self/fd/N`
 /// working directory disappears and every subsequent probe fails to spawn.
-#[cfg(unix)]
 #[tokio::test]
 async fn healthcheck_keeps_working_dir_anchor_after_config_reconciliation() -> eyre::Result<()> {
     let directory = tempfile::tempdir()?;
@@ -3730,7 +3724,6 @@ async fn restart_reaps_service_while_pty_output_is_saturated() -> eyre::Result<(
     Ok(())
 }
 
-#[cfg(unix)]
 mod escaped_session {
     use super::*;
     use color_eyre::eyre::{self, OptionExt as _};
@@ -3892,7 +3885,6 @@ mod escaped_session {
 /// Scheduler-level contract for descendants that escape the process group: their
 /// SIGKILL is delivered before `Exited`, so neither a restart nor a shutdown drain —
 /// both gated on `Exited` — can outrun a live escapee.
-#[cfg(unix)]
 mod escaped_descendants {
     use super::*;
     use color_eyre::eyre;
@@ -5663,7 +5655,6 @@ async fn services_without_working_dir_run_in_the_config_directory() -> eyre::Res
 ///
 /// On Linux the spawn works in a descriptor-backed directory whose descriptor the PTY child
 /// closes before exec, so a program resolved below that path would fail to start.
-#[cfg(unix)]
 #[tokio::test]
 async fn programs_with_a_directory_part_run_from_the_working_directory() -> eyre::Result<()> {
     use std::os::unix::fs::PermissionsExt as _;
@@ -5807,14 +5798,8 @@ async fn wait_until_gone(pid: i32) -> bool {
             return true;
         }
         // Elsewhere `stamp` cannot inspect processes and reports every pid as gone.
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        {
-            u32::try_from(pid).is_ok_and(|pid| crate::process_tree::stamp(pid).is_none())
-        }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        {
-            false
-        }
+        cfg!(any(target_os = "linux", target_os = "macos"))
+            && u32::try_from(pid).is_ok_and(|pid| crate::process_tree::stamp(pid).is_none())
     };
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     loop {
