@@ -1422,7 +1422,7 @@ impl McpServer {
             session_start_budget: Arc::new(tokio::sync::Semaphore::new(
                 MAX_SESSION_STARTS_PER_WINDOW,
             )),
-            tool_router: Self::tool_router(),
+            tool_router: closed_schemas(Self::tool_router()),
         }
     }
 
@@ -3500,13 +3500,7 @@ impl ServerHandler for McpServer {
         _request: Option<PaginatedRequestParams>,
         context: RequestContext<RoleServer>,
     ) -> impl Future<Output = Result<ListToolsResult, ErrorData>> + MaybeSendFuture + '_ {
-        let tools = self
-            .tool_router
-            .list_all()
-            .into_iter()
-            .map(closed_schema)
-            .collect();
-        let result = ListToolsResult::with_all_items(tools);
+        let result = ListToolsResult::with_all_items(self.tool_router.list_all());
         // Emit the same cache hints as `#[tool_handler]`; only protocol 2026-07-28 and later
         // define them.
         let supports_cache_hints = context
@@ -3554,18 +3548,18 @@ impl ServerHandler for McpServer {
     }
 }
 
-/// Says in the listed schema what [`unknown_arguments`] enforces, so a client that validates
-/// arguments against it rejects an unknown one before sending it.
-fn closed_schema(mut tool: Tool) -> Tool {
-    std::sync::Arc::make_mut(&mut tool.input_schema).insert(
-        "additionalProperties".to_string(),
-        serde_json::Value::Bool(false),
-    );
-    tool
+/// Marks every tool's input schema as closed to other arguments, which [`unknown_arguments`]
+/// enforces, so a client that validates against the schema rejects them before sending.
+fn closed_schemas(mut router: ToolRouter<McpServer>) -> ToolRouter<McpServer> {
+    for route in router.map.values_mut() {
+        Arc::make_mut(&mut route.attr.input_schema).insert(
+            "additionalProperties".to_string(),
+            serde_json::Value::Bool(false),
+        );
+    }
+    router
 }
 
-/// The error for arguments that `tool`'s input schema does not declare, if any.
-///
 /// Deserializing a tool's arguments drops unknown fields, so without this check a misspelled
 /// filter, such as `regex` for `grep`, would silently run the tool without it.
 fn unknown_arguments(tool: &Tool, arguments: Option<&JsonObject>) -> Option<String> {
@@ -4427,14 +4421,12 @@ services:
             .tool_router
             .get("get_logs")
             .ok_or_else(|| eyre::eyre!("missing get_logs tool"))?;
-        let arguments = |value: serde_json::Value| value.as_object().cloned();
-
-        let declared = arguments(serde_json::json!({ "service": "api", "grep": "x", "tail": 5 }));
-        assert_eq!(unknown_arguments(get_logs, declared.as_ref()), None);
+        let declared = serde_json::json!({ "service": "api", "grep": "x", "tail": 5 });
+        assert_eq!(unknown_arguments(get_logs, declared.as_object()), None);
         assert_eq!(unknown_arguments(get_logs, None), None);
 
-        let misspelled = arguments(serde_json::json!({ "service": "api", "regex": "x" }));
-        let message = unknown_arguments(get_logs, misspelled.as_ref())
+        let misspelled = serde_json::json!({ "service": "api", "regex": "x" });
+        let message = unknown_arguments(get_logs, misspelled.as_object())
             .ok_or_else(|| eyre::eyre!("`regex` was accepted"))?;
         assert!(message.contains("`regex`"), "{message}");
         assert!(message.contains("`grep`"), "{message}");
@@ -4443,8 +4435,8 @@ services:
             .tool_router
             .get("list_sessions")
             .ok_or_else(|| eyre::eyre!("missing list_sessions tool"))?;
-        let any = arguments(serde_json::json!({ "session": "a" }));
-        assert!(unknown_arguments(list_sessions, any.as_ref()).is_some());
+        let any = serde_json::json!({ "session": "a" });
+        assert!(unknown_arguments(list_sessions, any.as_object()).is_some());
         Ok(())
     }
 
