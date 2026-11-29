@@ -238,49 +238,39 @@ fn shim_reports_the_command_status() -> eyre::Result<()> {
     Ok(())
 }
 
-/// Neither a shim's command nor a cleanup-only shim's cleanup inherits an fd that the supervisor
-/// holds without close-on-exec, since the shim marks the fds it inherited before it starts them.
+/// A shim lets go of an fd it inherited without close-on-exec as soon as it starts, so neither
+/// it nor its command keeps a leaked pipe writer, or a PTY slave, open while they run.
 #[test]
-fn shim_commands_do_not_inherit_fds_the_supervisor_leaked() -> eyre::Result<()> {
-    use std::os::fd::AsRawFd as _;
+fn a_running_shim_holds_no_fd_the_supervisor_leaked() -> eyre::Result<()> {
+    use std::io::Read as _;
+    use std::os::fd::OwnedFd;
 
-    // An fd without close-on-exec at 200, which the plain launches below pass to the shim, as
-    // the supervisor's own launch does.
-    let leaked = rustix::io::fcntl_dupfd_cloexec(std::fs::File::open("/dev/null")?, 200)?;
-    rustix::io::fcntl_setfd(&leaked, rustix::io::FdFlags::empty())?;
-    let script = format!(
-        "test -e /dev/fd/{} && echo leaked || echo clean",
-        leaked.as_raw_fd()
+    // A pipe whose writer the shim inherits, as it inherits whatever the supervisor leaks.
+    let (mut reader, writer) = std::io::pipe()?;
+    let writer = OwnedFd::from(writer);
+    rustix::io::fcntl_setfd(&writer, rustix::io::FdFlags::empty())?;
+    let mut shim = KillGroupOnDrop(
+        shim(std::process::id(), &["sleep", "60"])
+            .stdin(Stdio::null())
+            .process_group(0)
+            .spawn()?,
     );
+    drop(writer);
 
-    // A service's or probe's command
-    let output = shim(std::process::id(), &["sh", "-c", &script]).output()?;
-    eyre::ensure!(output.status.success(), "{output:?}");
-    assert_eq!(String::from_utf8(output.stdout)?, "clean\n");
+    // The reader sees the end of the pipe once no process holds the writer, which a shim that
+    // kept it would delay until it exits.
+    let (ended_tx, ended_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut rest = Vec::new();
+        let _ = ended_tx.send(reader.read_to_end(&mut rest).map(|_| rest));
+    });
+    let rest = ended_rx.recv_timeout(Duration::from_secs(10))??;
 
-    // A cleanup, which writes to its log
-    let directory = tempfile::tempdir()?;
-    let log = directory.path().join("cleanup.log");
-    let status = Command::new(MICROMUX)
-        .args([
-            "__shim",
-            "--cleanup-only",
-            "--stop-signal",
-            "TERM",
-            "--cleanup-timeout-ms",
-            "10000",
-            "--cleanup-log",
-        ])
-        .arg(&log)
-        .env("MICROMUX_SHIM_ARG_0", "sh")
-        .env("MICROMUX_SHIM_ARG_1", "-c")
-        .env("MICROMUX_SHIM_ARG_2", &script)
-        // A closed stdin starts the cleanup at once.
-        .stdin(Stdio::null())
-        .status()?;
-    eyre::ensure!(status.success(), "{status:?}");
-    let logged = std::fs::read_to_string(&log)?;
-    assert_eq!(logged.lines().next(), Some("clean"), "{logged}");
+    assert_eq!(rest, Vec::<u8>::new());
+    eyre::ensure!(
+        shim.0.try_wait()?.is_none(),
+        "the shim exited before the pipe ended"
+    );
     Ok(())
 }
 

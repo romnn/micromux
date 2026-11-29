@@ -24,9 +24,8 @@
 //! command.
 //! When the command exits on its own, the shim exits with the same status.
 //!
-//! The shim first marks every fd from 3 up that it inherited close-on-exec, so its commands get
-//! only their stdio, whatever the supervisor leaked into it.
-//! That lets the supervisor launch a probe's or a cleanup's shim without a fork hook.
+//! The shim first closes every fd from 3 up that it inherited, so neither it nor its commands hold
+//! an fd the supervisor leaked, see [`crate::child_process`].
 //!
 //! A service with a `cleanup` command also hands that command to its shim, which runs it once
 //! it has stopped the service's processes after the supervisor died.
@@ -133,14 +132,8 @@ impl Wrapped {
     /// Returns the command that starts the shim with its argv; the caller adds the environment,
     /// then [`Self::env`].
     ///
-    /// The shim marks the fds it inherited close-on-exec itself, so by default this launch needs no
-    /// fork hook, and std starts the shim with `posix_spawn`.
-    /// A leaked fd then lives in the shim until it starts its command, though never in the command.
-    ///
-    /// The `mark-fds-on-every-spawn` feature launches the shim through
-    /// [`crate::child_process::command`] instead, so no leaked fd reaches even the shim.
-    /// That costs a fork per contained spawn, which takes about 6 ms in a supervisor holding
-    /// 150 MiB, against well under 1 ms for `posix_spawn`.
+    /// It has no fork hook, unless the `mark-fds-on-every-spawn` feature asks for one, since the
+    /// shim closes the fds it inherited itself, see [`crate::child_process`].
     pub(crate) fn command(&self) -> std::process::Command {
         let mut command = if cfg!(feature = "mark-fds-on-every-spawn") {
             crate::child_process::command(&self.program)
@@ -358,12 +351,12 @@ fn stop_signal_name(signal: crate::spec::StopSignal) -> &'static str {
 #[cfg(unix)]
 #[must_use]
 pub fn run_shim(args: impl Iterator<Item = OsString>) -> i32 {
-    // The supervisor launches the shim without marking its fds, so the shim marks every fd from 3
-    // up it inherited before it opens any of its own, and its commands keep only their stdio.
-    // A shim that cannot mark them still runs its command, as a leaked fd harms less than a
-    // service that never starts or a cleanup that never runs.
-    if let Err(err) = crate::child_process::mark_inherited_fds_cloexec() {
-        eprintln!("micromux shim: cannot mark inherited fds close-on-exec: {err}");
+    // The supervisor launches the shim without a fork hook, so the shim closes every fd from 3 up
+    // it inherited before it opens any of its own; the cleanup-only shim's fence is its stdout.
+    // A shim that cannot close them runs nothing, which its supervisor sees as a failed start.
+    if let Err(err) = crate::child_process::close_inherited_fds() {
+        eprintln!("micromux shim: cannot close inherited fds: {err}");
+        return EXIT_CANNOT_RUN;
     }
     match Invocation::parse(args, std::env::vars_os()) {
         Ok(Invocation::Supervise(args)) => shim::run(&args),
@@ -1078,6 +1071,7 @@ mod shim {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use color_eyre::eyre;
     use similar_asserts::assert_eq;
 
     fn os(args: &[&str]) -> impl Iterator<Item = OsString> {
@@ -1101,6 +1095,41 @@ mod tests {
             .collect::<Vec<_>>()
             .into_iter()
             .rev()
+    }
+
+    /// Only the `mark-fds-on-every-spawn` feature keeps an fd the supervisor leaked out of the
+    /// launched shim; by default the shim gets it and closes it itself.
+    #[test]
+    fn the_shim_launch_marks_fds_only_with_the_feature() -> eyre::Result<()> {
+        use std::os::fd::AsRawFd as _;
+
+        // An fd without close-on-exec, as a supervisor might inherit one from its own parent.
+        let leaked = rustix::io::fcntl_dupfd_cloexec(std::fs::File::open("/dev/null")?, 200)?;
+        rustix::io::fcntl_setfd(&leaked, rustix::io::FdFlags::empty())?;
+        // A stand-in shim that reports whether the fd reached it.
+        let launch = Wrapped {
+            program: PathBuf::from("sh"),
+            args: os(&[
+                "-c",
+                &format!(
+                    "test -e /dev/fd/{} && echo leaked || echo clean",
+                    leaked.as_raw_fd()
+                ),
+            ])
+            .collect(),
+            env: Vec::new(),
+        };
+
+        let output = launch.command().output()?;
+
+        eyre::ensure!(output.status.success(), "{output:?}");
+        let expected = if cfg!(feature = "mark-fds-on-every-spawn") {
+            "clean\n"
+        } else {
+            "leaked\n"
+        };
+        assert_eq!(String::from_utf8(output.stdout)?, expected);
+        Ok(())
     }
 
     fn supervise(

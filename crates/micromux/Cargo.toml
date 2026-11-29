@@ -24,9 +24,10 @@ keywords = [
 workspace = true
 
 [features]
-# Launches the containment shim with the fork hook that marks inherited fds close-on-exec, so no
-# leaked fd reaches even the shim; costs a fork per contained probe and cleanup instead of
-# `posix_spawn`.
+# Launches the containment shim with the fork hook that marks inherited fds close-on-exec. The
+# shim closes them itself on entry anyway, so this only closes the window between its exec and
+# its first instruction, including code a dynamic loader runs first, such as an `LD_PRELOAD`.
+# Costs a fork per contained probe and cleanup.
 mark-fds-on-every-spawn = []
 
 [dependencies]

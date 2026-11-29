@@ -10,10 +10,13 @@
 //!
 //! Two places enforce it:
 //!
-//! - The containment shim marks every fd it inherited close-on-exec before it does anything else,
-//!   so nothing it starts inherits a leaked fd, see [`crate::containment`].
-//!   The supervisor launches a probe's or a cleanup's shim through `containment::Wrapped::command`,
-//!   without a fork hook unless the `mark-fds-on-every-spawn` feature asks for one.
+//! - The containment shim closes every fd from 3 up it inherited before it does anything else, and
+//!   runs nothing if it cannot, so neither it nor what it starts holds a leaked fd.
+//!   The supervisor therefore launches a probe's or a cleanup's shim through
+//!   `containment::Wrapped::command` without a fork hook.
+//!   The `mark-fds-on-every-spawn` feature adds the hook there too, which closes the window
+//!   between the shim's `exec` and its first instruction, including code a dynamic loader runs
+//!   first, at the cost of a fork per contained probe and cleanup.
 //! - Every other launch starts from [`command`], whose child marks its fds itself between `fork`
 //!   and `exec`.
 //!   That covers a PTY service's shim, which forks anyway, and probes and cleanups while
@@ -30,7 +33,7 @@ cfg_select! {
     unix => {
         mod unix;
         use unix as platform;
-        pub(crate) use unix::mark_inherited_fds_cloexec;
+        pub(crate) use unix::close_inherited_fds;
     }
     windows => {
         mod windows;

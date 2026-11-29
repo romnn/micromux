@@ -32,7 +32,8 @@ default = ["mcp"]
 # The MCP server pulls in the heavy `rmcp` SDK; gate it so
 # `cargo install --no-default-features` yields a lean TUI-only binary.
 mcp = ["dep:micromux-mcp"]
-# Forks every contained probe and cleanup with the fd-marking hook, see the `micromux` crate.
+# Launches every contained probe and cleanup with the fd-marking fork hook, see the `micromux`
+# crate.
 mark-fds-on-every-spawn = ["micromux/mark-fds-on-every-spawn"]
 
 [dependencies]
