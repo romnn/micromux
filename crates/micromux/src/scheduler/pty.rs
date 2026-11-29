@@ -1977,7 +1977,7 @@ impl TerminationTarget {
             let stamps: Vec<crate::process_tree::ProcessStamp> =
                 retained.iter().map(|descendant| descendant.stamp).collect();
             for survivor in crate::process_tree::expand_survivors(&stamps, &groups) {
-                let _ = crate::process_tree::send_signal(survivor, Signal::SIGKILL);
+                let _ = crate::process_tree::send_signal(survivor.stamp, Signal::SIGKILL);
             }
         }
 
@@ -2302,9 +2302,14 @@ async fn expand_survivors(
     survivors: Vec<crate::process_tree::ProcessStamp>,
     groups: std::collections::HashSet<u32>,
 ) -> Vec<crate::process_tree::ProcessStamp> {
-    tokio::task::spawn_blocking(move || crate::process_tree::expand_survivors(&survivors, &groups))
-        .await
-        .unwrap_or_default()
+    tokio::task::spawn_blocking(move || {
+        crate::process_tree::expand_survivors(&survivors, &groups)
+            .into_iter()
+            .map(|survivor| survivor.stamp)
+            .collect()
+    })
+    .await
+    .unwrap_or_default()
 }
 
 /// Delivers `signal` to each stamp, on the blocking pool.
@@ -2575,7 +2580,8 @@ fn spawn_termination_task_with_timing(args: TerminationTaskArgs, timing: Termina
                     // `to_verify` preserves the escalation arm's stamps for the
                     // verification tail; after escalation the retained set is empty and
                     // this reap contributes nothing further.
-                    // A contained run's shim killed what it reaches before it exited.
+                    // A contained run's shim stops its processes itself once it read the stop
+                    // request, and exits only after that stop ended.
                     #[cfg(unix)]
                     if termination_started && target.shim.is_none() {
                         drop(pty_shutdown.take());
@@ -2835,6 +2841,9 @@ pub(super) fn start_service_with_pty_size(
         Ok(shim) => shim,
         Err(err) => {
             drop(child_guard);
+            // On macOS an exiting session leader waits until its terminal's output drained,
+            // which nothing reads yet, so the terminal goes before the shim is reaped.
+            drop(pair);
             if let Err(err) = child.wait() {
                 tracing::debug!(
                     ?err,

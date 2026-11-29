@@ -48,7 +48,9 @@ pub(super) fn command(program: &OsStr) -> Command {
 /// Makes the program `command` starts inherit `fd`, which stays close-on-exec in the supervisor.
 ///
 /// A hook clears the flag between `fork` and `exec`, after the hook of [`command`] marked every
-/// fd, so no other thread's fork in the meantime inherits `fd`.
+/// fd.
+/// Another thread's child inherits `fd` across its `fork` as well, but its `exec` closes it, since
+/// the flag stays set in the supervisor.
 /// The caller keeps `fd` open until the spawn returned.
 pub(crate) fn pass_fd(command: &mut Command, fd: libc::c_int) {
     #[expect(

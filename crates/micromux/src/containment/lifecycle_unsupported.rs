@@ -17,14 +17,10 @@ impl PendingStart {
         match *self {}
     }
 
-    pub(crate) fn pass_through_hook(&self, _command: &mut std::process::Command) {
-        match *self {}
-    }
-
-    pub(crate) fn spawn_inheriting<T>(
+    pub(crate) fn spawn(
         &self,
-        _spawn: impl FnOnce() -> io::Result<T>,
-    ) -> io::Result<T> {
+        _command: &mut tokio::process::Command,
+    ) -> io::Result<tokio::process::Child> {
         match *self {}
     }
 

@@ -58,6 +58,8 @@
 //! What stays outside: a process that detaches in the milliseconds between a forced stop's last
 //! process walk and its group kill, if the supervisor dies right then, and descendants that a
 //! probe detached before it ended.
+//! Where the process table cannot be read, as in a PID namespace whose `/proc` is the host's, the
+//! shim's stop reaches only its own process group.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -631,13 +633,6 @@ mod shim {
         sender: Option<i32>,
     }
 
-    /// What wakes the shim's main loop.
-    enum Event {
-        Signal(Received),
-        /// The lifecycle channel read an end of file: a stop request, or the supervisor's death.
-        StopRequested,
-    }
-
     /// How the shim's supervisor asks for the stop.
     enum Supervisor {
         /// Over the lifecycle channel; the supervisor sends the service no signal itself.
@@ -653,7 +648,7 @@ mod shim {
     /// `lifecycle` is the shim's end of the lifecycle channel, which a supervisor from before the
     /// channel does not pass.
     pub(super) fn run(args: &ShimArgs, lifecycle: Option<ShimEnd>) -> i32 {
-        let (sender, events) = mpsc::channel();
+        let (sender, signals) = mpsc::channel();
         let Started {
             child,
             fence: _fence,
@@ -673,11 +668,9 @@ mod shim {
         let hung_up = || terminal && hung_up(std::io::stdin().as_fd());
 
         let mut ended = None;
-        let mut stop_requested = false;
         loop {
-            match events.recv_timeout(POLL_INTERVAL) {
-                Ok(Event::StopRequested) => stop_requested = true,
-                Ok(Event::Signal(Received { signal, sender })) => {
+            match signals.recv_timeout(POLL_INTERVAL) {
+                Ok(Received { signal, sender }) => {
                     let from_supervisor =
                         sender.is_some_and(|sender| u32::try_from(sender) == Ok(args.supervisor));
                     // The kernel's hangup signal can name the dying supervisor as its sender on
@@ -702,11 +695,17 @@ mod shim {
                     }
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
-                // Every watcher thread ended; keep polling at the same pace.
+                // The signal watcher ended; keep polling at the same pace.
                 Err(mpsc::RecvTimeoutError::Disconnected) => std::thread::sleep(POLL_INTERVAL),
             }
             let _ = reap(child, &mut ended);
 
+            // The stop request, the supervisor's death and the hangup are all checked here, so
+            // whichever comes first enters the one stop.
+            let stop_requested = match &supervisor {
+                Supervisor::Channel(lifecycle) => lifecycle.stop_requested(),
+                Supervisor::Legacy { .. } => false,
+            };
             let supervisor_gone = !supervisor_alive(args.supervisor);
             if stop_requested || supervisor_gone || hung_up() {
                 stop(args, &supervisor, supervisor_gone, child, &mut ended);
@@ -725,14 +724,14 @@ mod shim {
         fence: Option<File>,
     }
 
-    /// Starts the command, after the shim watches its signals and the lifecycle channel and
-    /// locked the fence, and reports to the supervisor whether it did.
+    /// Starts the command, after the shim watches its signals and locked the fence, and reports to
+    /// the supervisor whether it did.
     ///
     /// Returns the shim's exit status when it could not start the command.
     fn start(
         args: &ShimArgs,
         lifecycle: Option<&ShimEnd>,
-        events: mpsc::Sender<Event>,
+        signals: mpsc::Sender<Received>,
     ) -> Result<Started, i32> {
         let fail = |cause: Option<&std::io::Error>| {
             if let Some(lifecycle) = lifecycle {
@@ -746,17 +745,8 @@ mod shim {
         }
 
         // Handlers, unlike a blocked mask, are reset to the defaults in the command at exec.
-        if let Err(err) = watch_signals(events.clone()) {
+        if let Err(err) = watch_signals(signals) {
             eprintln!("micromux shim: cannot watch signals: {err}");
-            fail(Some(&err));
-            return Err(EXIT_CANNOT_RUN);
-        }
-        if let Some(lifecycle) = lifecycle
-            && let Err(err) = lifecycle.on_stop(move || {
-                let _ = events.send(Event::StopRequested);
-            })
-        {
-            eprintln!("micromux shim: cannot watch the lifecycle channel: {err}");
             fail(Some(&err));
             return Err(EXIT_CANNOT_RUN);
         }
@@ -821,12 +811,16 @@ mod shim {
         clean_up(args.stop_signal, args.grace, stop_signalled, child, ended);
         // A live supervisor runs the cleanup itself once it reaps this shim, and exiting releases
         // the lock before it can.
-        // It keeps its end of the channel until then, so a closed end means it died; a supervisor
-        // without the channel that hung up the terminal is given a moment to exit instead.
+        // It keeps its end of the channel until then, so a closed end means it died, as does a
+        // parent other than the supervisor by now.
+        // A supervisor without the channel that hung up the terminal is given a moment to exit
+        // instead.
         if let Some(cleanup) = &args.cleanup
             && (supervisor_gone
                 || match supervisor {
-                    Supervisor::Channel(lifecycle) => lifecycle.supervisor_closed(),
+                    Supervisor::Channel(lifecycle) => {
+                        lifecycle.supervisor_closed() || !supervisor_alive(args.supervisor)
+                    }
                     Supervisor::Legacy { .. } => supervisor_exits(args.supervisor),
                 })
         {
@@ -1022,9 +1016,9 @@ mod shim {
         }
     }
 
-    /// Forwards the signals the shim cares about, with their senders, to `events`, from a thread
+    /// Forwards the signals the shim cares about, with their senders, to `forward`, from a thread
     /// of its own.
-    fn watch_signals(events: mpsc::Sender<Event>) -> std::io::Result<()> {
+    fn watch_signals(forward: mpsc::Sender<Received>) -> std::io::Result<()> {
         use signal_hook::consts::signal::{
             SIGCHLD, SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGUSR1, SIGUSR2,
         };
@@ -1039,11 +1033,11 @@ mod shim {
                 let Ok(signal) = Signal::try_from(origin.signal) else {
                     continue;
                 };
-                let event = Event::Signal(Received {
+                let received = Received {
                     signal,
                     sender: origin.process.map(|process| process.pid),
-                });
-                if events.send(event).is_err() {
+                };
+                if forward.send(received).is_err() {
                     return;
                 }
             }
@@ -1105,8 +1099,11 @@ mod shim {
     /// already delivered it within `grace` at `stop_signalled`, then SIGKILL after `grace`, until
     /// none is left.
     ///
-    /// Every process seen is remembered: a process whose parent exits is re-parented away from
-    /// the shim on macOS, where only its recorded identity and group still reach it.
+    /// Every process seen is remembered with its group: a process whose parent exits is
+    /// re-parented away from the shim on macOS, where only its recorded identity and group still
+    /// reach it.
+    /// Without a process table, as in a PID namespace whose `/proc` is the host's, the stop goes
+    /// to the shim's group as a whole, see [`stop_group`].
     ///
     /// The caller has watched its signals: a shim that leads its process group signals that group,
     /// itself included.
@@ -1117,14 +1114,15 @@ mod shim {
         child: Option<Pid>,
         ended: &mut Option<Ended>,
     ) {
-        let Some(own) = process_tree::stamp(std::process::id()) else {
-            return;
-        };
         // The shim's group is the command's only when the shim leads it, as the session leader
         // of a PTY or a probe in a group of its own does; otherwise it is the caller's.
         let own_group = (rustix::process::getpgrp() == rustix::process::getpid())
             .then(|| u32::try_from(rustix::process::getpgrp().as_raw_nonzero().get()).ok())
             .flatten();
+        let Some(own) = process_tree::stamp(std::process::id()) else {
+            stop_group(own_group, stop_signal, grace, stop_signalled, child, ended);
+            return;
+        };
         let mut retained: Vec<Descendant> = Vec::new();
         // The newest group of a process seen before wins, so the forced pass scans the group it
         // is in.
@@ -1140,10 +1138,8 @@ mod shim {
             }
         };
 
-        // Graceful pass: one signal to each process, every descendant and every other member of
-        // the shim's own group, all found by one process table read and each once by its
-        // identity, so a process that changed its group meanwhile is neither missed nor
-        // signalled twice.
+        // Graceful pass: one signal to each descendant and each other member of the shim's own
+        // group that one process table read finds, which lists each process once.
         // A stop older than the grace period was not the supervisor's last word, as an
         // interrupt typed into the terminal is not.
         let deadline = match stop_signalled {
@@ -1152,7 +1148,7 @@ mod shim {
                 let targets =
                     process_tree::expand_survivors(&[own], &own_group.into_iter().collect())
                         .into_iter()
-                        .filter(|target| target.pid != own.pid)
+                        .filter(|target| target.stamp.pid != own.pid)
                         .collect::<Vec<_>>();
                 // Nothing found means the process table could not be read, or nothing is left;
                 // the group signal then reaches what it can, the shim at worst, which only
@@ -1163,15 +1159,13 @@ mod shim {
                     let _ =
                         nix::sys::signal::killpg(nix::unistd::Pid::from_raw(group), stop_signal);
                 }
-                for &target in &targets {
-                    let _ = process_tree::send_signal(target, stop_signal);
+                for target in &targets {
+                    let _ = process_tree::send_signal(target.stamp, stop_signal);
                 }
-                // Each is remembered at once, since one whose parent exits on the signal is
-                // re-parented away from the shim on macOS before the next walk.
-                retained.extend(targets.into_iter().map(|stamp| Descendant {
-                    stamp,
-                    process_group: None,
-                }));
+                // Each is remembered at once with the group the same read saw, since one whose
+                // parent exits on the signal is re-parented away from the shim on macOS before
+                // the next walk.
+                retained.extend(targets);
                 Instant::now() + grace
             }
         };
@@ -1204,15 +1198,70 @@ mod shim {
                 .collect();
             let survivors = process_tree::expand_survivors(&stamps, &groups)
                 .into_iter()
-                .filter(|survivor| survivor.pid != own.pid)
+                .filter(|survivor| survivor.stamp.pid != own.pid)
                 .collect::<Vec<_>>();
             if survivors.is_empty() && !reap(child, ended) {
                 return;
             }
             for survivor in survivors {
-                let _ = process_tree::send_signal(survivor, Signal::SIGKILL);
+                let _ = process_tree::send_signal(survivor.stamp, Signal::SIGKILL);
             }
             let _ = reap(child, ended);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Stops the command's processes without a process table: `stop_signal` to `own_group`,
+    /// unless a supervisor without the lifecycle channel already delivered it within `grace` at
+    /// `stop_signalled`, then SIGKILL to the group once `grace` is over and a child is left.
+    ///
+    /// The group's SIGKILL ends the shim too, as the supervisor's group kill does.
+    /// A shim that does not lead its group reaches only its command.
+    /// On Linux the shim is a subreaper, so having no child left means that no descendant is
+    /// left; on macOS a group member re-parented away is spared once the shim has no child.
+    fn stop_group(
+        own_group: Option<u32>,
+        stop_signal: Signal,
+        grace: Duration,
+        stop_signalled: Option<Instant>,
+        child: Option<Pid>,
+        ended: &mut Option<Ended>,
+    ) {
+        let own_group = own_group.and_then(|group| i32::try_from(group).ok());
+        let signal = |signal: Signal, ended: &Option<Ended>| match (own_group, child) {
+            (Some(group), _) => {
+                let _ = nix::sys::signal::killpg(nix::unistd::Pid::from_raw(group), signal);
+            }
+            // The command's pid names it until it is reaped.
+            (None, Some(child)) if ended.is_none() => {
+                let _ = nix::sys::signal::kill(
+                    nix::unistd::Pid::from_raw(child.as_raw_nonzero().get()),
+                    signal,
+                );
+            }
+            (None, _) => {}
+        };
+        let deadline = match stop_signalled {
+            Some(signalled) if signalled.elapsed() < grace => signalled + grace,
+            _ => {
+                signal(stop_signal, ended);
+                Instant::now() + grace
+            }
+        };
+        while Instant::now() < deadline {
+            if !reap(child, ended) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if reap(child, ended) {
+            signal(Signal::SIGKILL, ended);
+        }
+        // What the SIGKILL leaves to reap, the shim reaps before it exits.
+        for _ in 0..100 {
+            if !reap(child, ended) {
+                return;
+            }
             std::thread::sleep(Duration::from_millis(10));
         }
     }

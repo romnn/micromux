@@ -77,6 +77,9 @@ impl PendingStart {
     /// [`crate::child_process`].
     pub(crate) fn new() -> io::Result<Self> {
         let (supervisor, shim) = UnixStream::pair()?;
+        // Set while both ends are open, since macOS refuses socket options on a socket whose peer
+        // is gone, as it is once a shim exited without a report.
+        supervisor.set_read_timeout(Some(REPORT_TIMEOUT))?;
         Ok(Self {
             supervisor,
             shim: shim.into(),
@@ -94,29 +97,27 @@ impl PendingStart {
         self.shim.as_raw_fd()
     }
 
-    /// Passes the shim's end to the shim that `command` starts where `command` has a fork hook,
-    /// whose marking would close the end otherwise.
+    /// Spawns the shim that `command` starts and hands it the shim's end.
     ///
-    /// A command without one is spawned through [`Self::spawn_inheriting`] alone.
-    pub(crate) fn pass_through_hook(&self, command: &mut std::process::Command) {
-        if cfg!(feature = "mark-fds-on-every-spawn") {
-            crate::child_process::pass_fd(command, self.shim_fd());
-        }
-    }
-
-    /// Runs `spawn` with the shim's end inheritable, for a launch through `posix_spawn`, which
-    /// runs no hook in the child.
-    ///
+    /// With the `mark-fds-on-every-spawn` feature, `command` comes from
+    /// [`super::Wrapped::command`] with a fork hook that marks every fd, so a hook after it passes
+    /// the end.
+    /// Without it, std spawns the shim through `posix_spawn`, which runs no hook, so the end is
+    /// inheritable for the duration of the spawn.
     /// Another thread that forks meanwhile inherits the end as well, which every child micromux
     /// starts closes or marks at once, see [`crate::child_process`].
     /// Until it does, a shim that exits without a report leaves [`Self::wait`] waiting out
     /// [`REPORT_TIMEOUT`] instead of reading an end of file.
-    pub(crate) fn spawn_inheriting<T>(
+    pub(crate) fn spawn(
         &self,
-        spawn: impl FnOnce() -> io::Result<T>,
-    ) -> io::Result<T> {
+        command: &mut tokio::process::Command,
+    ) -> io::Result<tokio::process::Child> {
+        if cfg!(feature = "mark-fds-on-every-spawn") {
+            crate::child_process::pass_fd(command.as_std_mut(), self.shim_fd());
+            return command.spawn();
+        }
         rustix::io::fcntl_setfd(&self.shim, rustix::io::FdFlags::empty())?;
-        let spawned = spawn();
+        let spawned = command.spawn();
         rustix::io::fcntl_setfd(&self.shim, rustix::io::FdFlags::CLOEXEC)?;
         spawned
     }
@@ -137,9 +138,9 @@ impl PendingStart {
             mut supervisor,
             shim,
         } = self;
-        // The shim holds the only other copy of its end now, so its exit is an end of file.
+        // Drop the supervisor's copy of the shim's end, so the shim's exit can read as an end of
+        // file.
         drop(shim);
-        supervisor.set_read_timeout(Some(REPORT_TIMEOUT))?;
         let mut record = [0; RECORD_LEN];
         supervisor
             .read_exact(&mut record)
@@ -216,6 +217,12 @@ impl ShimEnd {
             reason = "the fd is open, and the caller guarantees that nothing else owns it"
         )]
         let stream = unsafe { UnixStream::from_raw_fd(fd) };
+        Self::new(stream)
+    }
+
+    /// Wraps `stream`, which the shim's main loop reads without blocking.
+    fn new(stream: UnixStream) -> io::Result<Self> {
+        stream.set_nonblocking(true)?;
         Ok(Self(stream))
     }
 
@@ -242,38 +249,40 @@ impl ShimEnd {
         }
     }
 
-    /// Calls `stop` from a thread of its own once the channel reads an end of file: a stop
-    /// request, or the supervisor's death.
+    /// Whether the channel reads an end of file: a stop request, or the supervisor's death.
     ///
-    /// # Errors
-    ///
-    /// Fails when the thread cannot start.
-    pub(super) fn on_stop(&self, stop: impl FnOnce() + Send + 'static) -> io::Result<()> {
-        let mut reader = self.0.try_clone()?;
-        std::thread::Builder::new()
-            .name("lifecycle".to_string())
-            .spawn(move || {
-                let mut buf = [0; 1];
-                loop {
-                    match reader.read(&mut buf) {
-                        Ok(0) => break,
-                        // The supervisor writes nothing but its end of file.
-                        Ok(_) => {}
-                        Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
-                        // A failed read means as much as a closed channel: nothing can ask for
-                        // the stop any longer.
-                        Err(_) => break,
-                    }
-                }
-                stop();
-            })?;
-        Ok(())
+    /// It never blocks.
+    pub(super) fn stop_requested(&self) -> bool {
+        let mut buf = [0; 16];
+        loop {
+            match (&self.0).read(&mut buf) {
+                Ok(0) => return true,
+                // The supervisor writes nothing but its end of file.
+                Ok(_) => {}
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => return false,
+                // A failed read means as much as a closed channel: nothing can ask for the stop
+                // any longer.
+                Err(_) => return true,
+            }
+        }
     }
 
     /// Whether the supervisor's end is closed, as it is once the supervisor died, rather than only
     /// shut down for writing by a live supervisor that asked for the stop.
+    ///
+    /// Only a disconnected channel counts as closed.
+    /// A write that fails otherwise, such as for want of buffer space, says nothing about the
+    /// supervisor.
     pub(super) fn supervisor_closed(&self) -> bool {
-        (&self.0).write(&[0]).is_err()
+        (&self.0).write(&[0]).is_err_and(|err| {
+            matches!(
+                err.kind(),
+                io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::NotConnected
+            )
+        })
     }
 }
 
@@ -289,7 +298,7 @@ mod tests {
     /// A channel and the shim's end of it, as the shim adopts it.
     fn channel() -> eyre::Result<(PendingStart, ShimEnd)> {
         let start = PendingStart::new()?;
-        let shim = ShimEnd(UnixStream::from(start.shim.try_clone()?));
+        let shim = ShimEnd::new(UnixStream::from(start.shim.try_clone()?))?;
         Ok((start, shim))
     }
 
@@ -321,23 +330,22 @@ mod tests {
         Ok(())
     }
 
-    /// The shim tells the supervisor's stop request, after which it can still write to the
-    /// channel, from the supervisor's death, which closes it.
+    /// The shim reads the supervisor's stop request, after which it can still write to the
+    /// channel, and tells it from the supervisor's death, which closes the channel.
     #[test]
     fn the_shim_tells_a_stop_request_from_the_supervisors_death() -> eyre::Result<()> {
         let (start, shim) = channel()?;
         shim.report_started();
         let stop = start.wait()?;
-        let (stopped_tx, stopped_rx) = std::sync::mpsc::channel();
-        shim.on_stop(move || {
-            let _ = stopped_tx.send(());
-        })?;
 
+        let requested_before = shim.stop_requested();
         stop.request_stop();
-        stopped_rx.recv_timeout(std::time::Duration::from_secs(10))?;
+        let requested = shim.stop_requested();
         let closed_after_request = shim.supervisor_closed();
         drop(stop);
 
+        assert!(!requested_before, "a running launch read as stopped");
+        assert!(requested, "the stop request was not read");
         assert!(!closed_after_request, "a stop request read as a death");
         assert!(shim.supervisor_closed(), "a death read as a stop request");
         Ok(())
