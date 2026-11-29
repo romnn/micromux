@@ -1198,8 +1198,9 @@ fn bound_follow_response_lines_page(
 ) -> (Vec<micromux::LogLine>, bool) {
     let capped = lines.len() > MAX_LOG_TAIL;
     lines.truncate(MAX_LOG_TAIL);
-    let truncated = capped || bound_follow_response_lines(&mut lines, first_retained_seq);
-    (lines, truncated)
+    // Bound the bytes even when the count was capped: 2,000 records can exceed the frame.
+    let bounded = bound_follow_response_lines(&mut lines, first_retained_seq);
+    (lines, capped || bounded)
 }
 
 async fn describe_with_git(server: &ControlServer) -> SessionInfo {
@@ -1306,7 +1307,7 @@ fn bound_tail_response_lines(
     lines: &mut Vec<micromux::LogLine>,
     first_retained_seq: Option<u64>,
 ) -> bool {
-    if logs_fit(lines, true, first_retained_seq) {
+    if logs_fit(lines, first_retained_seq) {
         return false;
     }
 
@@ -1316,7 +1317,7 @@ fn bound_tail_response_lines(
         let middle = low + (high - low) / 2;
         if lines
             .get(middle..)
-            .is_some_and(|lines| logs_fit(lines, true, first_retained_seq))
+            .is_some_and(|lines| logs_fit(lines, first_retained_seq))
         {
             high = middle;
         } else {
@@ -1341,7 +1342,7 @@ fn bound_follow_response_lines(
     lines: &mut Vec<micromux::LogLine>,
     first_retained_seq: Option<u64>,
 ) -> bool {
-    if logs_fit(lines, true, first_retained_seq) {
+    if logs_fit(lines, first_retained_seq) {
         return false;
     }
 
@@ -1351,7 +1352,7 @@ fn bound_follow_response_lines(
         let middle = low + (high - low).div_ceil(2);
         if lines
             .get(..middle)
-            .is_some_and(|lines| logs_fit(lines, true, first_retained_seq))
+            .is_some_and(|lines| logs_fit(lines, first_retained_seq))
         {
             low = middle;
         } else {
@@ -1406,7 +1407,7 @@ fn fit_single_log_line(
         } else {
             original.get(..bytes).unwrap_or_default().to_string()
         };
-        if logs_fit(std::slice::from_ref(&line), true, first_retained_seq) {
+        if logs_fit(std::slice::from_ref(&line), first_retained_seq) {
             low = middle;
         } else {
             high = middle - 1;
@@ -1421,13 +1422,17 @@ fn fit_single_log_line(
     } else {
         original.get(..bytes).unwrap_or_default().to_string()
     };
-    logs_fit(std::slice::from_ref(&line), true, first_retained_seq).then_some(line)
+    logs_fit(std::slice::from_ref(&line), first_retained_seq).then_some(line)
 }
 
-fn logs_fit(lines: &[micromux::LogLine], truncated: bool, first_retained_seq: Option<u64>) -> bool {
+/// Whether a logs response with `lines` fits the frame, whichever `truncated` it carries.
+///
+/// It measures `truncated: false`, the longer encoding, so a page that fits here still fits once
+/// the bounding decides it was not truncated.
+fn logs_fit(lines: &[micromux::LogLine], first_retained_seq: Option<u64>) -> bool {
     encoded_len(&Response::Logs {
         lines: lines.to_vec(),
-        truncated,
+        truncated: false,
         first_retained_seq,
     })
     .is_some_and(|len| len <= RESPONSE_MAX_BYTES)
@@ -1946,7 +1951,7 @@ mod tests {
 
         assert_eq!(lines.len(), 1);
         assert_eq!(lines.first().map(|line| line.seq), Some(7));
-        assert!(logs_fit(&lines, true, None));
+        assert!(logs_fit(&lines, None));
         assert!(
             lines
                 .first()
@@ -1964,7 +1969,7 @@ mod tests {
         }];
 
         assert!(bound_follow_response_lines(&mut lines, None));
-        assert!(logs_fit(&lines, true, None));
+        assert!(logs_fit(&lines, None));
         assert_eq!(lines.first().map(|line| line.seq), Some(1));
     }
 
@@ -2428,6 +2433,48 @@ mod tests {
             lines.last().map(|line| line.seq),
             Some(seq(MAX_LOG_TAIL.saturating_sub(1)))
         );
+    }
+
+    #[test]
+    fn follow_page_over_the_count_cap_still_fits_the_frame() {
+        // One record over the count cap, and the first MAX_LOG_TAIL alone exceed the frame.
+        let len = RESPONSE_MAX_BYTES / MAX_LOG_TAIL * 2;
+        let lines = (0..)
+            .take(MAX_LOG_TAIL + 1)
+            .map(|seq| line(seq, len))
+            .collect::<Vec<_>>();
+
+        let (lines, truncated) = bound_follow_response_lines_page(lines, None);
+
+        assert!(truncated);
+        assert!(logs_fit(&lines, None));
+        assert!(lines.len() < MAX_LOG_TAIL);
+        assert_eq!(lines.first().map(|line| line.seq), Some(0));
+    }
+
+    /// `"false"` is a byte longer than `"true"`, so a page measured as truncated could overflow
+    /// the frame by one byte once it turned out not to be.
+    #[test]
+    fn a_page_that_fits_only_as_truncated_is_bounded() -> eyre::Result<()> {
+        let response = |lines: Vec<LogLine>, truncated| Response::Logs {
+            lines,
+            truncated,
+            first_retained_seq: None,
+        };
+        let overhead = encoded_len(&response(vec![line(1, 0)], true))
+            .ok_or_else(|| eyre::eyre!("response does not encode"))?;
+        let lines = vec![line(1, RESPONSE_MAX_BYTES - overhead)];
+        assert_eq!(
+            encoded_len(&response(lines.clone(), true)),
+            Some(RESPONSE_MAX_BYTES)
+        );
+
+        let (lines, truncated) = bound_follow_response_lines_page(lines, None);
+
+        let encoded = encoded_len(&response(lines, truncated))
+            .ok_or_else(|| eyre::eyre!("response does not encode"))?;
+        assert!(encoded <= RESPONSE_MAX_BYTES, "{encoded} bytes");
+        Ok(())
     }
 
     #[test]

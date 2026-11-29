@@ -329,7 +329,9 @@ struct FollowAllArgs {
     session: Option<String>,
     /// Per-service cursors from the previous `follow_all_logs` call. Cursor 0 means "before this
     /// service's first entry". Omit the whole map to return the latest merged tail; use
-    /// `log_cursors` before an action to capture a "since now" cursor map.
+    /// `log_cursors` before an action to capture a "since now" cursor map. A service missing from
+    /// a non-empty map is new to the caller and is read from its first entry, so pass the whole
+    /// map; use `follow_logs` to follow a single service.
     #[serde(default)]
     after: BTreeMap<String, u64>,
     /// Maximum merged entries to return (default 200, capped at 2000).
