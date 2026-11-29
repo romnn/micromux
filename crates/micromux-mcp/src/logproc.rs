@@ -720,10 +720,12 @@ mod tests {
 
     #[test]
     fn exclude_drops_matching_entries_even_as_grep_context() {
+        // Only when the heartbeat is dropped first is `before` a neighbor of the match.
         let records = vec![
-            record(1, "heartbeat"),
-            record(2, "ERROR boom"),
-            record(3, "ok"),
+            record(1, "before"),
+            record(2, "heartbeat"),
+            record(3, "ERROR boom"),
+            record(4, "ok"),
         ];
         let grep = Regex::new("ERROR").unwrap();
         let exclude = Regex::new("heartbeat").unwrap();
@@ -736,7 +738,7 @@ mod tests {
                 ..Shape::default()
             },
         );
-        assert_eq!(lines(&out), vec!["ERROR boom", "ok"]);
+        assert_eq!(lines(&out), vec!["before", "ERROR boom", "ok"]);
     }
 
     #[test]

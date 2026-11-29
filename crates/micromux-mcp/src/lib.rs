@@ -261,7 +261,8 @@ struct LogFilterArgs {
     #[serde(default)]
     #[schemars(length(max = 65536))]
     grep: Option<String>,
-    /// Drop entries matching this regex, in the same syntax as `grep`, such as noise to skip.
+    /// Drop entries matching this regex, in the same syntax as `grep`, before `grep_context`
+    /// counts neighbors.
     #[serde(default)]
     #[schemars(length(max = 65536))]
     exclude: Option<String>,
@@ -1379,8 +1380,8 @@ struct LogFilters {
 impl LogFilters {
     fn from_args(args: &LogFilterArgs) -> Result<Self, ErrorData> {
         Ok(Self {
-            grep: compile_grep(args.grep.as_deref())?,
-            exclude: compile_grep(args.exclude.as_deref())?,
+            grep: compile_grep("grep", args.grep.as_deref())?,
+            exclude: compile_grep("exclude", args.exclude.as_deref())?,
             grep_context: args.grep_context.unwrap_or(0).min(20),
             min_level: parse_min_level(args.min_level.as_deref())?,
             since_unix_ms: parse_since(args.since.as_deref(), args.since_unix_ms)?,
@@ -3602,15 +3603,23 @@ fn unknown_arguments(tool: &Tool, arguments: Option<&JsonObject>) -> Option<Stri
 }
 
 /// Compile an optional `grep` pattern, mapping a bad regex to an invalid-params error.
-fn compile_grep(pattern: Option<&str>) -> Result<Option<Regex>, ErrorData> {
+fn compile_grep(argument: &str, pattern: Option<&str>) -> Result<Option<Regex>, ErrorData> {
     pattern
         .map(|pattern| {
             if pattern.len() > GREP_PATTERN_MAX_BYTES {
                 return Err(ErrorData::invalid_params(
-                    format!("grep regex exceeds the {GREP_PATTERN_MAX_BYTES}-byte input limit"),
+                    format!(
+                        "`{argument}` regex exceeds the {GREP_PATTERN_MAX_BYTES}-byte input limit"
+                    ),
                     None,
                 ));
             }
+            // Look-around in `grep` is how agents try to drop lines, which `exclude` does.
+            let hint = if argument == "grep" {
+                "; to drop matching entries, pass a pattern as `exclude`"
+            } else {
+                ""
+            };
             RegexBuilder::new(pattern)
                 .size_limit(GREP_REGEX_SIZE_LIMIT)
                 .dfa_size_limit(GREP_REGEX_SIZE_LIMIT)
@@ -3618,9 +3627,8 @@ fn compile_grep(pattern: Option<&str>) -> Result<Option<Regex>, ErrorData> {
                 .map_err(|err| {
                     ErrorData::invalid_params(
                         format!(
-                            "invalid regex, which takes Rust `regex` syntax without look-around \
-                             or backreferences; to drop matching entries, pass a pattern as \
-                             `exclude`: {err}"
+                            "invalid `{argument}` regex, which takes Rust `regex` syntax without \
+                             look-around or backreferences{hint}: {err}"
                         ),
                         None,
                     )
@@ -3984,13 +3992,13 @@ mod tests {
 
     #[test]
     fn grep_regex_compilation_has_an_explicit_memory_bound() {
-        assert!(compile_grep(Some("error|warn")).is_ok());
+        assert!(compile_grep("grep", Some("error|warn")).is_ok());
 
         let oversized_input = "a".repeat(GREP_PATTERN_MAX_BYTES + 1);
-        assert!(compile_grep(Some(&oversized_input)).is_err());
+        assert!(compile_grep("grep", Some(&oversized_input)).is_err());
 
         let oversized = "a?".repeat(100_000);
-        assert!(compile_grep(Some(&oversized)).is_err());
+        assert!(compile_grep("grep", Some(&oversized)).is_err());
     }
 
     #[cfg(unix)]
