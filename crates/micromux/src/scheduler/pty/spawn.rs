@@ -233,19 +233,31 @@ mod tests {
             std::path::Path::new("/"),
             std::iter::empty::<(&str, &str)>(),
         )?;
+        // Read in a thread of its own, as a read of the master waits for output and a terminal
+        // without a slave left gives no end of file on every system.
+        let (output_tx, output_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut buf = [0; 256];
+            while let Ok(read @ 1..) = reader.read(&mut buf) {
+                if output_tx.send(buf[..read].to_vec()).is_err() {
+                    break;
+                }
+            }
+        });
+        // The child prints both lines, then waits for one.
+        let mut output = String::new();
+        while !output.contains("clean") && !output.contains("leaked") {
+            let chunk = output_rx.recv_timeout(std::time::Duration::from_secs(30))?;
+            output.push_str(&String::from_utf8_lossy(&chunk));
+        }
+
         let pid = rustix::process::Pid::from_raw(i32::try_from(child.id())?)
             .ok_or_eyre("the child has no pid")?;
         assert_eq!(rustix::process::getsid(Some(pid))?, pid);
         writer.write_all(b"\n")?;
         let status = child.wait()?;
-        drop(writer);
-        drop(pair.slave);
-        drop(pair.master);
-        let mut output = String::new();
-        reader.read_to_string(&mut output)?;
 
         assert!(status.success(), "{output}");
-        // The terminal echoes the line written to it as an empty one.
         let lines = output
             .lines()
             .map(str::trim)
