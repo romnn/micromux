@@ -96,7 +96,7 @@ mod tests {
             test: vec![
                 "sh".to_string(),
                 "-c".to_string(),
-                format!("echo $$ > {} && sleep 5", pid_path.to_string_lossy()),
+                format!("echo $$ > {} && sleep 60", pid_path.to_string_lossy()),
             ],
             timeout: std::time::Duration::from_millis(50),
             retries: 1,
@@ -128,8 +128,8 @@ mod tests {
             let pid = tokio::task::spawn_blocking(move || -> eyre::Result<i32> {
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
                 loop {
-                    // `echo` writes its line at once, so a line without its newline is still
-                    // being written.
+                    // The redirection creates the file before `echo` writes to it, so only a line
+                    // with its newline is complete.
                     if let Ok(line) = std::fs::read_to_string(&pid_path)
                         && line.ends_with('\n')
                     {
@@ -164,8 +164,8 @@ mod tests {
         assert!(!result.success);
         assert!(!result.cancelled);
 
-        // The probe's `sleep` outlasts the cleanup's wait for it, so a probe already gone when the
-        // run returns was killed, not waited out.
+        // The probe's `sleep` outlasts the test, so a probe already gone when the run returns was
+        // killed, not waited out.
         match kill(Pid::from_raw(pid), None) {
             Err(Errno::ESRCH) => {}
             other => {
