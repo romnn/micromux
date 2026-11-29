@@ -5,7 +5,6 @@ use std::time::Duration;
 
 use color_eyre::eyre;
 use micromux_proxy::protocol::{Registration, RouteTarget};
-use micromux_proxy::test_ports;
 use micromux_proxy::{
     PortPreference, ProxyLauncher, ProxyPaths, Registrar, ServeOptions, ensure_proxy, serve,
 };

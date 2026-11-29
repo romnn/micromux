@@ -75,6 +75,7 @@ micromux-control = { path = "crates/micromux-control" }
 micromux-mcp = { path = "crates/micromux-mcp" }
 micromux-proxy = { path = "crates/micromux-proxy" }
 micromux-tui = { path = "crates/micromux-tui" }
+test-ports = { path = "crates/test-ports" }
 
 color-eyre = "0"
 thiserror = "2"

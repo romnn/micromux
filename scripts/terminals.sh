@@ -4,7 +4,7 @@
 # Each snippet is real micromux output — the `micromux ctl` client driven against a live headless
 # `micromux serve` session for examples/demo, plus `micromux --help` — converted from ANSI to HTML
 # with `terminal-to-html` (https://github.com/buildkite/terminal-to-html), which mise provides via
-# its go backend. This is the line-oriented counterpart to crates/micromux-screenshot, which
+# its go backend. This is the line-oriented counterpart to crates/screenshot, which
 # captures the full truecolor TUI as PNG's with `freeze` (terminal-to-html cannot render 24-bit
 # color, so the TUI stays a screenshot while the 16-color CLI output becomes crisp inline HTML).
 #
@@ -28,7 +28,7 @@ command -v terminal-to-html >/dev/null || {
   echo "terminal-to-html not found — run 'mise install' (provided via the go backend)" >&2
   exit 1
 }
-# Debug build to match crates/micromux-screenshot and `task screenshots`; the snippets do not need
+# Debug build to match crates/screenshot and `task screenshots`; the snippets do not need
 # release performance.
 [[ -x "$mm" ]] || cargo build -p micromux-cli --manifest-path "$repo/Cargo.toml"
 mkdir -p "$out"

@@ -23,10 +23,6 @@ keywords = [
 [lints]
 workspace = true
 
-[features]
-# Exposes the test ports of `test_ports` to the integration tests, which hold them while they run.
-test-util = []
-
 [dependencies]
 serde.workspace = true
 tracing.workspace = true
@@ -58,5 +54,4 @@ similar-asserts.workspace = true
 tempfile.workspace = true
 # Paused clocks for tests of the idle timeout.
 tokio = { workspace = true, features = ["test-util"] }
-# The integration tests hold test ports, which this crate exposes behind its `test-util` feature.
-micromux-proxy = { path = ".", features = ["test-util"] }
+test-ports.workspace = true

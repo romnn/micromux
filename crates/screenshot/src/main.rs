@@ -160,7 +160,7 @@ fn copy_dir(from: &Path, to: &Path) -> Result<(), Error> {
     Ok(())
 }
 
-/// Absolute path to the workspace root (this crate lives at `crates/micromux-screenshot`).
+/// Absolute path to the workspace root (this crate lives at `crates/screenshot`).
 fn workspace_dir() -> Result<PathBuf, Error> {
     Ok(Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("..")

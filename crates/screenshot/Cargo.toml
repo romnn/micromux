@@ -1,5 +1,5 @@
 [package]
-name = "micromux-screenshot"
+name = "screenshot"
 publish = false
 
 version.workspace = true
@@ -15,7 +15,7 @@ repository.workspace = true
 workspace = true
 
 [[bin]]
-name = "micromux-screenshot"
+name = "screenshot"
 path = "src/main.rs"
 
 [dependencies]

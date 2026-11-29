@@ -25,8 +25,6 @@ mod pages;
 mod paths;
 #[cfg(unix)]
 mod server;
-#[cfg(all(any(test, feature = "test-util"), unix))]
-pub mod test_ports;
 
 #[cfg(unix)]
 pub use client::{ClientError, ProxyLauncher, Registrar, RegistrationStatus, ensure_proxy};

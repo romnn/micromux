@@ -4,7 +4,7 @@
 
 ## Context
 
-The workspace has five library crates, `micromux`, `micromux-control`, `micromux-tui`, `micromux-mcp` and `micromux-proxy`, and three binary crates: `micromux-cli`, which builds `micromux`, and the unpublished tools `micromux-screenshot` and `clippy-wrapper`.
+The workspace has five library crates, `micromux`, `micromux-control`, `micromux-tui`, `micromux-mcp` and `micromux-proxy`, and three binary crates: `micromux-cli`, which builds `micromux`, and the unpublished tools `screenshot` and `clippy-wrapper`.
 The libraries are published to crates.io and consumed by the binary.
 
 Callers branch on the kind of failure, not only on its message.

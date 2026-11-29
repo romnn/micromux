@@ -271,7 +271,7 @@ mod tests {
         let taken_port = taken.local_addr()?.port();
         // A port merely freed after use could be taken by a parallel test before `bind` gets to
         // it.
-        let fallback = crate::test_ports::hold_port()?;
+        let fallback = test_ports::hold_port()?;
 
         let bound = bind(PortPreference {
             port: taken_port,
@@ -375,7 +375,7 @@ mod tests {
     fn ports_the_proxy_listens_on_are_reused() -> eyre::Result<()> {
         let taken = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let taken_port = taken.local_addr()?.port();
-        let own = crate::test_ports::hold_port()?;
+        let own = test_ports::hold_port()?;
 
         let preferred = acquire(
             PortPreference {

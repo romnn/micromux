@@ -75,7 +75,7 @@ tasks:
     desc: "regenerate the documentation screenshots of the TUI (needs charmbracelet/freeze)"
     aliases: [screenshots]
     sources:
-      - crates/micromux-screenshot/src/**/*.rs
+      - crates/screenshot/src/**/*.rs
       - crates/micromux/src/**/*.rs
       - crates/micromux-cli/src/**/*.rs
       - crates/micromux-control/src/**/*.rs
@@ -85,10 +85,10 @@ tasks:
     generates:
       - docs/static/images/*.png
     cmds:
-      # micromux-screenshot drives the real micromux binary in a pty, so build it first; it is
+      # screenshot drives the real micromux binary in a pty, so build it first; it is
       # found as a sibling in target/debug (override with MICROMUX_BIN).
       - cargo build -p micromux-cli
-      - cargo run -p micromux-screenshot
+      - cargo run -p screenshot
 
   docs:terminals:
     desc: "regenerate the documentation terminal snippets (needs terminal-to-html)"

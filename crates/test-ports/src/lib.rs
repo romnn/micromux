@@ -7,6 +7,10 @@
 //! file per port keeps parallel tests, in this process or another, off the ones in use.
 //! The range also lies below the ports micromux allocates for sessions (20000 and up), which
 //! other tests and running sessions take without these locks.
+//!
+//! It holds ports on Unix only, where the proxy runs.
+
+#![cfg(unix)]
 
 use std::fs::File;
 use std::net::{Ipv4Addr, Ipv6Addr, TcpListener};
