@@ -34,41 +34,61 @@ pub(super) fn mark_inherited_fds_cloexec() -> io::Result<()> {
     }
 }
 
-/// Closes every fd from 3 up with one `close_range`, or by listing `/proc/self/fd` where the kernel
-/// refuses that.
+/// Closes every fd from 3 up except `keep` with `close_range`, or by listing `/proc/self/fd` where
+/// the kernel refuses that.
 ///
 /// # Safety
 ///
-/// Nothing in the process may own an fd from 3 up, since it would go on to use or close a number
-/// that is closed or names another file by then.
+/// Nothing in the process may own an fd from 3 up other than `keep`, since it would go on to use
+/// or close a number that is closed or names another file by then.
 #[expect(
     unsafe_code,
     reason = "closing fds that something owns breaks I/O safety, so the caller vouches that \
               nothing does"
 )]
-pub(crate) unsafe fn close_inherited_fds() -> io::Result<()> {
-    #[expect(
-        unsafe_code,
-        reason = "`close_range` takes plain integers, and the caller guarantees that nothing owns \
-                  the fds it closes"
-    )]
-    let closed = unsafe { libc::syscall(libc::SYS_close_range, 3, libc::c_uint::MAX, 0) };
-    if closed == 0 {
+pub(crate) unsafe fn close_inherited_fds(keep: Option<libc::c_int>) -> io::Result<()> {
+    let closed = match keep.and_then(|fd| libc::c_uint::try_from(fd).ok()) {
+        Some(keep @ 3..) => {
+            close_range(3, keep - 1).and_then(|()| close_range(keep + 1, libc::c_uint::MAX))
+        }
+        _ => close_range(3, libc::c_uint::MAX),
+    };
+    let Err(error) = closed else {
         return Ok(());
-    }
-    let error = io::Error::last_os_error();
+    };
     match error.raw_os_error() {
         // Kernels before 5.9 lack `close_range`, and a seccomp filter may deny it.
         Some(libc::ENOSYS | libc::EPERM) => {
             #[expect(
                 unsafe_code,
-                reason = "the caller guarantees that nothing owns the fds from 3 up"
+                reason = "the caller guarantees that nothing but `keep` owns the fds from 3 up"
             )]
             unsafe {
-                super::close_listed_fds(std::path::Path::new(FD_LISTING))
+                super::close_listed_fds(std::path::Path::new(FD_LISTING), keep)
             }
         }
         _ => Err(error),
+    }
+}
+
+/// Closes the fds from `first` through `last` with one `close_range`, none when `last` is below
+/// `first`.
+///
+/// Only [`close_inherited_fds`] calls it, whose caller vouches that nothing owns these fds.
+fn close_range(first: libc::c_uint, last: libc::c_uint) -> io::Result<()> {
+    if last < first {
+        return Ok(());
+    }
+    #[expect(
+        unsafe_code,
+        reason = "`close_range` takes plain integers, and the caller of `close_inherited_fds` \
+                  guarantees that nothing owns the fds it closes"
+    )]
+    let closed = unsafe { libc::syscall(libc::SYS_close_range, first, last, 0) };
+    if closed == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
     }
 }
 
@@ -144,7 +164,7 @@ mod tests {
             )]
             unsafe {
                 let closed =
-                    super::super::close_listed_fds(std::path::Path::new(super::FD_LISTING));
+                    super::super::close_listed_fds(std::path::Path::new(super::FD_LISTING), None);
                 let open = |fd| libc::fcntl(fd, libc::F_GETFD) != -1;
                 let status = if closed.is_err() {
                     1

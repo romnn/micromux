@@ -1789,6 +1789,8 @@ struct TerminationTaskArgs {
     stop_signal: crate::spec::StopSignal,
     #[cfg(unix)]
     leader_stamp: Option<crate::process_tree::ProcessStamp>,
+    /// A contained run's channel to its shim, which owns the stop.
+    shim: Option<crate::containment::StopHandle>,
     pty_shutdown: PtyShutdown,
     child: Box<dyn portable_pty::Child + Send + Sync>,
     health_task: Option<tokio::task::JoinHandle<()>>,
@@ -1828,6 +1830,12 @@ struct TerminationTarget {
     /// still reach an escapee once the leader is gone.
     #[cfg(unix)]
     retained: Vec<crate::process_tree::Descendant>,
+    /// A contained run's channel to its shim, which sends the stop signal and sweeps the
+    /// descendants itself; the supervisor only force-kills a shim that overstays the stop.
+    ///
+    /// Held until the termination ends, since the shim takes a closed channel for the
+    /// supervisor's death.
+    shim: Option<crate::containment::StopHandle>,
 }
 
 impl TerminationTarget {
@@ -1836,6 +1844,7 @@ impl TerminationTarget {
         pid: Option<u32>,
         process_group_leader_id: Option<i32>,
         #[cfg(unix)] leader_stamp: Option<crate::process_tree::ProcessStamp>,
+        shim: Option<crate::containment::StopHandle>,
     ) -> Self {
         Self {
             killer,
@@ -1845,6 +1854,7 @@ impl TerminationTarget {
             leader_stamp,
             #[cfg(unix)]
             retained: Vec::new(),
+            shim,
         }
     }
 
@@ -1866,36 +1876,48 @@ impl TerminationTarget {
         #[cfg(not(unix))]
         tracing::info!(pid = self.pid, service_id, "terminating process");
 
-        #[cfg(unix)]
-        let (kill_deadline, escalated) = {
-            // Snapshot before signaling: this is the last moment the leader is
-            // reliably alive, and once it exits its descendants reparent away and
-            // become undiscoverable.
-            self.refresh_retained().await;
-            let signal = stop_signal.to_nix();
-            let delivery = self.signal_leader(signal);
-            if delivery == LeaderSignal::Missed {
-                self.kill_with_backend();
-            }
-            signal_descendants(
-                self.retained.clone(),
-                self.leader_group(),
-                delivery == LeaderSignal::Group,
-                signal,
-            )
-            .await;
-            let now = tokio::time::Instant::now();
-            (
-                Some(now.checked_add(force_kill_after).unwrap_or(now)),
-                false,
-            )
-        };
+        let (kill_deadline, escalated) = if let Some(shim) = &self.shim {
+            /// How long a shim may take past the grace period to kill what is left and exit,
+            /// which takes it milliseconds, before it is force-killed itself.
+            const SHIM_STOP_MARGIN: Duration = Duration::from_secs(5);
 
-        #[cfg(not(unix))]
-        let (kill_deadline, escalated) = {
-            let _ = self.process_group_leader_id;
-            self.kill_with_backend();
-            (None, true)
+            shim.request_stop();
+            let now = tokio::time::Instant::now();
+            let deadline = now
+                .checked_add(force_kill_after + SHIM_STOP_MARGIN)
+                .unwrap_or(now);
+            (Some(deadline), false)
+        } else {
+            #[cfg(unix)]
+            {
+                // Snapshot before signaling: this is the last moment the leader is
+                // reliably alive, and once it exits its descendants reparent away and
+                // become undiscoverable.
+                self.refresh_retained().await;
+                let signal = stop_signal.to_nix();
+                let delivery = self.signal_leader(signal);
+                if delivery == LeaderSignal::Missed {
+                    self.kill_with_backend();
+                }
+                signal_descendants(
+                    self.retained.clone(),
+                    self.leader_group(),
+                    delivery == LeaderSignal::Group,
+                    signal,
+                )
+                .await;
+                let now = tokio::time::Instant::now();
+                (
+                    Some(now.checked_add(force_kill_after).unwrap_or(now)),
+                    false,
+                )
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = self.process_group_leader_id;
+                self.kill_with_backend();
+                (None, true)
+            }
         };
 
         // Signal delivery establishes the stop deadline. If notification outlives the short inline
@@ -2173,6 +2195,7 @@ impl SpawnedChildGuard {
                 process_group_leader_id,
                 #[cfg(unix)]
                 leader_stamp,
+                None,
             )),
         }
     }
@@ -2494,6 +2517,7 @@ fn spawn_termination_task_with_timing(args: TerminationTaskArgs, timing: Termina
             stop_signal,
             #[cfg(unix)]
             leader_stamp,
+            shim,
             pty_shutdown,
             killer,
             mut child,
@@ -2512,6 +2536,7 @@ fn spawn_termination_task_with_timing(args: TerminationTaskArgs, timing: Termina
             process_group_leader_id,
             #[cfg(unix)]
             leader_stamp,
+            shim,
         );
         // The blocking-pool thread remains occupied until the child wait completes. Forced
         // termination may not unblock it if the OS is still tearing the process down.
@@ -2550,8 +2575,9 @@ fn spawn_termination_task_with_timing(args: TerminationTaskArgs, timing: Termina
                     // `to_verify` preserves the escalation arm's stamps for the
                     // verification tail; after escalation the retained set is empty and
                     // this reap contributes nothing further.
+                    // A contained run's shim killed what it reaches before it exited.
                     #[cfg(unix)]
-                    if termination_started {
+                    if termination_started && target.shim.is_none() {
                         drop(pty_shutdown.take());
                         let remaining = std::mem::take(&mut target.retained);
                         let reaped = reap_retained(
@@ -2704,26 +2730,23 @@ pub(super) fn start_service_with_pty_size(
         signal: service.spec.stop_signal,
         grace: service.spec.stop_grace_period,
     };
-    let path = env_vars
-        .get("PATH")
-        .map(OsString::from)
-        .or_else(|| std::env::var_os("PATH"));
-    let wrapped = crate::containment::wrap(
+    let contained = crate::containment::wrap(
         &program,
         args,
         stop,
         service.spec.cleanup.as_ref(),
         fence_path.as_deref(),
-        path.as_deref(),
-        working_dir.as_path(),
     )
     .map_err(|err| Error::operation("failed to spawn in pty", err))?;
-    let (program, args, carriers) = match wrapped {
-        Some(wrapped) => (wrapped.program, wrapped.args, wrapped.env),
+    let (program, args, carriers, pending_start) = match contained {
+        Some(crate::containment::Contained { shim, start }) => {
+            (shim.program, shim.args, shim.env, Some(start))
+        }
         None => (
             program,
             args.iter().map(OsString::from).collect(),
             Vec::new(),
+            None,
         ),
     };
     let env = env_vars
@@ -2736,7 +2759,7 @@ pub(super) fn start_service_with_pty_size(
         );
 
     #[cfg(unix)]
-    let child: Box<dyn portable_pty::Child + Send + Sync> = {
+    let mut child: Box<dyn portable_pty::Child + Send + Sync> = {
         let slave = pair.master.tty_name().ok_or_else(|| {
             Error::operation("failed to spawn in pty", "the pty has no slave device path")
         })?;
@@ -2747,12 +2770,15 @@ pub(super) fn start_service_with_pty_size(
                 args,
                 working_dir.as_path(),
                 env,
+                pending_start
+                    .as_ref()
+                    .map(crate::containment::PendingStart::shim_fd),
             )
             .map_err(|err| Error::operation("failed to spawn in pty", err))?,
         )
     };
     #[cfg(not(unix))]
-    let child = {
+    let mut child = {
         let mut cmd = CommandBuilder::new(program);
         cmd.args(args);
         cmd.cwd(working_dir.as_path());
@@ -2799,6 +2825,27 @@ pub(super) fn start_service_with_pty_size(
         #[cfg(unix)]
         leader_stamp,
     );
+
+    // A contained run has started once its shim started the command, which it reports right
+    // after; a shim that could not start it exits, and is reaped here.
+    let shim = match pending_start
+        .map(crate::containment::PendingStart::wait)
+        .transpose()
+    {
+        Ok(shim) => shim,
+        Err(err) => {
+            drop(child_guard);
+            if let Err(err) = child.wait() {
+                tracing::debug!(
+                    ?err,
+                    ?pid,
+                    service_id,
+                    "failed to reap the containment shim"
+                );
+            }
+            return Err(Error::operation("failed to spawn in pty", err));
+        }
+    };
 
     #[cfg(windows)]
     let process_job = {
@@ -2899,6 +2946,7 @@ pub(super) fn start_service_with_pty_size(
             stop_signal: service.spec.stop_signal,
             #[cfg(unix)]
             leader_stamp,
+            shim,
             pty_shutdown,
             child,
             health_task,
@@ -3126,6 +3174,7 @@ mod tests {
                 process_group_leader_id: Some(i32::MAX),
                 leader_stamp: None,
                 retained: Vec::new(),
+                shim: None,
             }
         }
 
@@ -3232,6 +3281,7 @@ mod tests {
                 process_group_leader_id: Some(i32::try_from(root)?),
                 leader_stamp: Some(root_stamp),
                 retained: Vec::new(),
+                shim: None,
             };
             target.force_kill_swept().await;
             // Reap the shell so the leader cannot linger as a zombie during polling.
@@ -3311,6 +3361,7 @@ mod tests {
                 process_group_leader_id: Some(i32::try_from(root)?),
                 leader_stamp: crate::process_tree::stamp(root),
                 retained: Vec::new(),
+                shim: None,
             };
             let (events_tx, _events_rx) = mpsc::channel(1);
             target
@@ -3387,6 +3438,7 @@ mod tests {
                 process_group_leader_id: Some(i32::try_from(root)?),
                 leader_stamp: Some(root_stamp),
                 retained: Vec::new(),
+                shim: None,
             };
             let (events_tx, _events_rx) = mpsc::channel(1);
             target
@@ -4414,6 +4466,7 @@ mod tests {
                     process_group_leader_id: None,
                     stop_signal: crate::spec::StopSignal::default(),
                     leader_stamp: None,
+                    shim: None,
                     pty_shutdown,
                     child: Box::new(child),
                     health_task: None,

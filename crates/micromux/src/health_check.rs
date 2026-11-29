@@ -775,6 +775,9 @@ struct Running {
     command: String,
     output_readers: OutputReaders,
     process: tokio::process::Child,
+    /// A contained probe's channel to its shim, which takes a closed channel for the supervisor's
+    /// death and would stop the probe.
+    shim: Option<crate::containment::StopHandle>,
     #[cfg(windows)]
     process_job: Option<win32job::Job>,
 }
@@ -927,24 +930,10 @@ async fn run(
 
     // Under containment a shim starts the probe, so a probe still running when the supervisor
     // dies is cleaned up too.
-    let path = params
-        .environment
-        .get("PATH")
-        .map(std::ffi::OsString::from)
-        .or_else(|| std::env::var_os("PATH"));
-    // Without a working directory the probe runs in the supervisor's, which `.` names.
-    let cwd = params.working_dir.unwrap_or(std::path::Path::new("."));
-    let wrapped = crate::containment::wrap(
-        std::path::Path::new(prog),
-        args,
-        params.stop,
-        None,
-        None,
-        path.as_deref(),
-        cwd,
-    );
-    let wrapped = match wrapped {
-        Ok(wrapped) => wrapped,
+    let contained =
+        crate::containment::wrap(std::path::Path::new(prog), args, params.stop, None, None);
+    let contained = match contained {
+        Ok(contained) => contained,
         Err(source) => {
             emit_spawn_failed(&params.sink, attempt, &source);
             return Err(Error {
@@ -953,12 +942,18 @@ async fn run(
             });
         }
     };
-    let (mut cmd, carriers) = if let Some(wrapped) = wrapped {
-        (Command::from(wrapped.command()), wrapped.env)
+    let (mut cmd, carriers, pending_start) = if let Some(contained) = contained {
+        let mut cmd = contained.shim.command();
+        contained.start.pass_through_hook(&mut cmd);
+        (
+            Command::from(cmd),
+            contained.shim.env,
+            Some(contained.start),
+        )
     } else {
         let mut cmd = Command::from(crate::child_process::command(prog));
         cmd.args(args);
-        (cmd, Vec::new())
+        (cmd, Vec::new(), None)
     };
     cmd.envs(params.environment.iter())
         .envs(carriers)
@@ -974,7 +969,11 @@ async fn run(
         cmd.current_dir(dir);
     }
 
-    let mut process = cmd.spawn().map_err(|source| {
+    let spawned = match &pending_start {
+        Some(pending_start) => pending_start.spawn_inheriting(|| cmd.spawn()),
+        None => cmd.spawn(),
+    };
+    let process = spawned.map_err(|source| {
         emit_spawn_failed(&params.sink, attempt, &source);
         Error {
             command: command.clone(),
@@ -1003,40 +1002,64 @@ async fn run(
         )
     };
 
-    let mut output_readers = OutputReaders::default();
-    if let Some(stderr) = process.stderr.take() {
-        output_readers.set_stderr(spawn_output_task(
+    let mut running = Running {
+        sink: params.sink,
+        attempt,
+        command,
+        output_readers: OutputReaders::default(),
+        process,
+        shim: None,
+        #[cfg(windows)]
+        process_job,
+    };
+
+    // A contained probe has started once its shim started the command, which it reports right
+    // after; a shim that could not start it fails the attempt as a failed spawn would.
+    if let Some(pending_start) = pending_start {
+        let waited = tokio::task::spawn_blocking(move || pending_start.wait())
+            .await
+            .unwrap_or_else(|err| Err(std::io::Error::other(err)));
+        match waited {
+            Ok(shim) => running.shim = Some(shim),
+            Err(source) => {
+                cleanup_after_cancel(&mut running).await;
+                emit_spawn_failed(&running.sink, attempt, &source);
+                return Err(Error {
+                    command: std::mem::take(&mut running.command),
+                    source: ErrorReason::Spawn(source),
+                });
+            }
+        }
+    }
+
+    if let Some(stderr) = running.process.stderr.take() {
+        running.output_readers.set_stderr(spawn_output_task(
             stderr,
             attempt,
             OutputStream::Stderr,
-            params.sink.clone(),
+            running.sink.clone(),
         ));
     }
 
-    if let Some(stdout) = process.stdout.take() {
-        output_readers.set_stdout(spawn_output_task(
+    if let Some(stdout) = running.process.stdout.take() {
+        running.output_readers.set_stdout(spawn_output_task(
             stdout,
             attempt,
             OutputStream::Stdout,
-            params.sink.clone(),
+            running.sink.clone(),
         ));
     }
 
     // Always bound the probe so a hung command cannot block the loop (and dependents) forever.
     let timeout = Some(health_check.timeout);
 
-    let completion =
-        select_completion(timeout, &params.shutdown, &params.terminate, &mut process).await;
-
-    let mut running = Running {
-        sink: params.sink,
-        attempt,
-        command,
-        output_readers,
-        process,
-        #[cfg(windows)]
-        process_job,
-    };
+    let completion = select_completion(
+        timeout,
+        &params.shutdown,
+        &params.terminate,
+        &mut running.process,
+    )
+    .await;
 
     match completion {
         Completion::Shutdown => {

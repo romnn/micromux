@@ -14,6 +14,7 @@
 use std::ffi::OsStr;
 use std::fs::OpenOptions;
 use std::io;
+use std::os::fd::RawFd;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::os::unix::process::CommandExt as _;
 use std::path::Path;
@@ -23,12 +24,16 @@ use nix::libc;
 
 /// Starts `program` with `args` in `cwd`, with the supervisor's environment and `env` on top, as
 /// the session leader of the PTY whose slave is the device at `slave`.
+///
+/// Besides its stdio, the program inherits only `pass`, a containment shim's end of its lifecycle
+/// channel.
 pub(super) fn spawn(
     slave: &Path,
     program: &OsStr,
     args: impl IntoIterator<Item = impl AsRef<OsStr>>,
     cwd: &Path,
     env: impl IntoIterator<Item = (impl AsRef<OsStr>, impl AsRef<OsStr>)>,
+    pass: Option<RawFd>,
 ) -> io::Result<Child> {
     // Opening the slave must not make it the supervisor's own controlling terminal.
     let tty = OpenOptions::new()
@@ -51,6 +56,9 @@ pub(super) fn spawn(
     )]
     unsafe {
         command.pre_exec(lead_session);
+    }
+    if let Some(fd) = pass {
+        crate::child_process::pass_fd(&mut command, fd);
     }
     command.spawn()
 }
@@ -135,6 +143,7 @@ mod tests {
             ["-c", &script],
             std::path::Path::new("/"),
             std::iter::empty::<(&str, &str)>(),
+            None,
         )?;
         // Read in a thread of its own, as a read of the master waits for output and a terminal
         // without a slave left gives no end of file on every system.
@@ -170,6 +179,67 @@ mod tests {
         Ok(())
     }
 
+    /// A script whose interpreter is missing fails the spawn too, which is the failure the
+    /// containment shim reports back for a contained service.
+    #[test]
+    fn a_missing_interpreter_fails_the_spawn() -> eyre::Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let pair = portable_pty::native_pty_system()
+            .openpty(portable_pty::PtySize::default())
+            .map_err(|err| eyre::eyre!(err))?;
+        let slave = pair
+            .master
+            .tty_name()
+            .ok_or_eyre("the pty has no slave path")?;
+        let directory = tempfile::tempdir()?;
+        let script = directory.path().join("script.sh");
+        std::fs::write(&script, "#!/nonexistent/interpreter\n")?;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
+
+        let spawned = spawn(
+            &slave,
+            script.as_os_str(),
+            std::iter::empty::<&str>(),
+            std::path::Path::new("/"),
+            std::iter::empty::<(&str, &str)>(),
+            None,
+        );
+
+        let error = spawned.err().ok_or_eyre("the spawn succeeded")?;
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        Ok(())
+    }
+
+    /// The fd the spawn passes reaches the program, although every other fd is kept out of it.
+    #[test]
+    fn the_passed_fd_reaches_the_program() -> eyre::Result<()> {
+        let pair = portable_pty::native_pty_system()
+            .openpty(portable_pty::PtySize::default())
+            .map_err(|err| eyre::eyre!(err))?;
+        let slave = pair
+            .master
+            .tty_name()
+            .ok_or_eyre("the pty has no slave path")?;
+        // Close-on-exec, as the supervisor's end of a lifecycle channel is.
+        let passed = rustix::io::fcntl_dupfd_cloexec(std::fs::File::open("/dev/null")?, 200)?;
+
+        let mut child = spawn(
+            &slave,
+            "sh".as_ref(),
+            [
+                "-c",
+                &format!("test -e /dev/fd/{} || exit 1", passed.as_raw_fd()),
+            ],
+            std::path::Path::new("/"),
+            std::iter::empty::<(&str, &str)>(),
+            Some(passed.as_raw_fd()),
+        )?;
+
+        assert!(child.wait()?.success());
+        Ok(())
+    }
+
     /// A program that cannot be executed fails the spawn instead of reading as started.
     #[test]
     fn a_failed_exec_fails_the_spawn() -> eyre::Result<()> {
@@ -187,6 +257,7 @@ mod tests {
             std::iter::empty::<&str>(),
             std::path::Path::new("/"),
             std::iter::empty::<(&str, &str)>(),
+            None,
         );
 
         let error = spawned.err().ok_or_eyre("the spawn succeeded")?;

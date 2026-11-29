@@ -333,6 +333,284 @@ while :; do sleep 0.05; done
     Ok(())
 }
 
+/// Runs `ctl wait --exit` for `service` in the session of `directory` until the session answers
+/// that the service's run exited with a non-zero status, and returns what it printed about it.
+fn wait_for_failed_exit(directory: &Path, service: &str) -> eyre::Result<String> {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let output = common::micromux(directory)
+            .args(["ctl", "wait", service, "--exit", "--timeout", "20s"])
+            .current_dir(directory)
+            .output()?;
+        let stderr = String::from_utf8(output.stderr)?;
+        // Exit status 3 is a run that exited with a non-zero status; any other is a session that
+        // does not answer yet.
+        if output.status.code() == Some(3) {
+            return Ok(stderr);
+        }
+        eyre::ensure!(Instant::now() < deadline, "{:?}: {stderr}", output.status);
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// A service whose script names a missing interpreter fails to start under the shim, as it does
+/// without one, while a service that runs and exits with 127 starts and then exits.
+#[test]
+fn a_service_the_shim_cannot_exec_fails_to_start() -> eyre::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let directory = tempfile::tempdir()?;
+    let script = directory.path().join("script.sh");
+    std::fs::write(&script, "#!/nonexistent/interpreter\necho started\n")?;
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
+    std::fs::write(
+        directory.path().join("micromux.yaml"),
+        indoc::indoc! {r#"
+            version: 1
+            services:
+              broken:
+                command: ["./script.sh"]
+                restart: "no"
+              exits:
+                command: ["sh", "-c", "exit 127"]
+                restart: "no"
+        "#},
+    )?;
+    let mut supervisor = serve(Path::new(MICROMUX), directory.path())?;
+    let broken = wait_for_failed_exit(directory.path(), "broken");
+    let exits = wait_for_failed_exit(directory.path(), "exits");
+    supervisor.kill()?;
+    supervisor.wait()?;
+
+    // A failed start reads as the run's code -1; a command that ran reports its own status.
+    assert_eq!(broken?.trim(), "broken exited with code -1 (generation 1)");
+    assert_eq!(exits?.trim(), "exits exited with code 127 (generation 1)");
+    Ok(())
+}
+
+/// A healthcheck probe runs under its own shim, which gets its end of the lifecycle channel and
+/// reports the probe's start, so the service becomes healthy.
+#[test]
+fn a_contained_probe_reports_its_start() -> eyre::Result<()> {
+    let directory = tempfile::tempdir()?;
+    std::fs::write(
+        directory.path().join("micromux.yaml"),
+        indoc::indoc! {r#"
+            version: 1
+            services:
+              svc:
+                command: ["sh", "-c", "echo $$ > svc.pid; exec sleep 300"]
+                healthcheck:
+                  test: ["sh", "-c", "exit 0"]
+                  interval: 1s
+        "#},
+    )?;
+    let mut supervisor = serve(Path::new(MICROMUX), directory.path())?;
+    read_pids(directory.path(), &["svc.pid"], &mut supervisor)?;
+    let healthy = common::micromux(directory.path())
+        .args(["ctl", "wait", "svc", "--timeout", "20s"])
+        .current_dir(directory.path())
+        .output()?;
+    supervisor.kill()?;
+    supervisor.wait()?;
+
+    assert!(
+        healthy.status.success(),
+        "{}",
+        String::from_utf8_lossy(&healthy.stderr)
+    );
+    Ok(())
+}
+
+/// A script for `perl` that leaves its process group for a session of its own, writes its pid to
+/// `worker.pid`, notes each interrupt in `worker-interrupts`, and exits once `release` exists.
+const WORKER: &str = r#"POSIX::setsid();
+$SIG{INT} = sub { open(my $f, ">>", "worker-interrupts"); print $f "int\n"; close $f; };
+open(my $f, ">", "worker.pid"); print $f $$; close $f;
+until (-e "release") { select(undef, undef, undef, 0.05); }
+"#;
+
+/// A stop that the supervisor requests right before it dies, so that the stop request and the
+/// terminal's hangup reach the shim together, interrupts the service and a worker that detached
+/// into a session of its own exactly once each.
+#[test]
+fn a_stop_and_a_hangup_together_interrupt_each_process_once() -> eyre::Result<()> {
+    let directory = tempfile::tempdir()?;
+    std::fs::write(directory.path().join("worker.pl"), WORKER)?;
+    std::fs::write(
+        directory.path().join("graceful.sh"),
+        indoc::indoc! {r"
+            trap 'echo int >> interrupts; while [ ! -e release ]; do sleep 0.05; done; exit 0' INT
+            perl -MPOSIX ./worker.pl &
+            echo $$ > svc.pid
+            while :; do sleep 0.05; done
+        "},
+    )?;
+    std::fs::write(
+        directory.path().join("micromux.yaml"),
+        indoc::indoc! {r#"
+            version: 1
+            services:
+              svc:
+                command: ["sh", "./graceful.sh"]
+                stop_signal: SIGINT
+                stop_grace_period: 60s
+        "#},
+    )?;
+    let mut supervisor = serve(Path::new(MICROMUX), directory.path())?;
+    let pids = read_pids(
+        directory.path(),
+        &["svc.pid", "worker.pid"],
+        &mut supervisor,
+    )?;
+
+    // The supervisor dies as soon as it took the stop request, before the shim is done with it.
+    let disabled = common::micromux(directory.path())
+        .args(["ctl", "disable", "svc"])
+        .current_dir(directory.path())
+        .stdout(Stdio::null())
+        .status()?;
+    supervisor.kill()?;
+    supervisor.wait()?;
+
+    // Both processes saw their interrupt, and get time for a second one before they may exit.
+    let service = read_lines(
+        &directory.path().join("interrupts"),
+        1,
+        Duration::from_secs(30),
+    );
+    let worker = read_lines(
+        &directory.path().join("worker-interrupts"),
+        1,
+        Duration::from_secs(30),
+    );
+    std::thread::sleep(Duration::from_secs(1));
+    std::fs::write(directory.path().join("release"), "")?;
+    let survivors = survivors_after(&pids, Duration::from_secs(30));
+
+    assert!(disabled.success());
+    eyre::ensure!(
+        survivors.is_empty(),
+        "survived the supervisor: {survivors:?}"
+    );
+    service?;
+    worker?;
+    assert_eq!(
+        std::fs::read_to_string(directory.path().join("interrupts"))?,
+        "int\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(directory.path().join("worker-interrupts"))?,
+        "int\n"
+    );
+    Ok(())
+}
+
+/// A service whose stop signal is `SIGHUP` gets it once when the supervisor dies during the stop,
+/// although the terminal's hangup that follows reaches the shim with the same signal.
+#[test]
+fn a_hangup_after_a_hup_stop_does_not_repeat_it() -> eyre::Result<()> {
+    let directory = tempfile::tempdir()?;
+    std::fs::write(
+        directory.path().join("hup.sh"),
+        indoc::indoc! {r"
+            trap 'echo hup >> hangups; while [ ! -e release ]; do sleep 0.05; done; exit 0' HUP
+            echo $$ > svc.pid
+            while :; do sleep 0.05; done
+        "},
+    )?;
+    std::fs::write(
+        directory.path().join("micromux.yaml"),
+        indoc::indoc! {r#"
+            version: 1
+            services:
+              svc:
+                command: ["sh", "./hup.sh"]
+                stop_signal: SIGHUP
+                stop_grace_period: 60s
+        "#},
+    )?;
+    let mut supervisor = serve(Path::new(MICROMUX), directory.path())?;
+    let pids = read_pids(directory.path(), &["svc.pid"], &mut supervisor)?;
+
+    // The supervisor dies only once the service handles the stop, and its terminal hangs up then.
+    let disabled = common::micromux(directory.path())
+        .args(["ctl", "disable", "svc"])
+        .current_dir(directory.path())
+        .stdout(Stdio::null())
+        .status()?;
+    let hangups = directory.path().join("hangups");
+    let stopping = read_lines(&hangups, 1, Duration::from_secs(30));
+    supervisor.kill()?;
+    supervisor.wait()?;
+    std::thread::sleep(Duration::from_secs(1));
+    std::fs::write(directory.path().join("release"), "")?;
+    let survivors = survivors_after(&pids, Duration::from_secs(30));
+
+    assert!(disabled.success());
+    stopping?;
+    eyre::ensure!(
+        survivors.is_empty(),
+        "survived the supervisor: {survivors:?}"
+    );
+    assert_eq!(std::fs::read_to_string(&hangups)?, "hup\n");
+    Ok(())
+}
+
+/// A shim started without the lifecycle channel, as a supervisor from before it starts one, takes
+/// that supervisor's stop signal as the stop: once the supervisor is gone, it waits out the grace
+/// period without signalling the command again.
+#[test]
+fn a_shim_without_the_channel_takes_the_supervisors_signal_as_the_stop() -> eyre::Result<()> {
+    let directory = tempfile::tempdir()?;
+    // The shell plays the old supervisor: it interrupts the shim and the command, as its group
+    // signal would, and exits.
+    let supervised = Command::new("sh")
+        .args([
+            "-c",
+            indoc::indoc! {r#"
+                "$0" __shim --supervisor-pid $$ --stop-signal INT --grace-ms 60000 &
+                echo $! > shim.pid
+                while [ ! -s command.pid ]; do sleep 0.02; done
+                kill -INT "$(cat shim.pid)" "$(cat command.pid)"
+                sleep 0.5
+            "#},
+            MICROMUX,
+        ])
+        .env("MICROMUX_SHIM_ARG_0", "sh")
+        .env("MICROMUX_SHIM_ARG_1", "-c")
+        .env(
+            "MICROMUX_SHIM_ARG_2",
+            "trap 'echo int >> interrupts; while [ ! -e release ]; do sleep 0.05; done; exit 0' \
+             INT; echo $$ > command.pid; while :; do sleep 0.05; done",
+        )
+        .current_dir(directory.path())
+        .stdin(Stdio::null())
+        .process_group(0)
+        .status();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let pids = ["shim.pid", "command.pid"]
+        .iter()
+        .map(|name| read_pid(&directory.path().join(name), deadline))
+        .collect::<eyre::Result<Vec<_>>>()?;
+
+    // The shim saw its supervisor exit by now, and would have repeated the interrupt at once.
+    std::thread::sleep(Duration::from_secs(1));
+    std::fs::write(directory.path().join("release"), "")?;
+    let survivors = survivors_after(&pids, Duration::from_secs(10));
+
+    assert!(supervised?.success());
+    eyre::ensure!(
+        survivors.is_empty(),
+        "survived the shim's cleanup: {survivors:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(directory.path().join("interrupts"))?,
+        "int\n"
+    );
+    Ok(())
+}
+
 /// A command killed by a real-time signal still ends the shim with that signal's status.
 #[cfg(target_os = "linux")]
 #[test]
@@ -698,6 +976,61 @@ services:
     eyre::ensure!(
         survivors.is_empty(),
         "survived the supervisor: {survivors:?}"
+    );
+    Ok(())
+}
+
+/// A service stopped while its supervisor lives leaves its cleanup to the supervisor: the shim,
+/// which stopped the service, tells the stop request from the supervisor's death.
+#[test]
+fn a_stopped_services_cleanup_runs_once_by_the_live_supervisor() -> eyre::Result<()> {
+    let directory = tempfile::tempdir()?;
+    std::fs::write(
+        directory.path().join("micromux.yaml"),
+        indoc::indoc! {r#"
+            version: 1
+            services:
+              svc:
+                command: ["sh", "-c", "echo $$ > svc.pid; exec sleep 300"]
+                cleanup:
+                  command: ["sh", "-c", "echo cleaned >> cleanups"]
+        "#},
+    )?;
+    let state = CleanupState::of(directory.path())?;
+    let mut supervisor = serve(Path::new(MICROMUX), directory.path())?;
+    let pids = read_pids(directory.path(), &["svc.pid"], &mut supervisor)?;
+
+    let disabled = common::micromux(directory.path())
+        .args(["ctl", "disable", "svc"])
+        .current_dir(directory.path())
+        .stdout(Stdio::null())
+        .status()?;
+    let cleaned = read_lines(
+        &directory.path().join("cleanups"),
+        1,
+        Duration::from_secs(20),
+    );
+    // Time for a second cleanup, which a shim that took the stop for a death would run as well.
+    std::thread::sleep(Duration::from_secs(1));
+    let cleanups = std::fs::read_to_string(directory.path().join("cleanups"));
+    let log = std::fs::read_to_string(state.log("svc"));
+    supervisor.kill()?;
+    supervisor.wait()?;
+
+    assert!(disabled.success());
+    cleaned?;
+    assert_eq!(cleanups?, "cleaned\n");
+    // The supervisor's log names the run the cleanup followed, which the shim cannot.
+    let log = log?;
+    assert!(
+        log.lines()
+            .next()
+            .is_some_and(|header| header.contains("after run 1")),
+        "{log}"
+    );
+    assert_eq!(
+        survivors_after(&pids, Duration::from_secs(1)),
+        Vec::<i32>::new()
     );
     Ok(())
 }
