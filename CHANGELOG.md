@@ -13,8 +13,6 @@
   the whole pane.
 - **Linux release binaries use mimalloc, so long-running sessions keep far less memory.**
 - **Every micromux process runs four async worker threads instead of one per CPU.**
-- **A service no longer gets its stop signal twice when micromux dies right after starting a
-  graceful stop.** A second interrupt often aborts the service's own cleanup.
 
 ## v0.5.2
 
