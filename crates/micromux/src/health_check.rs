@@ -954,11 +954,9 @@ async fn run(
         }
     };
     let (mut cmd, carriers) = if let Some(wrapped) = wrapped {
-        let mut cmd = Command::new(wrapped.program);
-        cmd.args(wrapped.args);
-        (cmd, wrapped.env)
+        (Command::from(wrapped.command()), wrapped.env)
     } else {
-        let mut cmd = Command::new(prog);
+        let mut cmd = Command::from(crate::child_process::command(prog));
         cmd.args(args);
         (cmd, Vec::new())
     };

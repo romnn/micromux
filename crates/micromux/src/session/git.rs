@@ -118,7 +118,7 @@ struct Commands;
 impl GitProvider for Commands {
     async fn branch(&self, directory: &Path) -> Option<String> {
         let output = command_output(
-            Command::new("git")
+            Command::from(crate::child_process::command("git"))
                 .args(["symbolic-ref", "--quiet", "--short", "HEAD"])
                 .current_dir(directory),
             GIT_TIMEOUT,
@@ -130,7 +130,7 @@ impl GitProvider for Commands {
 
     async fn pull_request(&self, key: &CacheKey) -> Option<PullRequest> {
         let output = command_output(
-            Command::new("gh")
+            Command::from(crate::child_process::command("gh"))
                 .args(["pr", "list", "--head", &key.branch, "--state", "open"])
                 .args(["--json", "number,url", "--limit", "1"])
                 .env("GH_PROMPT_DISABLED", "1")

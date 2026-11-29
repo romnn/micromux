@@ -144,7 +144,7 @@ pub(crate) fn spawn_detached_serve(config_path: &Path) -> std::io::Result<Spawne
         .create_new(true)
         .write(true)
         .open(&stderr_path)?;
-    let child = tokio::process::Command::new(exe)
+    let child = tokio::process::Command::from(micromux::child_process::command(exe))
         .arg("serve")
         .arg("--config")
         .arg(config_path)

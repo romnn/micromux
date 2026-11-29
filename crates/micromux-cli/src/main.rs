@@ -714,7 +714,13 @@ fn main() -> color_eyre::Result<()> {
     // runtime, logging, or argument parsing: one small single-threaded process per command.
     let mut args = std::env::args_os();
     if args.nth(1).as_deref() == Some(std::ffi::OsStr::new(micromux::containment::SHIM_COMMAND)) {
-        std::process::exit(micromux::containment::run_shim(args));
+        #[expect(
+            unsafe_code,
+            reason = "this is the shim's entry, which runs first: before the runtime, logging or \
+                      anything else starts a thread or owns an fd above stderr"
+        )]
+        let status = unsafe { micromux::containment::run_shim(args) };
+        std::process::exit(status);
     }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(RUNTIME_WORKER_THREADS)

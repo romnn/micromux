@@ -24,6 +24,9 @@
 //! command.
 //! When the command exits on its own, the shim exits with the same status.
 //!
+//! The shim first closes every fd from 3 up that it inherited, so neither it nor its commands hold
+//! an fd the supervisor leaked, see [`crate::child_process`].
+//!
 //! A service with a `cleanup` command also hands that command to its shim, which runs it once
 //! it has stopped the service's processes after the supervisor died.
 //! While the supervisor lives, the supervisor runs every cleanup through a second, cleanup-only
@@ -123,6 +126,23 @@ pub(crate) struct Wrapped {
     pub(crate) program: PathBuf,
     pub(crate) args: Vec<OsString>,
     pub(crate) env: Vec<(String, OsString)>,
+}
+
+impl Wrapped {
+    /// Returns the command that starts the shim with its argv; the caller adds the environment,
+    /// then [`Self::env`].
+    ///
+    /// It has no fork hook, unless the `mark-fds-on-every-spawn` feature asks for one, since the
+    /// shim closes the fds it inherited itself, see [`crate::child_process`].
+    pub(crate) fn command(&self) -> std::process::Command {
+        let mut command = if cfg!(feature = "mark-fds-on-every-spawn") {
+            crate::child_process::command(&self.program)
+        } else {
+            std::process::Command::new(&self.program)
+        };
+        command.args(&self.args);
+        command
+    }
 }
 
 /// How to run `program` with `args` under the shim, or `None` when containment is off.
@@ -328,9 +348,36 @@ fn stop_signal_name(signal: crate::spec::StopSignal) -> &'static str {
 ///
 /// Call it before starting an async runtime or anything else: the shim is meant to stay a small,
 /// single-purpose process.
+///
+/// It first closes every fd from 3 up, which the supervisor may have leaked into it, and runs
+/// nothing if it cannot.
+///
+/// # Safety
+///
+/// The caller must be the process's dedicated shim entry: no other thread runs, and nothing in
+/// the process, `args` included, owns an fd from 3 up.
+/// Code a dynamic loader runs before `main` is outside that guarantee: a library a service's
+/// environment preloads, through `LD_PRELOAD` for example, may own an fd the shim closes.
+/// The static musl release runs no such code.
 #[cfg(unix)]
 #[must_use]
-pub fn run_shim(args: impl Iterator<Item = OsString>) -> i32 {
+#[expect(
+    unsafe_code,
+    reason = "the shim closes fds it does not own, which only its process's entry can vouch for"
+)]
+pub unsafe fn run_shim(args: impl Iterator<Item = OsString>) -> i32 {
+    // The supervisor launches the shim without a fork hook, so the shim closes every fd from 3 up
+    // it inherited before it opens any of its own; the cleanup-only shim's fence is its stdout.
+    // A shim that cannot close them runs nothing, which its supervisor sees as a failed start.
+    #[expect(
+        unsafe_code,
+        reason = "the caller guarantees that nothing owns the fds from 3 up"
+    )]
+    let closed = unsafe { crate::child_process::close_inherited_fds() };
+    if let Err(err) = closed {
+        eprintln!("micromux shim: cannot close inherited fds: {err}");
+        return EXIT_CANNOT_RUN;
+    }
     match Invocation::parse(args, std::env::vars_os()) {
         Ok(Invocation::Supervise(args)) => shim::run(&args),
         Ok(Invocation::CleanupOnly(args)) => shim::run_cleanup_only(&args),
@@ -342,9 +389,17 @@ pub fn run_shim(args: impl Iterator<Item = OsString>) -> i32 {
 }
 
 /// The shim only exists on Unix.
+///
+/// # Safety
+///
+/// None here; it is `unsafe` only to match the Unix shim, whose caller vouches for its fd table.
 #[cfg(not(unix))]
 #[must_use]
-pub fn run_shim(_args: impl Iterator<Item = OsString>) -> i32 {
+#[expect(
+    unsafe_code,
+    reason = "the same signature as the Unix shim, so its one caller compiles on every platform"
+)]
+pub unsafe fn run_shim(_args: impl Iterator<Item = OsString>) -> i32 {
     eprintln!("micromux shim: not supported on this platform");
     2
 }
@@ -1044,6 +1099,7 @@ mod shim {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use color_eyre::eyre;
     use similar_asserts::assert_eq;
 
     fn os(args: &[&str]) -> impl Iterator<Item = OsString> {
@@ -1067,6 +1123,41 @@ mod tests {
             .collect::<Vec<_>>()
             .into_iter()
             .rev()
+    }
+
+    /// Only the `mark-fds-on-every-spawn` feature keeps an fd the supervisor leaked out of the
+    /// launched shim; by default the shim gets it and closes it itself.
+    #[test]
+    fn the_shim_launch_marks_fds_only_with_the_feature() -> eyre::Result<()> {
+        use std::os::fd::AsRawFd as _;
+
+        // An fd without close-on-exec, as a supervisor might inherit one from its own parent.
+        let leaked = rustix::io::fcntl_dupfd_cloexec(std::fs::File::open("/dev/null")?, 200)?;
+        rustix::io::fcntl_setfd(&leaked, rustix::io::FdFlags::empty())?;
+        // A stand-in shim that reports whether the fd reached it.
+        let launch = Wrapped {
+            program: PathBuf::from("sh"),
+            args: os(&[
+                "-c",
+                &format!(
+                    "test -e /dev/fd/{} && echo leaked || echo clean",
+                    leaked.as_raw_fd()
+                ),
+            ])
+            .collect(),
+            env: Vec::new(),
+        };
+
+        let output = launch.command().output()?;
+
+        eyre::ensure!(output.status.success(), "{output:?}");
+        let expected = if cfg!(feature = "mark-fds-on-every-spawn") {
+            "clean\n"
+        } else {
+            "leaked\n"
+        };
+        assert_eq!(String::from_utf8(output.stdout)?, expected);
+        Ok(())
     }
 
     fn supervise(

@@ -561,12 +561,11 @@ impl CleanupTask {
     }
 
     fn spawn_shim(&mut self, wrapped: crate::containment::Wrapped) -> std::io::Result<Launch> {
-        let mut command = tokio::process::Command::new(&wrapped.program);
+        let mut command = tokio::process::Command::from(wrapped.command());
         // The shim's stdout is the locked fence, which it never writes to and its cleanup
         // command never inherits, so the lock lasts until the shim exits.
         let stdout = self.fence.take().map_or_else(Stdio::null, Stdio::from);
         command
-            .args(&wrapped.args)
             .envs(&self.environment)
             .envs(wrapped.env)
             .current_dir(self.working_dir.as_path())
@@ -685,7 +684,7 @@ async fn run_direct(task: &CleanupTask, tail: &mut Option<LogTail>) -> CleanupOu
         Ok(output) => output,
         Err(err) => return cannot_run(err.to_string()),
     };
-    let mut command = tokio::process::Command::new(program);
+    let mut command = tokio::process::Command::from(crate::child_process::command(program));
     command
         .args(args)
         .envs(&task.environment)

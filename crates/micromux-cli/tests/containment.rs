@@ -238,6 +238,42 @@ fn shim_reports_the_command_status() -> eyre::Result<()> {
     Ok(())
 }
 
+/// A shim lets go of an fd it inherited without close-on-exec as soon as it starts, so neither
+/// it nor its command keeps a leaked pipe writer, or a PTY slave, open while they run.
+#[test]
+fn a_running_shim_holds_no_fd_the_supervisor_leaked() -> eyre::Result<()> {
+    use std::io::Read as _;
+    use std::os::fd::OwnedFd;
+
+    // A pipe whose writer the shim inherits, as it inherits whatever the supervisor leaks.
+    let (mut reader, writer) = std::io::pipe()?;
+    let writer = OwnedFd::from(writer);
+    rustix::io::fcntl_setfd(&writer, rustix::io::FdFlags::empty())?;
+    let mut shim = KillGroupOnDrop(
+        shim(std::process::id(), &["sleep", "60"])
+            .stdin(Stdio::null())
+            .process_group(0)
+            .spawn()?,
+    );
+    drop(writer);
+
+    // The reader sees the end of the pipe once no process holds the writer, which a shim that
+    // kept it would delay until it exits.
+    let (ended_tx, ended_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut rest = Vec::new();
+        let _ = ended_tx.send(reader.read_to_end(&mut rest).map(|_| rest));
+    });
+    let rest = ended_rx.recv_timeout(Duration::from_secs(10))??;
+
+    assert_eq!(rest, Vec::<u8>::new());
+    eyre::ensure!(
+        shim.0.try_wait()?.is_none(),
+        "the shim exited before the pipe ended"
+    );
+    Ok(())
+}
+
 /// A supervisor that dies during a graceful stop leaves the stop to the shim without signaling
 /// again, since a second interrupt often means "abort the cleanup".
 #[test]

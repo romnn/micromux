@@ -1479,7 +1479,7 @@ fn reap_opener(
 ///
 /// The opener's output is discarded, since anything it prints would land on the TUI.
 fn open_url(url: &str) -> std::io::Result<std::process::Child> {
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
 
     if clipboard::over_ssh() {
         return Err(std::io::Error::other("micromux runs over ssh"));
@@ -1492,7 +1492,7 @@ fn open_url(url: &str) -> std::io::Result<std::process::Child> {
     } else {
         "xdg-open"
     };
-    let mut command = Command::new(opener);
+    let mut command = micromux::child_process::command(opener);
     command
         .arg(url)
         .stdin(Stdio::null())

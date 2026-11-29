@@ -5,7 +5,7 @@
 //! Terminal, so on a local session the text also goes to the platform's clipboard command.
 
 use std::io::Write as _;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 /// A clipboard command and its arguments, which takes the text on standard input.
 type Candidate = (&'static str, &'static [&'static str]);
@@ -85,7 +85,7 @@ pub(crate) fn copy_locally(text: String) {
 /// each to exit takes only as long as the handover.
 fn copy_with(candidates: &[Candidate], text: &str) -> Option<usize> {
     candidates.iter().position(|&(program, args)| {
-        let mut command = Command::new(program);
+        let mut command = micromux::child_process::command(program);
         command
             .args(args)
             .stdin(Stdio::piped())
