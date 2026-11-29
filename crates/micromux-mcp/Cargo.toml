@@ -1,6 +1,6 @@
 [package]
 name = "micromux-mcp"
-license-file.workspace = true
+license.workspace = true
 readme.workspace = true
 documentation = "https://docs.rs/micromux-mcp"
 publish = true
@@ -24,8 +24,8 @@ keywords = [
 workspace = true
 
 [dependencies]
-micromux = { path = "../micromux/" }
-micromux-control = { path = "../micromux-control/" }
+micromux.workspace = true
+micromux-control.workspace = true
 
 rmcp = { version = "3.1.4", features = ["server", "transport-io", "macros"] }
 schemars.workspace = true

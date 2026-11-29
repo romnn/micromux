@@ -12,3 +12,8 @@ fixit = "clippy-wrapper fixit"
 
 [registries.crates-io]
 min-publish-age = "1 week"
+
+# Since Rust 1.100 this target leaves libunwind to the C driver through `--unwindlib=libunwind`.
+# The zig driver behind cargo-zigbuild ignores that flag, so the release build links it itself.
+[target.aarch64-pc-windows-gnullvm]
+rustflags = ["-C", "link-arg=-lunwind"]

@@ -1,6 +1,6 @@
 [package]
 name = "micromux-cli"
-license-file.workspace = true
+license.workspace = true
 readme.workspace = true
 documentation = "https://docs.rs/micromux-cli"
 publish = true
@@ -47,11 +47,11 @@ termcolor = "1"
 codespan-reporting.workspace = true
 
 # micromux
-micromux = { path = "../micromux/" }
-micromux-tui = { path = "../micromux-tui/" }
-micromux-control = { path = "../micromux-control/" }
-micromux-proxy = { path = "../micromux-proxy/" }
-micromux-mcp = { path = "../micromux-mcp/", optional = true }
+micromux.workspace = true
+micromux-tui.workspace = true
+micromux-control.workspace = true
+micromux-proxy.workspace = true
+micromux-mcp = { workspace = true, optional = true }
 
 # async runtime
 tokio.workspace = true
