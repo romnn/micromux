@@ -226,6 +226,12 @@ impl ServiceLog {
                     self.changed(0);
                 }
             }
+            // Nothing read before is retained any more, such as after a restart cleared the log,
+            // so the log starts afresh.
+            Some(first) if self.cursor > 0 && first > self.cursor => {
+                self.lines.clear();
+                self.changed(0);
+            }
             Some(first) => {
                 while self.lines.front().is_some_and(|cached| cached.seq < first) {
                     self.lines.pop_front();
@@ -331,17 +337,12 @@ impl ServicePane {
     fn rebuild(&mut self, wrap: bool, wrap_width: u16) {
         let mut carry = Style::default();
         let mut carry_before_last = carry;
-        let records = self
-            .log
-            .lines
-            .iter()
-            .map(|cached| {
-                carry_before_last = carry;
-                let (lines, left_set) = parse_carried(&cached.text, carry);
-                carry = left_set;
-                (RecordKey::of_seq(cached.seq), lines)
-            })
-            .collect::<Vec<_>>();
+        let records = self.log.lines.iter().map(|cached| {
+            carry_before_last = carry;
+            let (lines, left_set) = parse_carried(&cached.text, carry);
+            carry = left_set;
+            (RecordKey::of_seq(cached.seq), lines)
+        });
         self.text.rebuild_lines(records, wrap, wrap_width);
         self.carry_end = carry;
         self.carry_before_last = carry_before_last;
@@ -355,12 +356,11 @@ impl ServicePane {
             key.id.seq >= first_kept && changed_from.is_none_or(|from| key.id.seq < from)
         };
         let last_kept = self.text.last_record_where(keep).map(|key| key.id.seq);
-        // The newest record redrawn in place starts where the one it replaces did; with nothing
-        // kept, such as after a restart cleared the log, the next record starts afresh.
-        let mut carry = match last_kept {
-            None => Style::default(),
-            Some(_) if changed_from.is_some() => self.carry_before_last,
-            Some(_) => self.carry_end,
+        // The newest record redrawn in place starts where the one it replaces did.
+        let mut carry = if changed_from.is_some() {
+            self.carry_before_last
+        } else {
+            self.carry_end
         };
         let mut carry_before_last = self.carry_before_last;
         let records: Vec<(RecordKey, Vec<Line<'static>>)> = self
@@ -383,10 +383,13 @@ impl ServicePane {
             .into_iter()
             .flatten()
             .any(|key| !keep(key));
-        if records.is_empty() && !cuts {
+        if cuts {
+            self.text.edit_lines(keep, records);
+        } else if !records.is_empty() {
+            self.text.extend_lines(records);
+        } else {
             return;
         }
-        self.text.edit_lines(keep, records);
         self.carry_end = carry;
         self.carry_before_last = carry_before_last;
     }
@@ -536,16 +539,31 @@ impl State {
             all_logs.render_text(&self.services, wrap, wrap_width);
             return;
         }
+        if self.selected_pane().is_none() {
+            return;
+        }
+        if let (Some(service), Some(pane)) =
+            (self.services.get(self.selected_service), &mut self.pane)
+        {
+            pane.update(service, source, pretty_json, wrap, wrap_width);
+        }
+    }
+
+    /// The selected service's pane, made for it when the selection moved since, which drops the
+    /// pane of the service shown before; `None` without a service to select.
+    fn selected_pane(&mut self) -> Option<&mut ServicePane> {
         let Some(service) = self.services.get(self.selected_service) else {
             self.pane = None;
-            return;
+            return None;
         };
-        // A pane of another service, shown before the selection moved, is dropped.
-        let pane = match &mut self.pane {
-            Some(pane) if pane.id == service.snapshot.id => pane,
-            pane => pane.insert(ServicePane::new(service.snapshot.id.clone())),
-        };
-        pane.update(service, source, pretty_json, wrap, wrap_width);
+        if self
+            .pane
+            .as_ref()
+            .is_none_or(|pane| pane.id != service.snapshot.id)
+        {
+            self.pane = Some(ServicePane::new(service.snapshot.id.clone()));
+        }
+        self.pane.as_mut()
     }
 
     /// Update the selection index.
@@ -608,16 +626,16 @@ impl State {
     /// its entry in All Logs while they show, else the selected service's pane.
     pub(crate) fn shown_log_mut(&mut self, index: usize) -> Option<&mut ServiceLog> {
         let id = self.services.get(index)?.snapshot.id.clone();
-        if let Some(all_logs) = &mut self.all_logs {
-            return Some(all_logs.logs.entry(id).or_default());
+        if self.all_logs.is_some() {
+            return self
+                .all_logs
+                .as_mut()
+                .map(|all_logs| all_logs.logs.entry(id).or_default());
         }
         if index != self.selected_service {
             return None;
         }
-        if self.pane.as_ref().is_none_or(|pane| pane.id != id) {
-            self.pane = Some(ServicePane::new(id));
-        }
-        self.pane.as_mut().map(|pane| &mut pane.log)
+        self.selected_pane().map(|pane| &mut pane.log)
     }
 }
 
@@ -718,36 +736,35 @@ mod tests {
         assert_eq!(log.read_cursor(), 0);
     }
 
-    /// The text of every line of `pane` with the foreground color of each span.
-    fn colored(pane: &ServicePane) -> Vec<Vec<(String, Option<ratatui::style::Color>)>> {
+    /// The foreground color of the first span of `pane`'s line `line`.
+    fn fg(pane: &ServicePane, line: usize) -> Option<ratatui::style::Color> {
         pane.text
             .text
             .lines
-            .iter()
-            .map(|line| {
-                line.spans
-                    .iter()
-                    .map(|span| (span.content.to_string(), span.style.fg))
-                    .collect()
-            })
-            .collect()
+            .get(line)
+            .and_then(|line| line.spans.first())
+            .and_then(|span| span.style.fg)
     }
 
-    /// `pane`'s text built anew from the lines its log holds.
-    fn cold(pane: &ServicePane) -> ServicePane {
+    /// `pane`'s lines as building its text anew from the lines its log holds draws them.
+    fn cold(pane: &ServicePane) -> Vec<ratatui::text::Line<'static>> {
         let mut cold = ServicePane::with_log(pane.id.clone(), pane.log.clone());
         cold.render(false, 80);
-        cold
+        cold.text.text.lines
     }
 
-    #[test]
-    fn a_pane_edited_line_by_line_draws_what_building_it_whole_draws() {
-        let format = LineFormat {
+    fn format() -> LineFormat {
+        LineFormat {
             pretty_json: false,
             timestamps: false,
             min_level: None,
             hidden_fields: Vec::new(),
-        };
+        }
+    }
+
+    #[test]
+    fn a_pane_edited_line_by_line_draws_what_building_it_whole_draws() {
+        let format = format();
         let mut pane = ServicePane::new("svc".to_string());
         pane.log.use_format(&format);
         // Red is set, carried, reset without printing, set again and redrawn in place.
@@ -761,28 +778,40 @@ mod tests {
             pane.log.apply_records(Some(1), records, &format);
             pane.render(false, 80);
             assert_eq!(pane.text.last_edit.is_some(), step > 0, "step {step}");
-            assert_eq!(colored(&pane), colored(&cold(&pane)), "step {step}");
+            assert_eq!(pane.text.text.lines, cold(&pane), "step {step}");
         }
-        let fg = |line: usize| {
-            colored(&pane)
-                .get(line)
-                .and_then(|spans| spans.first().map(|span| span.1))
-        };
-        assert_eq!(fg(1), Some(Some(ratatui::style::Color::Red)));
+        assert_eq!(fg(&pane, 1), Some(ratatui::style::Color::Red));
         // After the reset, lines draw in the terminal's own colors.
-        assert_eq!(fg(3), Some(Some(ratatui::style::Color::Reset)));
-        assert_eq!(fg(5), Some(Some(ratatui::style::Color::Reset)));
+        assert_eq!(fg(&pane, 3), Some(ratatui::style::Color::Reset));
+        assert_eq!(fg(&pane, 5), Some(ratatui::style::Color::Reset));
         assert_eq!(pane.text.text.lines.len(), 6);
+    }
+
+    /// A live frame that grew until its predecessors were dropped still starts in the style they
+    /// left set.
+    #[test]
+    fn a_redrawn_frame_that_outlived_its_predecessors_keeps_their_style() {
+        let format = format();
+        let mut pane = ServicePane::new("svc".to_string());
+        pane.log.use_format(&format);
+        pane.log.apply_records(
+            Some(1),
+            &[record(1, "\x1b[31mred"), record(2, "frame one")],
+            &format,
+        );
+        pane.render(false, 80);
+
+        pane.log
+            .apply_records(Some(2), &[record(2, "frame two")], &format);
+        pane.render(false, 80);
+
+        assert_eq!(pane.text.text.lines.len(), 1);
+        assert_eq!(fg(&pane, 0), Some(ratatui::style::Color::Red));
     }
 
     #[test]
     fn a_log_a_restart_cleared_starts_its_new_lines_in_the_default_style() {
-        let format = LineFormat {
-            pretty_json: false,
-            timestamps: false,
-            min_level: None,
-            hidden_fields: Vec::new(),
-        };
+        let format = format();
         let mut pane = ServicePane::new("svc".to_string());
         pane.log.use_format(&format);
         pane.log
@@ -794,7 +823,10 @@ mod tests {
             .apply_records(Some(2), &[record(2, "plain")], &format);
         pane.render(false, 80);
 
-        assert_eq!(colored(&pane), vec![vec![("plain".to_string(), None)]]);
+        assert_eq!(
+            pane.text.text.lines,
+            vec![ratatui::text::Line::from("plain")]
+        );
     }
 
     #[test]

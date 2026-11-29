@@ -144,10 +144,33 @@ impl LogText {
         keep: impl Fn(RecordKey) -> bool,
         records: impl IntoIterator<Item = (RecordKey, Vec<Line<'static>>)>,
     ) {
+        if self.layout.is_none() {
+            return;
+        }
+        let removed_lines = self.cut_out(keep);
+        self.edit(removed_lines, records);
+    }
+
+    /// Appends `records`, each given as its parsed lines, laying out only the new lines.
+    ///
+    /// The text must be laid out already; the change is recorded in [`Self::last_edit`].
+    pub(crate) fn extend_lines(
+        &mut self,
+        records: impl IntoIterator<Item = (RecordKey, Vec<Line<'static>>)>,
+    ) {
+        self.edit(Vec::new(), records);
+    }
+
+    /// Appends `records` to the text the lines `removed_lines` were just cut out of, laying out
+    /// only the new lines, and records the change.
+    fn edit(
+        &mut self,
+        removed_lines: Vec<std::ops::Range<usize>>,
+        records: impl IntoIterator<Item = (RecordKey, Vec<Line<'static>>)>,
+    ) {
         let Some(RowLayout { wrap, width }) = self.layout else {
             return;
         };
-        let removed_lines = self.cut_out(keep);
         let first_new_line = self.text.lines.len();
         self.append_lines(records);
         self.line_index.extend(
@@ -215,6 +238,16 @@ impl LogText {
         records: impl IntoIterator<Item = TaggedRecord<'a>>,
     ) {
         self.edit_lines(keep, records.into_iter().map(tagged_lines));
+    }
+
+    /// Appends `records`, each line led by its record's tag, laying out only the new lines.
+    ///
+    /// The text must be laid out already; the change is recorded in [`Self::last_edit`].
+    pub(crate) fn extend_tagged<'a>(
+        &mut self,
+        records: impl IntoIterator<Item = TaggedRecord<'a>>,
+    ) {
+        self.extend_lines(records.into_iter().map(tagged_lines));
     }
 
     /// Cuts out the records `keep` rejects, with their lines and rows, and returns the lines cut
@@ -457,33 +490,19 @@ fn tagged_lines(record: TaggedRecord<'_>) -> (RecordKey, Vec<Line<'static>>) {
 /// The lines of a record of one service, drawn in the style `carry` the record before it left
 /// set, as a terminal would, and the style this record leaves set for the next one.
 ///
-/// The parser builds every style by patching the one before onto the defaults, so a record parsed
-/// on its own and patched onto `carry` gets the styles it would get parsed after its predecessors.
+/// The parser starts from the default style and patches each escape sequence it reads onto the
+/// style before, so a record parsed on its own and patched onto `carry` gets the styles it would
+/// get parsed after its predecessors.
 /// The style it leaves set is read from a probe character on a line of its own after it, which
 /// also catches escape sequences that change the style without printing anything.
 pub(crate) fn parse_carried(text: &str, carry: Style) -> (Vec<Line<'static>>, Style) {
     let mut lines = parse_ansi(&format!("{text}\n{CARRY_PROBE}")).lines;
-    let left_set = match lines.last() {
-        Some(probe)
-            if probe
-                .spans
-                .iter()
-                .map(|span| span.content.as_ref())
-                .eq([CARRY_PROBE]) =>
-        {
-            let style = probe
-                .spans
-                .first()
-                .map_or_else(Style::default, |span| span.style);
-            lines.pop();
-            carry.patch(style)
-        }
-        // The text could not be parsed, so its escapes were stripped and set nothing.
-        _ => {
-            lines.pop();
-            carry
-        }
-    };
+    // The probe's line is the last, drawn in the style the text left set.
+    let probe = lines
+        .pop()
+        .and_then(|line| line.spans.first().map(|span| span.style))
+        .unwrap_or_default();
+    let left_set = carry.patch(probe);
     for line in &mut lines {
         for span in &mut line.spans {
             span.style = carry.patch(span.style);
@@ -532,6 +551,29 @@ mod tests {
         assert_eq!(left_set.fg, Some(Color::Reset));
         let (lines, _) = parse_carried("", Style::default());
         assert_eq!(lines, vec![Line::default()]);
+    }
+
+    /// Records parsed one after another draw what parsing them as one text draws, as a terminal
+    /// would.
+    #[test]
+    fn records_parsed_in_turn_draw_what_parsing_them_joined_draws() {
+        let records = [
+            "\x1b[1;31mbold red",
+            "still bold red",
+            "\x1b[22mred\x1b[0m",
+            "plain\x1b[44m",
+            "on blue\nsecond row\x1b[0m",
+            "",
+            "end",
+        ];
+        let mut carry = Style::default();
+        let mut lines = Vec::new();
+        for record in records {
+            let (record_lines, left_set) = parse_carried(record, carry);
+            lines.extend(record_lines);
+            carry = left_set;
+        }
+        assert_eq!(lines, super::parse_ansi(&records.join("\n")).lines);
     }
 
     #[test]

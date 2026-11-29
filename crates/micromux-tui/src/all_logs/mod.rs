@@ -97,22 +97,27 @@ impl AllLogs {
     }
 
     /// Reads the new log records of `services` from `source`, each rendered as its own pane
-    /// would, and forgets the logs of services no longer among them.
+    /// would.
     pub(crate) fn read(
         &mut self,
         services: &[Service],
         source: &crate::SessionSource,
         pretty_json: bool,
     ) {
-        self.logs
-            .retain(|id, _| services.iter().any(|service| service.snapshot.id == *id));
         for service in services {
             let id = &service.snapshot.id;
-            let log = self.logs.entry(id.clone()).or_default();
-            log.read(source, id, &service.line_format(pretty_json));
-            // A line redrawn in place or a new format changes text already merged.
-            self.dirty |= log.changed_from.take().is_some();
+            self.logs.entry(id.clone()).or_default().read(
+                source,
+                id,
+                &service.line_format(pretty_json),
+            );
         }
+    }
+
+    /// Forgets the logs of services other than those `keep` names, as the roster changed.
+    pub(crate) fn retain_services(&mut self, keep: impl Fn(&str) -> bool) {
+        self.logs.retain(|id, _| keep(id));
+        self.dirty = true;
     }
 
     /// Notes that service `id` may have logged.
@@ -132,6 +137,10 @@ impl AllLogs {
     /// Brings the pane's text up to date with the lines of `services`, in sidebar order, and
     /// lays it out for `wrap` at `wrap_width` columns.
     pub(crate) fn render_text(&mut self, services: &[Service], wrap: bool, wrap_width: u16) {
+        // A line redrawn in place or a new format changes text already merged.
+        for log in self.logs.values_mut() {
+            self.dirty |= log.changed_from.take().is_some();
+        }
         let numbers = self.number(services);
         if !self.dirty {
             self.log.relayout(wrap, wrap_width);
@@ -198,18 +207,15 @@ impl AllLogs {
     /// It cannot when a service changed its lines otherwise, such as its last record, or when a
     /// new line would not go at the end.
     fn append(&mut self, services: &[Service], numbers: &[u32]) -> bool {
-        if !self.ordered || self.merged.len() != services.len() {
+        if !self.ordered
+            || self.merged.len() != services.len()
+            || !numbers
+                .iter()
+                .all(|number| self.merged.contains_key(number))
+        {
             return false;
         }
-        let mut before = HashMap::new();
-        for number in numbers {
-            match self.merged.get(number) {
-                Some(merged) => {
-                    before.insert(*number, *merged);
-                }
-                None => return false,
-            }
-        }
+        let before = &self.merged;
         let names = &self.names;
 
         // The lines each service logged since, which must be later than what it logged before.
@@ -247,7 +253,7 @@ impl AllLogs {
             })
             .collect::<HashMap<_, _>>();
         let mut dropped_any = false;
-        for (number, merged) in &before {
+        for (number, merged) in before {
             let now = oldest.get(number).copied().flatten();
             match (merged.oldest_seq, now) {
                 // An older line coming back is no drop.
@@ -255,8 +261,9 @@ impl AllLogs {
                 (was, now) => dropped_any |= was != now,
             }
         }
-        if dropped_any || !new.is_empty() {
-            let tags = &self.tags;
+        let tags = &self.tags;
+        let new_lines = new.iter().filter_map(|record| tagged(tags, record));
+        if dropped_any {
             self.log.edit_tagged(
                 |key| {
                     oldest
@@ -265,8 +272,10 @@ impl AllLogs {
                         .flatten()
                         .is_some_and(|oldest| key.id.seq >= oldest)
                 },
-                new.iter().filter_map(|record| tagged(tags, record)),
+                new_lines,
             );
+        } else if !new.is_empty() {
+            self.log.extend_tagged(new_lines);
         }
         if let Some(record) = new.last() {
             self.last = Some(record.key);

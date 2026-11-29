@@ -49,9 +49,11 @@ fn format() -> LineFormat {
 /// Gives service `id` in `all_logs` the rendered lines `(seq, timestamp_unix_ms, text)`, as if
 /// it had read them.
 fn logged(all_logs: &mut AllLogs, id: &str, lines: &[(u64, u64, &str)]) {
-    let log = all_logs.logs.entry(id.to_string()).or_default();
-    log.read_lines(format(), cached(lines));
-    all_logs.dirty |= log.changed_from.take().is_some();
+    all_logs
+        .logs
+        .entry(id.to_string())
+        .or_default()
+        .read_lines(format(), cached(lines));
 }
 
 /// Cached lines from `(seq, timestamp_unix_ms, text)`.
@@ -329,7 +331,6 @@ fn built(services: &[Service], logs: &[(&str, Lines<'_>)]) -> AllLogs {
 fn apply(all_logs: &mut AllLogs, id: &str, first_retained: u64, records: &[(u64, u64, &str)]) {
     let log = all_logs.logs.entry(id.to_string()).or_default();
     apply_to(log, &format(), first_retained, records);
-    all_logs.dirty |= log.changed_from.take().is_some();
 }
 
 /// Reads `records` into `log` as [`apply`] does.
@@ -603,8 +604,15 @@ fn editing_builds_the_same_text_as_building_it_whole_wrapped_or_not() {
             apply(&mut edited, "web", 1, logged.web);
             edited.render_text(&services, wrap, 12);
 
-            // After the first build, each step edits the text.
-            assert_eq!(edited.log.last_edit.is_some(), step > 0, "step {step}");
+            // After the first build, each step edits the text, except where api retains none of
+            // the lines it read, which reads as its log starting afresh: from its first retained
+            // record 5 on, as api read only up to record 4.
+            let restarts = logged.api_first_retained == 5;
+            assert_eq!(
+                edited.log.last_edit.is_some(),
+                step > 0 && !restarts,
+                "step {step}"
+            );
             let mut whole = AllLogs::new();
             whole.logs = edited.logs.clone();
             whole.render_text(&services, wrap, 12);

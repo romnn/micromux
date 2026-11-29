@@ -849,7 +849,7 @@ impl App {
             .unwrap_or_else(|| previous_index.min(self.state.services.len().saturating_sub(1)));
         // Services may have come, gone or moved, which changes the order and tags of all logs.
         if let Some(all_logs) = &mut self.state.all_logs {
-            all_logs.dirty = true;
+            all_logs.retain_services(|id| retained_ids.contains(id));
         }
         // A resync may follow missed notifications, so read the logs on screen again.
         self.state.mark_all_logs_dirty();
@@ -1317,6 +1317,7 @@ impl App {
     /// Scrolls the logs by `rows`, up when negative, as [`render::log_view::LogView::scroll_by`]
     /// does.
     fn scroll_logs(&mut self, rows: isize) {
+        self.prepare_shown_log();
         let Some(shown) = self.state.shown_log() else {
             return;
         };
@@ -1325,6 +1326,17 @@ impl App {
         let total = shown.log.line_index.total_lines();
         let viewport = usize::from(self.log_viewport_height());
         self.log_view.scroll_by(rows, total, viewport);
+    }
+
+    /// Builds the logs the log pane shows when the selection moved since the last frame, so a
+    /// key handled before the next frame acts on them.
+    ///
+    /// They are laid out for the pane of the last frame; the next frame lays them out again if it
+    /// changed.
+    pub(crate) fn prepare_shown_log(&mut self) {
+        if self.state.shown_log().is_none() {
+            self.update_log_text(self.hits.logs);
+        }
     }
 
     fn scroll_side_pane_up(&mut self, lines: u16) {
