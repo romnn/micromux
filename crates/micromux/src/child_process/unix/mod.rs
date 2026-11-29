@@ -45,6 +45,29 @@ pub(super) fn command(program: &OsStr) -> Command {
     command
 }
 
+/// Makes the program `command` starts inherit `fd`, which stays close-on-exec in the supervisor.
+///
+/// A hook clears the flag between `fork` and `exec`, after the hook of [`command`] marked every
+/// fd.
+/// Another thread's child inherits `fd` across its `fork` as well, but its `exec` closes it, since
+/// the flag stays set in the supervisor.
+/// The caller keeps `fd` open until the spawn returned.
+pub(crate) fn pass_fd(command: &mut Command, fd: libc::c_int) {
+    #[expect(
+        unsafe_code,
+        reason = "the hook makes one `fcntl` call on a plain fd number, which is async-signal-safe \
+                  and allocates nothing, as code between fork and exec must"
+    )]
+    unsafe {
+        command.pre_exec(move || {
+            if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
 /// Sets the close-on-exec flag of `fd`, succeeding for an fd that is not open.
 ///
 /// An fd closed since it was found has nothing to mark, as when other threads of a process with
@@ -65,22 +88,25 @@ fn set_cloexec(fd: libc::c_int) -> io::Result<()> {
     Ok(())
 }
 
-/// Closes the fds from 3 up that the fd listing `directory` names: `/proc/self/fd` on Linux,
-/// `/dev/fd` on macOS.
+/// Closes the fds from 3 up other than `keep` that the fd listing `directory` names:
+/// `/proc/self/fd` on Linux, `/dev/fd` on macOS.
 ///
 /// It allocates, so it runs only in an ordinary process, never between fork and exec of a
 /// multithreaded one.
 ///
 /// # Safety
 ///
-/// Nothing in the process may own an fd from 3 up, since it would go on to use or close a number
-/// that is closed or names another file by then.
+/// Nothing in the process may own an fd from 3 up other than `keep`, since it would go on to use
+/// or close a number that is closed or names another file by then.
 #[expect(
     unsafe_code,
     reason = "closing fds that something owns breaks I/O safety, so the caller vouches that \
               nothing does"
 )]
-unsafe fn close_listed_fds(directory: &std::path::Path) -> io::Result<()> {
+unsafe fn close_listed_fds(
+    directory: &std::path::Path,
+    keep: Option<libc::c_int>,
+) -> io::Result<()> {
     // The whole listing comes first, since the directory's own fd is among the listed ones and
     // closes with the listing.
     let names = std::fs::read_dir(directory)?
@@ -89,11 +115,11 @@ unsafe fn close_listed_fds(directory: &std::path::Path) -> io::Result<()> {
     let fds = names
         .iter()
         .filter_map(|name| name.to_str()?.parse::<libc::c_int>().ok())
-        .filter(|&fd| fd >= 3);
+        .filter(|&fd| fd >= 3 && Some(fd) != keep);
     for fd in fds {
         #[expect(
             unsafe_code,
-            reason = "the caller guarantees that nothing owns the fds from 3 up"
+            reason = "the caller guarantees that nothing but `keep` owns the fds from 3 up"
         )]
         let result = unsafe { libc::close(fd) };
         // The listing's own fd is closed already.

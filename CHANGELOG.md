@@ -4,6 +4,11 @@
 
 - **A PTY service's child no longer allocates between fork and exec, where mimalloc could hang
   it.** A program that fails to exec now fails the start instead of reading as started.
+- **A service the containment shim cannot exec now fails to start, as it does without
+  containment.** A script whose interpreter is missing no longer reads as started and then exits
+  with 127.
+- **A contained service no longer gets its stop signal twice when micromux dies during a stop.**
+  The containment shim now sends the stop signal itself, once to each of the service's processes.
 - **Child processes no longer inherit file descriptors micromux holds without close-on-exec.**
   The `mark-fds-on-every-spawn` cargo feature also covers the moment before the containment shim
   closes them, such as code an `LD_PRELOAD` runs, at the cost of a fork per health check and

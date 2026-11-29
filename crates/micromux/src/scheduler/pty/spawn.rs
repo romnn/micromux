@@ -14,6 +14,7 @@
 use std::ffi::OsStr;
 use std::fs::OpenOptions;
 use std::io;
+use std::os::fd::RawFd;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::os::unix::process::CommandExt as _;
 use std::path::Path;
@@ -23,12 +24,16 @@ use nix::libc;
 
 /// Starts `program` with `args` in `cwd`, with the supervisor's environment and `env` on top, as
 /// the session leader of the PTY whose slave is the device at `slave`.
+///
+/// Besides its stdio, the program inherits only `pass`, a containment shim's end of its lifecycle
+/// channel.
 pub(super) fn spawn(
     slave: &Path,
     program: &OsStr,
     args: impl IntoIterator<Item = impl AsRef<OsStr>>,
     cwd: &Path,
     env: impl IntoIterator<Item = (impl AsRef<OsStr>, impl AsRef<OsStr>)>,
+    pass: Option<RawFd>,
 ) -> io::Result<Child> {
     // Opening the slave must not make it the supervisor's own controlling terminal.
     let tty = OpenOptions::new()
@@ -51,6 +56,9 @@ pub(super) fn spawn(
     )]
     unsafe {
         command.pre_exec(lead_session);
+    }
+    if let Some(fd) = pass {
+        crate::child_process::pass_fd(&mut command, fd);
     }
     command.spawn()
 }
@@ -100,8 +108,8 @@ mod tests {
 
     use super::spawn;
 
-    /// The child leads its own session with the PTY as its controlling terminal, and an fd the
-    /// supervisor leaked without close-on-exec does not reach it.
+    /// The child leads its own session with the PTY as its controlling terminal, and the fd the
+    /// spawn passes reaches it while an fd the supervisor leaked without close-on-exec does not.
     #[test]
     fn the_child_leads_its_session_on_the_pty_without_leaked_fds() -> eyre::Result<()> {
         let pair = portable_pty::native_pty_system()
@@ -121,20 +129,26 @@ mod tests {
         // An fd without close-on-exec, as a supervisor might inherit one from its own parent.
         let leaked = rustix::io::fcntl_dupfd_cloexec(std::fs::File::open("/dev/null")?, 200)?;
         rustix::io::fcntl_setfd(&leaked, rustix::io::FdFlags::empty())?;
+        // Close-on-exec, as the supervisor's copy of a shim's lifecycle channel end is.
+        let passed = rustix::io::fcntl_dupfd_cloexec(std::fs::File::open("/dev/null")?, 201)?;
         // `/dev/tty` opens only in a process with a controlling terminal; the child waits for a
         // line before it exits, so its session can be checked while it runs.
-        let script = format!(
-            "(exec 9</dev/tty) && echo controlling; \
-             test -e /dev/fd/{} && echo leaked || echo clean; \
-             read _",
-            leaked.as_raw_fd()
-        );
+        let script = indoc::formatdoc! {"
+            (exec 9</dev/tty) && echo controlling
+            test -e /dev/fd/{passed} && echo passed || echo missing
+            test -e /dev/fd/{leaked} && echo leaked || echo clean
+            read _
+        ",
+            passed = passed.as_raw_fd(),
+            leaked = leaked.as_raw_fd(),
+        };
         let mut child = spawn(
             &slave,
             "sh".as_ref(),
             ["-c", &script],
             std::path::Path::new("/"),
             std::iter::empty::<(&str, &str)>(),
+            Some(passed.as_raw_fd()),
         )?;
         // Read in a thread of its own, as a read of the master waits for output and a terminal
         // without a slave left gives no end of file on every system.
@@ -147,7 +161,7 @@ mod tests {
                 }
             }
         });
-        // The child prints both lines, then waits for one.
+        // The child prints its three lines, then waits for one.
         let mut output = String::new();
         while !output.contains("clean") && !output.contains("leaked") {
             let chunk = output_rx.recv_timeout(std::time::Duration::from_secs(30))?;
@@ -166,7 +180,7 @@ mod tests {
             .map(str::trim)
             .filter(|line| !line.is_empty())
             .collect::<Vec<_>>();
-        assert_eq!(lines, ["controlling", "clean"]);
+        assert_eq!(lines, ["controlling", "passed", "clean"]);
         Ok(())
     }
 
@@ -187,6 +201,7 @@ mod tests {
             std::iter::empty::<&str>(),
             std::path::Path::new("/"),
             std::iter::empty::<(&str, &str)>(),
+            None,
         );
 
         let error = spawned.err().ok_or_eyre("the spawn succeeded")?;

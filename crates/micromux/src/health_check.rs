@@ -453,10 +453,12 @@ pub(crate) struct RunLoopParams {
     pub stop: crate::containment::StopPolicy,
 }
 
-enum Completion {
-    Shutdown,
-    Timeout,
-    Status(Result<std::process::ExitStatus, std::io::Error>),
+/// What cut a probe short.
+enum Interruption {
+    /// The service is being stopped or restarted.
+    Cancelled,
+    /// The probe ran past its timeout.
+    TimedOut,
 }
 
 /// The result of a single successful (or cancelled) probe run.
@@ -775,6 +777,9 @@ struct Running {
     command: String,
     output_readers: OutputReaders,
     process: tokio::process::Child,
+    /// A contained probe's channel to its shim, which takes a closed channel for the supervisor's
+    /// death and would stop the probe.
+    shim: Option<crate::containment::StopHandle>,
     #[cfg(windows)]
     process_job: Option<win32job::Job>,
 }
@@ -836,24 +841,43 @@ async fn wait_for_probe_status(
     process.wait().await
 }
 
-async fn select_completion(
-    timeout: Option<std::time::Duration>,
+/// Awaits `work` until it finishes, `deadline` passes, or the probe is cancelled.
+async fn until_interrupted<T>(
+    work: impl Future<Output = T>,
+    deadline: std::pin::Pin<&mut tokio::time::Sleep>,
     shutdown: &CancellationToken,
     terminate: &CancellationToken,
-    process: &mut tokio::process::Child,
-) -> Completion {
+) -> Result<T, Interruption> {
     tokio::select! {
         biased;
-        status = wait_for_probe_status(process) => Completion::Status(status),
-        () = shutdown.cancelled() => Completion::Shutdown,
-        () = terminate.cancelled() => Completion::Shutdown,
-        () = async {
-            if let Some(d) = timeout {
-                tokio::time::sleep(d).await;
-            } else {
-                futures::future::pending::<()>().await;
-            }
-        } => Completion::Timeout,
+        value = work => Ok(value),
+        () = shutdown.cancelled() => Err(Interruption::Cancelled),
+        () = terminate.cancelled() => Err(Interruption::Cancelled),
+        () = deadline => Err(Interruption::TimedOut),
+    }
+}
+
+/// Tears down a probe that `interruption` cut short, and returns the attempt's result.
+async fn interrupted(running: &mut Running, interruption: Interruption) -> Result<Outcome, Error> {
+    cleanup_after_cancel(running).await;
+    match interruption {
+        Interruption::Cancelled => {
+            // The service is being stopped/restarted: this is a cancellation, not a probe
+            // result. Tear down the probe but do NOT report it as healthy or unhealthy.
+            running
+                .sink
+                .finish_health_attempt(running.attempt, false, -1, true);
+            Ok(Outcome::Cancelled)
+        }
+        Interruption::TimedOut => {
+            running
+                .sink
+                .finish_health_attempt(running.attempt, false, -1, false);
+            Err(Error {
+                command: std::mem::take(&mut running.command),
+                source: ErrorReason::Timeout,
+            })
+        }
     }
 }
 
@@ -927,24 +951,10 @@ async fn run(
 
     // Under containment a shim starts the probe, so a probe still running when the supervisor
     // dies is cleaned up too.
-    let path = params
-        .environment
-        .get("PATH")
-        .map(std::ffi::OsString::from)
-        .or_else(|| std::env::var_os("PATH"));
-    // Without a working directory the probe runs in the supervisor's, which `.` names.
-    let cwd = params.working_dir.unwrap_or(std::path::Path::new("."));
-    let wrapped = crate::containment::wrap(
-        std::path::Path::new(prog),
-        args,
-        params.stop,
-        None,
-        None,
-        path.as_deref(),
-        cwd,
-    );
-    let wrapped = match wrapped {
-        Ok(wrapped) => wrapped,
+    let contained =
+        crate::containment::wrap(std::path::Path::new(prog), args, params.stop, None, None);
+    let contained = match contained {
+        Ok(contained) => contained,
         Err(source) => {
             emit_spawn_failed(&params.sink, attempt, &source);
             return Err(Error {
@@ -953,12 +963,16 @@ async fn run(
             });
         }
     };
-    let (mut cmd, carriers) = if let Some(wrapped) = wrapped {
-        (Command::from(wrapped.command()), wrapped.env)
+    let (mut cmd, carriers, pending_start) = if let Some(contained) = contained {
+        (
+            Command::from(contained.shim.command()),
+            contained.shim.env,
+            Some(contained.start),
+        )
     } else {
         let mut cmd = Command::from(crate::child_process::command(prog));
         cmd.args(args);
-        (cmd, Vec::new())
+        (cmd, Vec::new(), None)
     };
     cmd.envs(params.environment.iter())
         .envs(carriers)
@@ -974,7 +988,11 @@ async fn run(
         cmd.current_dir(dir);
     }
 
-    let mut process = cmd.spawn().map_err(|source| {
+    let spawned = match &pending_start {
+        Some(pending_start) => pending_start.spawn(&mut cmd),
+        None => cmd.spawn(),
+    };
+    let process = spawned.map_err(|source| {
         emit_spawn_failed(&params.sink, attempt, &source);
         Error {
             command: command.clone(),
@@ -1003,65 +1021,83 @@ async fn run(
         )
     };
 
-    let mut output_readers = OutputReaders::default();
-    if let Some(stderr) = process.stderr.take() {
-        output_readers.set_stderr(spawn_output_task(
-            stderr,
-            attempt,
-            OutputStream::Stderr,
-            params.sink.clone(),
-        ));
-    }
-
-    if let Some(stdout) = process.stdout.take() {
-        output_readers.set_stdout(spawn_output_task(
-            stdout,
-            attempt,
-            OutputStream::Stdout,
-            params.sink.clone(),
-        ));
-    }
-
-    // Always bound the probe so a hung command cannot block the loop (and dependents) forever.
-    let timeout = Some(health_check.timeout);
-
-    let completion =
-        select_completion(timeout, &params.shutdown, &params.terminate, &mut process).await;
-
     let mut running = Running {
         sink: params.sink,
         attempt,
         command,
-        output_readers,
+        output_readers: OutputReaders::default(),
         process,
+        shim: None,
         #[cfg(windows)]
         process_job,
     };
 
-    match completion {
-        Completion::Shutdown => {
-            // The service is being stopped/restarted: this is a cancellation, not a probe
-            // result. Tear down the probe but do NOT report it as healthy or unhealthy.
-            cleanup_after_cancel(&mut running).await;
-            running.sink.finish_health_attempt(attempt, false, -1, true);
-            Ok(Outcome::Cancelled)
+    // The timeout runs from the launch, so a contained probe's start counts against it.
+    let deadline = tokio::time::sleep(health_check.timeout);
+    tokio::pin!(deadline);
+
+    // A contained probe has started once its shim started the command, which it reports right
+    // after; a shim that could not start it fails the attempt as a failed spawn would.
+    // The wait for that report ends at the deadline or the cancellation, as the probe does.
+    if let Some(pending_start) = pending_start {
+        match until_interrupted(
+            pending_start.wait_async(),
+            deadline.as_mut(),
+            &params.shutdown,
+            &params.terminate,
+        )
+        .await
+        {
+            Ok(Ok(shim)) => running.shim = Some(shim),
+            Ok(Err(source)) => {
+                cleanup_after_cancel(&mut running).await;
+                emit_spawn_failed(&running.sink, attempt, &source);
+                return Err(Error {
+                    command: std::mem::take(&mut running.command),
+                    source: ErrorReason::Spawn(source),
+                });
+            }
+            Err(interruption) => return interrupted(&mut running, interruption).await,
         }
-        Completion::Timeout => {
-            cleanup_after_cancel(&mut running).await;
-            running
-                .sink
-                .finish_health_attempt(attempt, false, -1, false);
-            let command = std::mem::take(&mut running.command);
-            Err(Error {
-                command,
-                source: ErrorReason::Timeout,
-            })
-        }
-        Completion::Status(Ok(status)) if status.success() => {
+    }
+
+    if let Some(stderr) = running.process.stderr.take() {
+        running.output_readers.set_stderr(spawn_output_task(
+            stderr,
+            attempt,
+            OutputStream::Stderr,
+            running.sink.clone(),
+        ));
+    }
+
+    if let Some(stdout) = running.process.stdout.take() {
+        running.output_readers.set_stdout(spawn_output_task(
+            stdout,
+            attempt,
+            OutputStream::Stdout,
+            running.sink.clone(),
+        ));
+    }
+
+    // Always bound the probe so a hung command cannot block the loop (and dependents) forever.
+    let status = match until_interrupted(
+        wait_for_probe_status(&mut running.process),
+        deadline,
+        &params.shutdown,
+        &params.terminate,
+    )
+    .await
+    {
+        Ok(status) => status,
+        Err(interruption) => return interrupted(&mut running, interruption).await,
+    };
+
+    match status {
+        Ok(status) if status.success() => {
             finish_with_exit(&mut running, true, status.code().unwrap_or(0)).await;
             Ok(Outcome::Healthy)
         }
-        Completion::Status(Ok(status)) => {
+        Ok(status) => {
             let exit_code = status.code().unwrap_or(-1);
             finish_with_exit(&mut running, false, exit_code).await;
             let command = std::mem::take(&mut running.command);
@@ -1070,7 +1106,7 @@ async fn run(
                 source: ErrorReason::Failed { exit_code },
             })
         }
-        Completion::Status(Err(err)) => {
+        Err(err) => {
             finish_with_exit(&mut running, false, -1).await;
             let command = std::mem::take(&mut running.command);
             Err(Error {
