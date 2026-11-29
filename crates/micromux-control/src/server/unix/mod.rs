@@ -100,17 +100,25 @@ pub struct EndpointGuard {
     /// The private directory next to the socket where the session writes environment files,
     /// shared with the requests that write them.
     environment_files: Arc<EnvironmentFiles>,
-    // Held for the whole process lifetime; the OS releases the advisory lock on exit (incl. crash).
-    _lock: std::fs::File,
-    // Kept under fixed per-user `/tmp`, independent of the endpoint's XDG/TMP runtime directory.
-    _project_lock: Option<std::fs::File>,
+    #[expect(
+        dead_code,
+        reason = "holds the endpoint's advisory lock for the whole process lifetime; the OS \
+                  releases it on exit, crash included"
+    )]
+    lock: std::fs::File,
+    /// Kept under fixed per-user `/tmp`, independent of the endpoint's XDG/TMP runtime directory.
+    #[expect(
+        dead_code,
+        reason = "holds the project's claim lock for as long as the session serves the project"
+    )]
+    project_lock: Option<std::fs::File>,
 }
 
 impl Drop for EndpointGuard {
     fn drop(&mut self) {
         // Remove the environment files and unlink the socket under the still-held lock.
         // The permanent `<hash>.lock` file is left in place; only its advisory lock is released
-        // (when `_lock` drops).
+        // (when `lock` drops).
         if let Err(err) = self.environment_files.close() {
             tracing::warn!(
                 %err,
@@ -315,8 +323,8 @@ fn bind_unix(
         listener,
         socket_path: socket_path.to_path_buf(),
         environment_files,
-        _lock: lock_file,
-        _project_lock: project_lock,
+        lock: lock_file,
+        project_lock,
     }))
 }
 
