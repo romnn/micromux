@@ -76,19 +76,18 @@ fn app_and_runner(
     Ok((app, runner))
 }
 
-/// Gives the selected service the records `(seq, line)` as its log, as if it had printed them,
+/// Moves the selected service's log on to the records `(seq, line)`, as dropping its oldest
+/// records and logging new ones does, so the pane edits its text rather than building it anew,
 /// and draws a frame.
-fn set_records(
+fn move_log_on(
     app: &mut App,
     records: impl IntoIterator<Item = (u64, String)>,
 ) -> eyre::Result<()> {
-    let service = app
+    let log = app
         .state
-        .current_service_mut()
+        .shown_log_mut(app.state.selected_service)
         .ok_or_else(|| eyre::eyre!("no service is selected"))?;
-    // The first frame read the model's log already, so these lines are not overwritten.
-    service.logs_dirty = false;
-    service.cached_lines = records
+    log.lines = records
         .into_iter()
         .map(|(seq, text)| CachedLine {
             seq,
@@ -96,7 +95,37 @@ fn set_records(
             text,
         })
         .collect();
-    service.text_dirty = true;
+    draw(app);
+    Ok(())
+}
+
+/// Gives the selected service the records `(seq, line)` as its log, as if it had printed them,
+/// and draws a frame.
+fn set_records(
+    app: &mut App,
+    records: impl IntoIterator<Item = (u64, String)>,
+) -> eyre::Result<()> {
+    let format = app
+        .state
+        .current_service()
+        .ok_or_else(|| eyre::eyre!("no service is selected"))?
+        .line_format(app.pretty_json_logs);
+    let log = app
+        .state
+        .shown_log_mut(app.state.selected_service)
+        .ok_or_else(|| eyre::eyre!("no service is selected"))?;
+    // The first frame read the model's log already, so these lines are not overwritten.
+    log.read_lines(
+        format,
+        records
+            .into_iter()
+            .map(|(seq, text)| CachedLine {
+                seq,
+                timestamp_unix_ms: 0,
+                text,
+            })
+            .collect(),
+    );
     draw(app);
     Ok(())
 }
@@ -479,7 +508,7 @@ async fn the_current_match_follows_its_text_as_the_log_moves_on() -> eyre::Resul
     // The oldest records, with the first match, are dropped and a new match arrives.
     let mut records = log_with_needles(12, &[1, 5, 8, 11]);
     records.drain(..3);
-    set_records(&mut app, records)?;
+    move_log_on(&mut app, records)?;
     let frame = draw(&mut app);
     assert!(screen(&frame).contains("/needle 1/3"), "{}", screen(&frame));
     assert!(is_current(&frame, "needle at 005")?);
@@ -488,7 +517,7 @@ async fn the_current_match_follows_its_text_as_the_log_moves_on() -> eyre::Resul
     // The current match's record is dropped too, so the next newer match becomes current.
     let mut records = log_with_needles(12, &[1, 5, 8, 11]);
     records.drain(..7);
-    set_records(&mut app, records)?;
+    move_log_on(&mut app, records)?;
     let frame = draw(&mut app);
     assert!(screen(&frame).contains("/needle 1/2"), "{}", screen(&frame));
     assert!(is_current(&frame, "needle at 008")?);
@@ -660,8 +689,8 @@ async fn a_match_deep_in_a_wrapped_line_is_scrolled_into_view() -> eyre::Result<
     let viewport = app.log_viewport_height();
     let line_rows = app
         .state
-        .current_service()
-        .map(|service| service.log.line_index.total_lines())
+        .shown_log()
+        .map(|shown| shown.log.line_index.total_lines())
         .unwrap_or_default()
         - 38;
     assert!(

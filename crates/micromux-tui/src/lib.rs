@@ -770,11 +770,7 @@ impl App {
                     }
                 }
             }
-            ChangeKind::Logs => {
-                if let Some(service) = self.service_mut(&change.service_id) {
-                    service.logs_dirty = true;
-                }
-            }
+            ChangeKind::Logs => self.state.mark_logs_dirty(&change.service_id),
             ChangeKind::Health => {
                 if let Some(service) = self.service_mut(&change.service_id) {
                     service.healthcheck_dirty = true;
@@ -823,7 +819,6 @@ impl App {
             .map(|snapshot| {
                 if let Some(mut service) = existing.remove(&snapshot.id) {
                     service.snapshot = snapshot;
-                    service.logs_dirty = true;
                     service.healthcheck_dirty = true;
                     service.events_dirty = true;
                     service
@@ -854,8 +849,10 @@ impl App {
             .unwrap_or_else(|| previous_index.min(self.state.services.len().saturating_sub(1)));
         // Services may have come, gone or moved, which changes the order and tags of all logs.
         if let Some(all_logs) = &mut self.state.all_logs {
-            all_logs.dirty = true;
+            all_logs.retain_services(|id| retained_ids.contains(id));
         }
+        // A resync may follow missed notifications, so read the logs on screen again.
+        self.state.mark_all_logs_dirty();
     }
 
     fn service_mut(&mut self, id: &str) -> Option<&mut state::Service> {
@@ -1153,7 +1150,7 @@ impl App {
         if all == self.state.all_logs.is_some() {
             return;
         }
-        self.state.all_logs = all.then(all_logs::AllLogs::new);
+        self.state.show_all_logs(all);
         self.log_view.follow_tail = true;
     }
 
@@ -1320,6 +1317,7 @@ impl App {
     /// Scrolls the logs by `rows`, up when negative, as [`render::log_view::LogView::scroll_by`]
     /// does.
     fn scroll_logs(&mut self, rows: isize) {
+        self.prepare_shown_log();
         let Some(shown) = self.state.shown_log() else {
             return;
         };
@@ -1328,6 +1326,18 @@ impl App {
         let total = shown.log.line_index.total_lines();
         let viewport = usize::from(self.log_viewport_height());
         self.log_view.scroll_by(rows, total, viewport);
+    }
+
+    /// Builds the logs the log pane shows when they are not built yet, such as right after the
+    /// selection moved or All Logs were turned on or off, so a key handled before the next frame
+    /// acts on them.
+    ///
+    /// They are laid out for the pane of the last frame; the next frame lays them out again if it
+    /// changed.
+    pub(crate) fn prepare_shown_log(&mut self) {
+        if self.state.shown_log().is_none() {
+            self.update_log_text(self.hits.logs);
+        }
     }
 
     fn scroll_side_pane_up(&mut self, lines: u16) {
@@ -2361,19 +2371,24 @@ mod tests {
                 // The lines go in after the first frame read the model's empty log, which would
                 // otherwise replace them.
                 screen_text(&mut app, 200, 24);
-                let service = app
+                let format = app
                     .state
-                    .current_service_mut()
-                    .ok_or_else(|| eyre::eyre!("no service is selected"))?;
-                service.logs_dirty = false;
-                service.cached_lines = (1..=3)
-                    .map(|seq| crate::state::CachedLine {
-                        seq,
-                        timestamp_unix_ms: 0,
-                        text: format!("line {seq}"),
-                    })
-                    .collect();
-                service.text_dirty = true;
+                    .current_service()
+                    .ok_or_else(|| eyre::eyre!("no service is selected"))?
+                    .line_format(app.pretty_json_logs);
+                app.state
+                    .shown_log_mut(app.state.selected_service)
+                    .ok_or_else(|| eyre::eyre!("no service is selected"))?
+                    .read_lines(
+                        format,
+                        (1..=3)
+                            .map(|seq| crate::state::CachedLine {
+                                seq,
+                                timestamp_unix_ms: 0,
+                                text: format!("line {seq}"),
+                            })
+                            .collect(),
+                    );
                 let screen = screen_text(&mut app, 200, 24);
                 let api = find_on(&screen, API_URL)?;
                 Ok(Self {
@@ -4111,14 +4126,17 @@ mod tests {
         // Hand the viewer one red, bold line as if the service had printed it.
         // Recording the format first keeps the render from rebuilding the lines from the empty
         // log.
-        let pretty_json_logs = app.pretty_json_logs;
-        let service = app
+        let format = app
             .state
-            .current_service_mut()
+            .current_service()
+            .ok_or_else(|| eyre::eyre!("no current service"))?
+            .line_format(app.pretty_json_logs);
+        let log = app
+            .state
+            .shown_log_mut(app.state.selected_service)
             .ok_or_else(|| eyre::eyre!("no current service"))?;
-        let format = service.line_format(pretty_json_logs);
-        service.use_format(&format);
-        service.apply_log_records(
+        log.use_format(&format);
+        log.apply_records(
             None,
             &[micromux::LogLine {
                 seq: 1,
@@ -4330,8 +4348,9 @@ mod tests {
             ViewOptions::default(),
         );
         app.state.selected_service = 1;
-        if let Some(service) = app.state.current_service_mut() {
-            service.log.text = ratatui::text::Text::from("preserved");
+        app.state.shown_log_mut(1);
+        if let Some(pane) = &mut app.state.pane {
+            pane.text.text = ratatui::text::Text::from("preserved");
         }
 
         let updated = handles_for(indoc! {r#"
@@ -4353,9 +4372,7 @@ mod tests {
         );
         assert_eq!(app.state.selected_service, 0);
         assert_eq!(
-            app.state
-                .current_service()
-                .map(|service| service.log.text.clone()),
+            app.state.pane.as_ref().map(|pane| pane.text.text.clone()),
             Some(ratatui::text::Text::from("preserved"))
         );
         Ok(())

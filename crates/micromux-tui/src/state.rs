@@ -1,21 +1,20 @@
+use std::collections::VecDeque;
+
 use micromux::LogLine;
+use ratatui::style::Style;
+use ratatui::text::Line;
 
 use crate::json_log::LineFormat;
-use crate::log_text::{LogText, RecordKey};
+use crate::log_text::{LogText, RecordKey, parse_carried};
 
 /// View state for one service. Domain state (execution, health, logs, healthchecks) lives in the
-/// [`crate::SessionSource`]; this is the per-service render cache the TUI keeps.
+/// [`crate::SessionSource`]; this is what the TUI keeps of a service while it is in the roster.
+///
+/// Its logs as the log pane renders them are not part of it: only the logs on screen are kept,
+/// in a [`ServicePane`] or in [`crate::all_logs::AllLogs`].
 #[derive(Debug)]
 pub struct Service {
     pub snapshot: micromux::ServiceSnapshot,
-    pub cached_lines: std::collections::VecDeque<CachedLine>,
-    /// The log pane's text for this service.
-    ///
-    /// It describes the text as rendered, so it stays right while records read since then wait
-    /// in `cached_lines` for the next rebuild.
-    pub(crate) log: LogText,
-    pub text_dirty: bool,
-    pub logs_dirty: bool,
     /// The healthcheck pane's text for this service.
     pub(crate) health_pane: PaneText,
     pub healthcheck_dirty: bool,
@@ -26,13 +25,6 @@ pub struct Service {
     pub(crate) event_seqs: Vec<u64>,
     /// Whether the session recorded lifecycle events since `events_pane` was built.
     pub(crate) events_dirty: bool,
-    /// Highest log sequence read into `cached_lines`, including records the format filtered out.
-    pub log_cursor: u64,
-    /// Counts the changes to `cached_lines` other than appending lines and dropping the oldest,
-    /// so a view built from them can tell when it must be built again.
-    pub(crate) rewrites: u64,
-    /// The format `cached_lines` was rendered with; a different format requires a full rebuild.
-    pub cached_format: Option<LineFormat>,
     /// Level threshold picked in the viewer, taking precedence over the configured one.
     pub level_override: Option<crate::level::LevelOverride>,
     /// Timestamp visibility toggled in the viewer, taking precedence over the configured one.
@@ -84,18 +76,11 @@ impl Service {
     pub(crate) fn new(snapshot: micromux::ServiceSnapshot) -> Self {
         Self {
             snapshot,
-            cached_lines: std::collections::VecDeque::new(),
-            log: LogText::default(),
-            text_dirty: true,
-            logs_dirty: true,
             health_pane: PaneText::default(),
             healthcheck_dirty: true,
             events_pane: PaneText::default(),
             event_seqs: Vec::new(),
             events_dirty: true,
-            log_cursor: 0,
-            rewrites: 0,
-            cached_format: None,
             level_override: None,
             timestamps_override: None,
             filter_fields_override: None,
@@ -119,119 +104,6 @@ impl Service {
         let events = source.events(&self.snapshot.id);
         self.event_seqs = events.iter().map(|event| event.seq).collect();
         self.events_pane.set_text(crate::timeline::text(&events));
-    }
-
-    /// Drops the rendered lines when `format` differs from the one they were built with.
-    pub(crate) fn use_format(&mut self, format: &LineFormat) {
-        if self.cached_format.as_ref() == Some(format) {
-            return;
-        }
-        // A new format changes which records show and how, so render the retained log again.
-        self.cached_lines.clear();
-        self.rewrites += 1;
-        self.log_cursor = 0;
-        self.cached_format = Some(format.clone());
-        self.logs_dirty = true;
-    }
-
-    /// The sequence to read log records after.
-    ///
-    /// It re-reads the newest record seen, because the model replaces that record in place while
-    /// a terminal frame is still being drawn.
-    pub(crate) fn log_read_cursor(&self) -> u64 {
-        self.log_cursor.saturating_sub(1)
-    }
-
-    /// Brings `cached_lines` up to date with `source` under the format the settings in effect
-    /// pick, and returns whether they changed.
-    pub(crate) fn read_logs(&mut self, source: &crate::SessionSource, pretty_json: bool) -> bool {
-        let format = self.line_format(pretty_json);
-        self.use_format(&format);
-        if !self.logs_dirty {
-            return false;
-        }
-        let (first_retained, records) =
-            source.logs_since(&self.snapshot.id, self.log_read_cursor());
-        self.apply_log_records(first_retained, &records, &format);
-        true
-    }
-
-    /// Merges records read after [`Self::log_read_cursor`] into the rendered lines.
-    ///
-    /// `first_retained` is the model's oldest retained sequence, or `None` once the log is empty;
-    /// lines older than it are evicted.
-    pub(crate) fn apply_log_records(
-        &mut self,
-        first_retained: Option<u64>,
-        records: &[LogLine],
-        format: &LineFormat,
-    ) {
-        match first_retained {
-            None => {
-                if !self.cached_lines.is_empty() {
-                    self.cached_lines.clear();
-                    self.rewrites += 1;
-                }
-            }
-            Some(first) => {
-                while self
-                    .cached_lines
-                    .front()
-                    .is_some_and(|cached| cached.seq < first)
-                {
-                    self.cached_lines.pop_front();
-                }
-            }
-        }
-        for record in records {
-            self.log_cursor = self.log_cursor.max(record.seq);
-            let formatted = crate::json_log::format_record(record, format);
-            let replaces_last = self
-                .cached_lines
-                .back()
-                .is_some_and(|cached| cached.seq == record.seq);
-            match (formatted, replaces_last) {
-                // Each read takes the newest record again, which mostly comes back unchanged.
-                (Some(text), true) => {
-                    if let Some(cached) = self.cached_lines.back_mut()
-                        && cached.text != text
-                    {
-                        cached.text = text;
-                        self.rewrites += 1;
-                    }
-                }
-                (Some(text), false) => self.cached_lines.push_back(CachedLine {
-                    seq: record.seq,
-                    timestamp_unix_ms: record.timestamp_unix_ms,
-                    text,
-                }),
-                // The replacement now falls below the level threshold.
-                (None, true) => {
-                    self.cached_lines.pop_back();
-                    self.rewrites += 1;
-                }
-                (None, false) => {}
-            }
-        }
-        self.text_dirty = true;
-        self.logs_dirty = false;
-    }
-
-    /// Renders `cached_lines` into the pane's text and indexes its rows for `wrap` at
-    /// `wrap_width` columns, unless that is done already.
-    pub(crate) fn render_text(&mut self, wrap: bool, wrap_width: u16) {
-        if !self.text_dirty {
-            self.log.relayout(wrap, wrap_width);
-            return;
-        }
-        self.log.rebuild(
-            self.cached_lines
-                .iter()
-                .map(|cached| (RecordKey::of_seq(cached.seq), cached.text.as_str())),
-            wrap,
-            wrap_width,
-        );
-        self.text_dirty = false;
     }
 
     /// Whether structured records lead with their timestamp: the viewer's toggle, else the config.
@@ -269,11 +141,269 @@ impl Service {
     }
 }
 
+/// One service's log records as a log pane renders them, read from the session source.
+///
+/// Only the logs on screen keep one: the selected service's, or every service's while All Logs
+/// shows.
+#[derive(Debug, Clone)]
+pub struct ServiceLog {
+    pub lines: VecDeque<CachedLine>,
+    /// Whether the source may hold records not read yet.
+    pub dirty: bool,
+    /// Highest log sequence read into `lines`, including records the format filtered out.
+    cursor: u64,
+    /// The format `lines` were rendered with; a different format renders them anew.
+    format: Option<LineFormat>,
+    /// The oldest sequence whose line changed other than by being appended or dropped from the
+    /// front, since the text built from `lines` last took it: the newest line redrawn in place or
+    /// dropped by the level filter, or every line when the log was read anew.
+    pub changed_from: Option<u64>,
+    /// Whether the last read found none of the records read before still retained, such as after
+    /// a restart cleared the log, so what it read starts afresh.
+    pub restarted: bool,
+}
+
+impl Default for ServiceLog {
+    fn default() -> Self {
+        Self {
+            lines: VecDeque::new(),
+            dirty: true,
+            cursor: 0,
+            format: None,
+            changed_from: None,
+            restarted: false,
+        }
+    }
+}
+
+impl ServiceLog {
+    /// Records that the lines from `seq` on changed other than by being appended.
+    fn changed(&mut self, seq: u64) {
+        self.changed_from = Some(self.changed_from.map_or(seq, |from| from.min(seq)));
+    }
+
+    /// Drops the rendered lines when `format` differs from the one they were rendered with.
+    pub(crate) fn use_format(&mut self, format: &LineFormat) {
+        if self.format.as_ref() == Some(format) {
+            return;
+        }
+        // A new format changes which records show and how, so render the retained log again.
+        self.lines.clear();
+        self.changed(0);
+        self.cursor = 0;
+        self.format = Some(format.clone());
+        self.dirty = true;
+    }
+
+    /// The sequence to read log records after.
+    ///
+    /// It re-reads the newest record seen, because the model replaces that record in place while
+    /// a terminal frame is still being drawn.
+    pub(crate) fn read_cursor(&self) -> u64 {
+        self.cursor.saturating_sub(1)
+    }
+
+    /// Brings `lines` up to date with service `id`'s logs in `source`, rendered in `format`.
+    pub(crate) fn read(&mut self, source: &crate::SessionSource, id: &str, format: &LineFormat) {
+        self.use_format(format);
+        if !self.dirty {
+            return;
+        }
+        let (first_retained, records) = source.logs_since(id, self.read_cursor());
+        self.apply_records(first_retained, &records, format);
+    }
+
+    /// Merges records read after [`Self::read_cursor`] into the rendered lines.
+    ///
+    /// `first_retained` is the source's oldest retained sequence, or `None` once the log is empty;
+    /// lines older than it are evicted.
+    pub(crate) fn apply_records(
+        &mut self,
+        first_retained: Option<u64>,
+        records: &[LogLine],
+        format: &LineFormat,
+    ) {
+        match first_retained {
+            None => {
+                if !self.lines.is_empty() {
+                    self.lines.clear();
+                    self.changed(0);
+                }
+            }
+            Some(first) => {
+                self.restarted = self.cursor > 0 && first > self.cursor;
+                while self.lines.front().is_some_and(|cached| cached.seq < first) {
+                    self.lines.pop_front();
+                }
+            }
+        }
+        for record in records {
+            self.cursor = self.cursor.max(record.seq);
+            let formatted = crate::json_log::format_record(record, format);
+            let replaces_last = self
+                .lines
+                .back()
+                .is_some_and(|cached| cached.seq == record.seq);
+            match (formatted, replaces_last) {
+                // Each read takes the newest record again, which mostly comes back unchanged.
+                (Some(text), true) => {
+                    if let Some(cached) = self.lines.back_mut()
+                        && cached.text != text
+                    {
+                        cached.text = text;
+                        self.changed(record.seq);
+                    }
+                }
+                (Some(text), false) => self.lines.push_back(CachedLine {
+                    seq: record.seq,
+                    timestamp_unix_ms: record.timestamp_unix_ms,
+                    text,
+                }),
+                // The replacement now falls below the level threshold.
+                (None, true) => {
+                    self.lines.pop_back();
+                    self.changed(record.seq);
+                }
+                (None, false) => {}
+            }
+        }
+        self.dirty = false;
+    }
+}
+
+/// The selected service's logs as the log pane shows them.
+///
+/// It lasts while the service stays selected, so a service no longer on screen keeps no rendered
+/// lines.
+/// New lines are parsed and appended, and dropped ones cut out, rather than the text being built
+/// again.
+#[derive(Debug)]
+pub(crate) struct ServicePane {
+    /// The ID of the service shown.
+    pub id: String,
+    pub log: ServiceLog,
+    pub text: LogText,
+    /// The style the text's last record leaves set, which the next record starts in.
+    carry_end: Style,
+    /// The style the text's last record starts in, for when it is redrawn in place.
+    carry_before_last: Style,
+}
+
+impl ServicePane {
+    pub(crate) fn new(id: String) -> Self {
+        Self::with_log(id, ServiceLog::default())
+    }
+
+    /// The pane of service `id` over the lines `log` read already.
+    pub(crate) fn with_log(id: String, log: ServiceLog) -> Self {
+        Self {
+            id,
+            log,
+            text: LogText::default(),
+            carry_end: Style::default(),
+            carry_before_last: Style::default(),
+        }
+    }
+
+    /// Reads `service`'s new log records from `source` and brings the text up to date with them,
+    /// laid out for `wrap` at `wrap_width` columns.
+    pub(crate) fn update(
+        &mut self,
+        service: &Service,
+        source: &crate::SessionSource,
+        pretty_json: bool,
+        wrap: bool,
+        wrap_width: u16,
+    ) {
+        self.log
+            .read(source, &self.id, &service.line_format(pretty_json));
+        self.render(wrap, wrap_width);
+    }
+
+    /// Brings the text up to date with the lines the log read, laid out for `wrap` at
+    /// `wrap_width` columns.
+    fn render(&mut self, wrap: bool, wrap_width: u16) {
+        let changed_from = self.log.changed_from.take();
+        // A log that starts afresh keeps none of the text, so building it anew parses only the
+        // new lines, from the default style.
+        let restarted = std::mem::take(&mut self.log.restarted);
+        if !self.text.is_laid_out() || changed_from == Some(0) || restarted {
+            self.rebuild(wrap, wrap_width);
+            return;
+        }
+        self.text.relayout(wrap, wrap_width);
+        self.edit(changed_from);
+    }
+
+    /// Builds the text from every line, in the default style from the first one on.
+    fn rebuild(&mut self, wrap: bool, wrap_width: u16) {
+        let mut carry = Style::default();
+        let mut carry_before_last = carry;
+        let records = self.log.lines.iter().map(|cached| {
+            carry_before_last = carry;
+            let (lines, left_set) = parse_carried(&cached.text, carry);
+            carry = left_set;
+            (RecordKey::of_seq(cached.seq), lines)
+        });
+        self.text.rebuild_lines(records, wrap, wrap_width);
+        self.carry_end = carry;
+        self.carry_before_last = carry_before_last;
+    }
+
+    /// Cuts out the lines dropped from the log and those from `changed_from` on, and appends the
+    /// log's lines the text does not hold yet.
+    fn edit(&mut self, changed_from: Option<u64>) {
+        let first_kept = self.log.lines.front().map_or(u64::MAX, |cached| cached.seq);
+        let keep = |key: RecordKey| {
+            key.id.seq >= first_kept && changed_from.is_none_or(|from| key.id.seq < from)
+        };
+        let last_kept = self.text.last_record_where(keep).map(|key| key.id.seq);
+        // The newest record redrawn in place starts where the one it replaces did.
+        let mut carry = if changed_from.is_some() {
+            self.carry_before_last
+        } else {
+            self.carry_end
+        };
+        let mut carry_before_last = self.carry_before_last;
+        let records: Vec<(RecordKey, Vec<Line<'static>>)> = self
+            .log
+            .lines
+            .range(
+                last_kept.map_or(0, |last| {
+                    self.log.lines.partition_point(|cached| cached.seq <= last)
+                })..,
+            )
+            .map(|cached| {
+                carry_before_last = carry;
+                let (lines, left_set) = parse_carried(&cached.text, carry);
+                carry = left_set;
+                (RecordKey::of_seq(cached.seq), lines)
+            })
+            .collect();
+        // Records fail `keep` only at the front, dropped, or at the end, redrawn.
+        let cuts = [self.text.first_record(), self.text.last_record()]
+            .into_iter()
+            .flatten()
+            .any(|key| !keep(key));
+        if cuts {
+            self.text.edit_lines(keep, records);
+        } else if !records.is_empty() {
+            self.text.extend_lines(records);
+        } else {
+            return;
+        }
+        self.carry_end = carry;
+        self.carry_before_last = carry_before_last;
+    }
+}
+
 #[derive(Debug)]
 pub struct State {
     pub services: Vec<Service>,
     pub services_sidebar_width: u16,
     pub selected_service: usize,
+    /// The selected service's logs, while the log pane shows them.
+    pub(crate) pane: Option<ServicePane>,
     /// Every service's logs interleaved, while the log pane shows them instead of the selected
     /// service's.
     pub(crate) all_logs: Option<crate::all_logs::AllLogs>,
@@ -310,6 +440,7 @@ impl Default for State {
             services: Vec::new(),
             services_sidebar_width: crate::style::INITIAL_SIDEBAR_WIDTH,
             selected_service: 0,
+            pane: None,
             all_logs: None,
         }
     }
@@ -336,16 +467,62 @@ impl State {
 
     /// The logs the log pane shows: every service's while they are shown, else the selected
     /// service's, or `None` without a service to show.
+    /// Logs whose text was not laid out yet, such as the selected service's right after the
+    /// selection moved or All Logs right after they were turned on or off, are not shown until
+    /// the next frame or [`crate::App::prepare_shown_log`] builds them.
     pub(crate) fn shown_log(&self) -> Option<ShownLog<'_>> {
-        match &self.all_logs {
-            Some(all_logs) => Some(ShownLog {
+        if let Some(all_logs) = &self.all_logs {
+            return all_logs.log.is_laid_out().then_some(ShownLog {
                 service: None,
                 log: &all_logs.log,
-            }),
-            None => self.current_service().map(|service| ShownLog {
-                service: Some(service),
-                log: &service.log,
-            }),
+            });
+        }
+        let service = self.current_service()?;
+        let pane = self
+            .pane
+            .as_ref()
+            .filter(|pane| pane.id == service.snapshot.id && pane.text.is_laid_out())?;
+        Some(ShownLog {
+            service: Some(service),
+            log: &pane.text,
+        })
+    }
+
+    /// Shows every service's logs when `all` holds, else the selected service's, handing over
+    /// the lines the selected service's log already read either way.
+    pub(crate) fn show_all_logs(&mut self, all: bool) {
+        if all {
+            let mut all_logs = crate::all_logs::AllLogs::new();
+            if let Some(pane) = self.pane.take() {
+                all_logs.logs.insert(pane.id, pane.log);
+            }
+            self.all_logs = Some(all_logs);
+        } else if let Some(mut all_logs) = self.all_logs.take()
+            && let Some(service) = self.services.get(self.selected_service)
+        {
+            let id = service.snapshot.id.clone();
+            let log = all_logs.logs.remove(&id).unwrap_or_default();
+            self.pane = Some(ServicePane::with_log(id, log));
+        }
+    }
+
+    /// Notes that service `id` may have logged, for the logs on screen to read its new records.
+    pub(crate) fn mark_logs_dirty(&mut self, id: &str) {
+        if let Some(pane) = self.pane.as_mut().filter(|pane| pane.id == id) {
+            pane.log.dirty = true;
+        }
+        if let Some(all_logs) = &mut self.all_logs {
+            all_logs.mark_dirty(id);
+        }
+    }
+
+    /// Notes that every service may have logged.
+    pub(crate) fn mark_all_logs_dirty(&mut self) {
+        if let Some(pane) = &mut self.pane {
+            pane.log.dirty = true;
+        }
+        if let Some(all_logs) = &mut self.all_logs {
+            all_logs.mark_all_dirty();
         }
     }
 
@@ -358,22 +535,38 @@ impl State {
         wrap: bool,
         wrap_width: u16,
     ) {
-        match &mut self.all_logs {
-            Some(all_logs) => {
-                for service in &mut self.services {
-                    if service.read_logs(source, pretty_json) {
-                        all_logs.dirty = true;
-                    }
-                }
-                all_logs.render_text(&self.services, wrap, wrap_width);
-            }
-            None => {
-                if let Some(service) = self.services.get_mut(self.selected_service) {
-                    service.read_logs(source, pretty_json);
-                    service.render_text(wrap, wrap_width);
-                }
-            }
+        if let Some(all_logs) = &mut self.all_logs {
+            // The selected service's own pane is not on screen, so it keeps nothing.
+            self.pane = None;
+            all_logs.read(&self.services, source, pretty_json);
+            all_logs.render_text(&self.services, wrap, wrap_width);
+            return;
         }
+        if self.selected_pane().is_none() {
+            return;
+        }
+        if let (Some(service), Some(pane)) =
+            (self.services.get(self.selected_service), &mut self.pane)
+        {
+            pane.update(service, source, pretty_json, wrap, wrap_width);
+        }
+    }
+
+    /// The selected service's pane, made for it when the selection moved since, which drops the
+    /// pane of the service shown before; `None` without a service to select.
+    fn selected_pane(&mut self) -> Option<&mut ServicePane> {
+        let Some(service) = self.services.get(self.selected_service) else {
+            self.pane = None;
+            return None;
+        };
+        if self
+            .pane
+            .as_ref()
+            .is_none_or(|pane| pane.id != service.snapshot.id)
+        {
+            self.pane = Some(ServicePane::new(service.snapshot.id.clone()));
+        }
+        self.pane.as_mut()
     }
 
     /// Update the selection index.
@@ -418,23 +611,43 @@ impl State {
 }
 
 #[cfg(test)]
+impl ServiceLog {
+    /// Takes `lines` as read from the source in `format`, so the text built from them next shows
+    /// them.
+    pub(crate) fn read_lines(&mut self, format: LineFormat, lines: VecDeque<CachedLine>) {
+        self.cursor = lines.back().map_or(0, |cached| cached.seq);
+        self.lines = lines;
+        self.format = Some(format);
+        self.dirty = false;
+        self.changed(0);
+    }
+}
+
+#[cfg(test)]
+impl State {
+    /// The log on screen of the service at `index`, made for it when the screen has none yet:
+    /// its entry in All Logs while they show, else the selected service's pane.
+    pub(crate) fn shown_log_mut(&mut self, index: usize) -> Option<&mut ServiceLog> {
+        let id = self.services.get(index)?.snapshot.id.clone();
+        if self.all_logs.is_some() {
+            return self
+                .all_logs
+                .as_mut()
+                .map(|all_logs| all_logs.logs.entry(id).or_default());
+        }
+        if index != self.selected_service {
+            return None;
+        }
+        self.selected_pane().map(|pane| &mut pane.log)
+    }
+}
+
+#[cfg(test)]
 mod tests {
-    use super::{Service, State};
+    use super::{ServiceLog, ServicePane, State};
     use crate::json_log::LineFormat;
     use micromux::{LogLine, StructuredLogLevel};
     use similar_asserts::assert_eq;
-
-    fn service() -> Service {
-        Service::new(micromux::ServiceSnapshot::initial(
-            "svc".to_string(),
-            "svc".to_string(),
-            Vec::new(),
-            None,
-            micromux::RestartPolicy::Never,
-            Vec::new(),
-            None,
-        ))
-    }
 
     fn record(seq: u64, line: &str) -> LogLine {
         LogLine {
@@ -445,9 +658,8 @@ mod tests {
         }
     }
 
-    fn cached(service: &Service) -> Vec<(u64, &str)> {
-        service
-            .cached_lines
+    fn cached(log: &ServiceLog) -> Vec<(u64, &str)> {
+        log.lines
             .iter()
             .map(|cached| (cached.seq, cached.text.as_str()))
             .collect()
@@ -461,10 +673,10 @@ mod tests {
             min_level: Some(StructuredLogLevel::Info),
             hidden_fields: Vec::new(),
         };
-        let mut service = service();
-        service.use_format(&format);
+        let mut log = ServiceLog::default();
+        log.use_format(&format);
 
-        service.apply_log_records(
+        log.apply_records(
             Some(1),
             &[
                 record(1, r#"{"level":"info","msg":"kept"}"#),
@@ -474,20 +686,17 @@ mod tests {
         );
 
         // A hidden record still moves the cursor, so the next read does not start before it.
-        assert_eq!(
-            cached(&service),
-            vec![(1, r#"{"level":"info","msg":"kept"}"#)]
-        );
-        assert_eq!(service.log_read_cursor(), 1);
+        assert_eq!(cached(&log), vec![(1, r#"{"level":"info","msg":"kept"}"#)]);
+        assert_eq!(log.read_cursor(), 1);
 
         // The model replaced the newest record in place; the rewrite now passes the filter.
-        service.apply_log_records(
+        log.apply_records(
             Some(1),
             &[record(2, r#"{"level":"warn","msg":"now shown"}"#)],
             &format,
         );
         assert_eq!(
-            cached(&service),
+            cached(&log),
             vec![
                 (1, r#"{"level":"info","msg":"kept"}"#),
                 (2, r#"{"level":"warn","msg":"now shown"}"#),
@@ -495,15 +704,12 @@ mod tests {
         );
 
         // A later rewrite of that record that falls below the threshold removes it again.
-        service.apply_log_records(
+        log.apply_records(
             Some(1),
             &[record(2, r#"{"level":"trace","msg":"gone"}"#)],
             &format,
         );
-        assert_eq!(
-            cached(&service),
-            vec![(1, r#"{"level":"info","msg":"kept"}"#)]
-        );
+        assert_eq!(cached(&log), vec![(1, r#"{"level":"info","msg":"kept"}"#)]);
     }
 
     #[test]
@@ -514,23 +720,116 @@ mod tests {
             min_level: None,
             hidden_fields: Vec::new(),
         };
-        let mut service = service();
-        service.use_format(&all);
-        service.apply_log_records(Some(1), &[record(1, "line")], &all);
+        let mut log = ServiceLog::default();
+        log.use_format(&all);
+        log.apply_records(Some(1), &[record(1, "line")], &all);
 
         // Reusing the same format keeps the cache.
-        service.use_format(&all);
-        assert!(!service.logs_dirty);
-        assert_eq!(cached(&service), vec![(1, "line")]);
+        log.use_format(&all);
+        assert!(!log.dirty);
+        assert_eq!(cached(&log), vec![(1, "line")]);
 
         // Any change requests a full re-read.
-        service.use_format(&LineFormat {
+        log.use_format(&LineFormat {
             timestamps: true,
             ..all
         });
-        assert!(service.logs_dirty);
-        assert!(service.cached_lines.is_empty());
-        assert_eq!(service.log_read_cursor(), 0);
+        assert!(log.dirty);
+        assert!(log.lines.is_empty());
+        assert_eq!(log.read_cursor(), 0);
+    }
+
+    /// The foreground color of the first span of `pane`'s line `line`.
+    fn fg(pane: &ServicePane, line: usize) -> Option<ratatui::style::Color> {
+        pane.text
+            .text
+            .lines
+            .get(line)
+            .and_then(|line| line.spans.first())
+            .and_then(|span| span.style.fg)
+    }
+
+    /// `pane`'s lines as building its text anew from the lines its log holds draws them.
+    fn cold(pane: &ServicePane) -> Vec<ratatui::text::Line<'static>> {
+        let mut cold = ServicePane::with_log(pane.id.clone(), pane.log.clone());
+        cold.render(false, 80);
+        cold.text.text.lines
+    }
+
+    fn format() -> LineFormat {
+        LineFormat {
+            pretty_json: false,
+            timestamps: false,
+            min_level: None,
+            hidden_fields: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_pane_edited_line_by_line_draws_what_building_it_whole_draws() {
+        let format = format();
+        let mut pane = ServicePane::new("svc".to_string());
+        pane.log.use_format(&format);
+        // Red is set, carried, reset without printing, set again and redrawn in place.
+        let steps: [&[LogLine]; 4] = [
+            &[record(1, "\x1b[31mred"), record(2, "still red")],
+            &[record(3, "red too\x1b[0m"), record(4, "plain")],
+            &[record(5, "\x1b[32mgreen frame one")],
+            &[record(5, "green frame two"), record(6, "after the frame")],
+        ];
+        for (step, records) in steps.into_iter().enumerate() {
+            pane.log.apply_records(Some(1), records, &format);
+            pane.render(false, 80);
+            assert_eq!(pane.text.last_edit.is_some(), step > 0, "step {step}");
+            assert_eq!(pane.text.text.lines, cold(&pane), "step {step}");
+        }
+        assert_eq!(fg(&pane, 1), Some(ratatui::style::Color::Red));
+        // After the reset, lines draw in the terminal's own colors.
+        assert_eq!(fg(&pane, 3), Some(ratatui::style::Color::Reset));
+        assert_eq!(fg(&pane, 5), Some(ratatui::style::Color::Reset));
+        assert_eq!(pane.text.text.lines.len(), 6);
+    }
+
+    /// A live frame that grew until its predecessors were dropped still starts in the style they
+    /// left set.
+    #[test]
+    fn a_redrawn_frame_that_outlived_its_predecessors_keeps_their_style() {
+        let format = format();
+        let mut pane = ServicePane::new("svc".to_string());
+        pane.log.use_format(&format);
+        pane.log.apply_records(
+            Some(1),
+            &[record(1, "\x1b[31mred"), record(2, "frame one")],
+            &format,
+        );
+        pane.render(false, 80);
+
+        pane.log
+            .apply_records(Some(2), &[record(2, "frame two")], &format);
+        pane.render(false, 80);
+
+        assert_eq!(pane.text.text.lines.len(), 1);
+        assert_eq!(fg(&pane, 0), Some(ratatui::style::Color::Red));
+    }
+
+    #[test]
+    fn a_log_a_restart_cleared_starts_its_new_lines_in_the_default_style() {
+        let format = format();
+        let mut pane = ServicePane::new("svc".to_string());
+        pane.log.use_format(&format);
+        pane.log
+            .apply_records(Some(1), &[record(1, "\x1b[31mleft red")], &format);
+        pane.render(false, 80);
+
+        // The restart dropped every old line before the new process printed.
+        pane.log
+            .apply_records(Some(2), &[record(2, "plain")], &format);
+        pane.render(false, 80);
+
+        assert_eq!(
+            pane.text.text.lines,
+            vec![ratatui::text::Line::from("plain")]
+        );
     }
 
     #[test]

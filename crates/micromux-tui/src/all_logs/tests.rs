@@ -12,8 +12,9 @@ use ratatui::widgets::Widget as _;
 use similar_asserts::assert_eq;
 
 use super::{AllLogs, fit_name, tag};
+use crate::json_log::LineFormat;
 use crate::log_text::{RecordId, RecordKey, RecordLine};
-use crate::state::{CachedLine, Service};
+use crate::state::{CachedLine, Service, ServiceLog};
 use crate::{App, Effect, LocalSource, SessionSource, ViewOptions};
 
 const WIDTH: u16 = 120;
@@ -28,8 +29,8 @@ const SERVICES: &str = indoc! {r#"
         command: ["sleep", "30"]
 "#};
 
-fn service(id: &str, lines: &[(u64, u64, &str)]) -> Service {
-    let mut service = Service::new(micromux::ServiceSnapshot::initial(
+fn service(id: &str) -> Service {
+    Service::new(micromux::ServiceSnapshot::initial(
         id.to_string(),
         id.to_string(),
         Vec::new(),
@@ -37,9 +38,22 @@ fn service(id: &str, lines: &[(u64, u64, &str)]) -> Service {
         micromux::RestartPolicy::Never,
         Vec::new(),
         None,
-    ));
-    service.cached_lines = cached(lines);
-    service
+    ))
+}
+
+/// The format every service of these tests renders its log with.
+fn format() -> LineFormat {
+    service("any").line_format(false)
+}
+
+/// Gives service `id` in `all_logs` the rendered lines `(seq, timestamp_unix_ms, text)`, as if
+/// it had read them.
+fn logged(all_logs: &mut AllLogs, id: &str, lines: &[(u64, u64, &str)]) {
+    all_logs
+        .logs
+        .entry(id.to_string())
+        .or_default()
+        .read_lines(format(), cached(lines));
 }
 
 /// Cached lines from `(seq, timestamp_unix_ms, text)`.
@@ -129,18 +143,17 @@ fn set_lines(
     index: usize,
     lines: &[(u64, u64, impl AsRef<str>)],
 ) -> eyre::Result<()> {
-    let service = app
+    let format = app
         .state
         .services
-        .get_mut(index)
-        .ok_or_eyre("no such service")?;
+        .get(index)
+        .ok_or_eyre("no such service")?
+        .line_format(app.pretty_json_logs);
     // The frames so far read the model's log already, so these lines are not overwritten.
-    service.logs_dirty = false;
-    service.cached_lines = cached(lines);
-    service.text_dirty = true;
-    if let Some(all_logs) = &mut app.state.all_logs {
-        all_logs.dirty = true;
-    }
+    app.state
+        .shown_log_mut(index)
+        .ok_or_eyre("the service's log is not on screen")?
+        .read_lines(format, cached(lines));
     draw(app);
     Ok(())
 }
@@ -157,14 +170,17 @@ fn log_more(
         .iter()
         .map(|(seq, timestamp_unix_ms, text)| (*seq, *timestamp_unix_ms, text.as_str()))
         .collect::<Vec<_>>();
-    apply(
-        app.state
-            .services
-            .get_mut(index)
-            .ok_or_eyre("no such service")?,
-        first_retained,
-        &records,
-    );
+    let format = app
+        .state
+        .services
+        .get(index)
+        .ok_or_eyre("no such service")?
+        .line_format(app.pretty_json_logs);
+    let log = app
+        .state
+        .shown_log_mut(index)
+        .ok_or_eyre("the service's log is not on screen")?;
+    apply_to(log, &format, first_retained, &records);
     Ok(())
 }
 
@@ -288,21 +304,43 @@ fn current_match_service(app: &App) -> eyre::Result<u32> {
     Ok(record_line.record.id.service)
 }
 
-/// An [`AllLogs`] built from `services` in one go.
-fn built(services: &[Service]) -> AllLogs {
+/// An [`AllLogs`] of `services` built in one go from the logs `all_logs` read.
+fn rebuilt(all_logs: &AllLogs, services: &[Service]) -> AllLogs {
+    let mut whole = AllLogs::new();
+    whole.logs = all_logs.logs.clone();
+    whole.render_text(services, false, 80);
+    whole
+}
+
+/// Lines `(seq, timestamp_unix_ms, text)` of a service's log.
+type Lines<'a> = &'a [(u64, u64, &'a str)];
+
+/// An [`AllLogs`] of `services`, whose logs `(id, lines)` gives, built in one go.
+fn built(services: &[Service], logs: &[(&str, Lines<'_>)]) -> AllLogs {
     let mut all_logs = AllLogs::new();
+    for (id, lines) in logs {
+        logged(&mut all_logs, id, lines);
+    }
     all_logs.render_text(services, false, 80);
     all_logs
 }
 
-/// Gives `service` the further log `records` of `(seq, timestamp_unix_ms, line)`, read from a
-/// model that retains them from `first_retained` on, as reading the model does.
-fn apply(service: &mut Service, first_retained: u64, records: &[(u64, u64, &str)]) {
-    let format = service
-        .cached_format
-        .clone()
-        .unwrap_or_else(|| service.line_format(false));
-    service.use_format(&format);
+/// Gives service `id` in `all_logs` the further log `records` of
+/// `(seq, timestamp_unix_ms, line)`, read from a model that retains them from `first_retained`
+/// on, as reading the model does.
+fn apply(all_logs: &mut AllLogs, id: &str, first_retained: u64, records: &[(u64, u64, &str)]) {
+    let log = all_logs.logs.entry(id.to_string()).or_default();
+    apply_to(log, &format(), first_retained, records);
+}
+
+/// Reads `records` into `log` as [`apply`] does.
+fn apply_to(
+    log: &mut ServiceLog,
+    format: &LineFormat,
+    first_retained: u64,
+    records: &[(u64, u64, &str)],
+) {
+    log.use_format(format);
     let records = records
         .iter()
         .map(|&(seq, timestamp_unix_ms, line)| micromux::LogLine {
@@ -312,19 +350,20 @@ fn apply(service: &mut Service, first_retained: u64, records: &[(u64, u64, &str)
             line: line.to_string(),
         })
         .collect::<Vec<_>>();
-    service.apply_log_records(Some(first_retained), &records, &format);
+    log.apply_records(Some(first_retained), &records, format);
 }
 
 #[test]
 fn records_merge_by_capture_time_then_service_id_and_keep_each_services_order() {
     // The sidebar lists web first, but ties go by service ID, as follow_all_logs breaks them.
-    let services = [
-        service("web", &[(1, 100, "w1"), (2, 200, "w2"), (3, 300, "w3")]),
-        service("api", &[(1, 100, "a1"), (2, 300, "a2"), (3, 300, "a3")]),
+    let services = [service("web"), service("api")];
+    let logs: [(&str, &[_]); 2] = [
+        ("web", &[(1, 100, "w1"), (2, 200, "w2"), (3, 300, "w3")]),
+        ("api", &[(1, 100, "a1"), (2, 300, "a2"), (3, 300, "a3")]),
     ];
 
     assert_eq!(
-        lines(&built(&services)),
+        lines(&built(&services, &logs)),
         vec![
             "api │ a1",
             "web │ w1",
@@ -372,14 +411,15 @@ fn tags_pad_names_to_one_width_and_cut_long_ones_in_the_middle() {
 
 #[test]
 fn display_names_change_tags_without_changing_service_identity_or_merge_order() {
-    let mut services = [
-        service("api", &[(1, 100, "api line")]),
-        service("web", &[(1, 100, "web line")]),
+    let mut services = [service("api"), service("web")];
+    let logs: [(&str, &[_]); 2] = [
+        ("api", &[(1, 100, "api line")]),
+        ("web", &[(1, 100, "web line")]),
     ];
     let [api, web] = &mut services;
     api.snapshot.name = "Zulu (API)".to_string();
     web.snapshot.name = "Alpha".to_string();
-    let all_logs = built(&services);
+    let all_logs = built(&services, &logs);
 
     // Equal timestamps still sort by ID, and display-name widths determine the padding.
     assert_eq!(
@@ -393,7 +433,7 @@ fn display_names_change_tags_without_changing_service_identity_or_merge_order() 
     api.snapshot.name = "Worker".to_string();
     web.snapshot.name = "Worker".to_string();
     assert_eq!(
-        lines(&built(&services)),
+        lines(&built(&services, &logs)),
         ["Worker │ api line", "Worker │ web line"]
     );
 }
@@ -465,12 +505,13 @@ async fn status_rename_refreshes_retained_combined_log_tags() -> eyre::Result<()
 
 #[test]
 fn every_line_of_a_record_is_tagged_and_no_color_bleeds_into_the_next_record() {
-    let services = [
+    let services = [service("api"), service("worker")];
+    let logs: [(&str, &[_]); 2] = [
         // A live screen is one record of several lines, and this one leaves red set.
-        service("api", &[(1, 100, "first row\nsecond row\x1b[31m red")]),
-        service("worker", &[(1, 200, "plain")]),
+        ("api", &[(1, 100, "first row\nsecond row\x1b[31m red")]),
+        ("worker", &[(1, 200, "plain")]),
     ];
-    let all_logs = built(&services);
+    let all_logs = built(&services, &logs);
 
     // Every line carries its service's tag, padded to the longest name.
     assert_eq!(
@@ -494,22 +535,24 @@ fn every_line_of_a_record_is_tagged_and_no_color_bleeds_into_the_next_record() {
 
 #[test]
 fn a_live_screen_redrawn_in_place_stays_at_the_time_of_its_first_frame() {
-    let mut services = [service("api", &[]), service("web", &[])];
-    let [api, web] = &mut services;
-    apply(api, 1, &[(1, 100, "frame one")]);
-    apply(web, 1, &[(1, 200, "web line")]);
-    let mut all_logs = built(&services);
+    let services = [service("api"), service("web")];
+    let mut all_logs = AllLogs::new();
+    apply(&mut all_logs, "api", 1, &[(1, 100, "frame one")]);
+    apply(&mut all_logs, "web", 1, &[(1, 200, "web line")]);
+    all_logs.render_text(&services, false, 80);
 
     // The model replaces the screen's record in place with a later frame.
-    let [api, _] = &mut services;
-    apply(api, 1, &[(1, 300, "frame two")]);
+    apply(&mut all_logs, "api", 1, &[(1, 300, "frame two")]);
     all_logs.render_text(&services, false, 80);
 
     // The screen shows its new frame where its first one was, before the later web line.
     assert_eq!(lines(&all_logs), vec!["api │ frame two", "web │ web line"]);
-    let [api, _] = &services;
     assert_eq!(
-        api.cached_lines.front().map(|line| line.timestamp_unix_ms),
+        all_logs
+            .logs
+            .get("api")
+            .and_then(|log| log.lines.front())
+            .map(|line| line.timestamp_unix_ms),
         Some(100)
     );
 }
@@ -554,17 +597,17 @@ fn editing_builds_the_same_text_as_building_it_whole_wrapped_or_not() {
         },
     ];
     for wrap in [false, true] {
-        let mut services = [service("api", &[]), service("web", &[])];
+        let services = [service("api"), service("web")];
         let mut edited = AllLogs::new();
         for (step, logged) in steps.iter().enumerate() {
-            let [api, web] = &mut services;
-            apply(api, logged.api_first_retained, logged.api);
-            apply(web, 1, logged.web);
+            apply(&mut edited, "api", logged.api_first_retained, logged.api);
+            apply(&mut edited, "web", 1, logged.web);
             edited.render_text(&services, wrap, 12);
 
             // After the first build, each step edits the text.
             assert_eq!(edited.log.last_edit.is_some(), step > 0, "step {step}");
             let mut whole = AllLogs::new();
+            whole.logs = edited.logs.clone();
             whole.render_text(&services, wrap, 12);
             assert_eq!(lines(&edited), lines(&whole), "step {step}, wrap {wrap}");
             assert_eq!(
@@ -600,22 +643,20 @@ fn editing_builds_the_same_text_as_building_it_whole_wrapped_or_not() {
 
 #[test]
 fn a_replaced_record_or_a_new_line_out_of_order_builds_the_text_whole() {
-    let mut services = [service("api", &[]), service("web", &[])];
-    let [api, web] = &mut services;
-    apply(api, 1, &[(1, 100, "a1")]);
-    apply(web, 1, &[(1, 300, "w1")]);
-    let mut all_logs = built(&services);
+    let services = [service("api"), service("web")];
+    let mut all_logs = AllLogs::new();
+    apply(&mut all_logs, "api", 1, &[(1, 100, "a1")]);
+    apply(&mut all_logs, "web", 1, &[(1, 300, "w1")]);
+    all_logs.render_text(&services, false, 80);
 
     // A line captured before the last one in the text must go before it.
-    let [api, _] = &mut services;
-    apply(api, 1, &[(2, 200, "a2")]);
+    apply(&mut all_logs, "api", 1, &[(2, 200, "a2")]);
     all_logs.render_text(&services, false, 80);
     assert_eq!(all_logs.log.last_edit, None);
     assert_eq!(lines(&all_logs), vec!["api │ a1", "api │ a2", "web │ w1"]);
 
     // A record replaced in place changes the middle of the text.
-    let [api, _] = &mut services;
-    apply(api, 1, &[(2, 200, "a2 redrawn")]);
+    apply(&mut all_logs, "api", 1, &[(2, 200, "a2 redrawn")]);
     all_logs.render_text(&services, false, 80);
     assert_eq!(all_logs.log.last_edit, None);
     assert_eq!(
@@ -626,16 +667,18 @@ fn a_replaced_record_or_a_new_line_out_of_order_builds_the_text_whole() {
 
 #[test]
 fn a_busy_services_dropped_lines_leave_the_quiet_services_old_lines_in_place() {
-    let mut services = [service("api", &[]), service("web", &[])];
-    let [api, web] = &mut services;
+    let services = [service("api"), service("web")];
+    let mut all_logs = AllLogs::new();
     // api's model no longer has its first four records, while web keeps all of its.
     apply(
-        api,
+        &mut all_logs,
+        "api",
         5,
         &[(5, 300, "api oldest kept"), (6, 500, "api newer")],
     );
     apply(
-        web,
+        &mut all_logs,
+        "web",
         1,
         &[
             (1, 100, "web old"),
@@ -646,7 +689,7 @@ fn a_busy_services_dropped_lines_leave_the_quiet_services_old_lines_in_place() {
 
     // Nothing is hidden: web's old lines show although api's lines of that time are gone.
     assert_eq!(
-        lines(&built(&services)),
+        lines(&rebuilt(&all_logs, &services)),
         vec![
             "web │ web old",
             "web │ web older than api",
@@ -659,11 +702,11 @@ fn a_busy_services_dropped_lines_leave_the_quiet_services_old_lines_in_place() {
 
 #[test]
 fn a_record_is_found_by_its_service_and_sequence_however_the_roster_changes() {
-    let services = [
-        service("api", &[(1, 100, "a1")]),
-        service("web", &[(1, 100, "w1")]),
-    ];
-    let mut all_logs = built(&services);
+    let services = [service("api"), service("web")];
+    let mut all_logs = built(
+        &services,
+        &[("api", &[(1, 100, "a1")]), ("web", &[(1, 100, "w1")])],
+    );
     let web_line = RecordLine {
         record: RecordKey {
             id: RecordId { service: 1, seq: 1 },
@@ -674,11 +717,8 @@ fn a_record_is_found_by_its_service_and_sequence_however_the_roster_changes() {
     assert_eq!(all_logs.log.find_record_line(web_line), Ok(1));
 
     // A service that sorts first joins at the top of the sidebar.
-    let services = [
-        service("aaa", &[(1, 50, "x1")]),
-        service("api", &[(1, 100, "a1")]),
-        service("web", &[(1, 100, "w1")]),
-    ];
+    let services = [service("aaa"), service("api"), service("web")];
+    logged(&mut all_logs, "aaa", &[(1, 50, "x1")]);
     all_logs.dirty = true;
     all_logs.render_text(&services, false, 80);
 
@@ -745,6 +785,31 @@ async fn a_search_finds_and_walks_the_matches_of_every_service() -> eyre::Result
     Ok(())
 }
 
+/// A key pressed right after All Logs are turned off, before a frame is drawn, acts on the
+/// selected service's logs.
+#[tokio::test]
+async fn a_match_key_right_after_leaving_all_logs_walks_the_services_matches() -> eyre::Result<()> {
+    let mut app = all_logs_app()?;
+    set_lines(
+        &mut app,
+        0,
+        &[(1, 100, "api needle"), (2, 200, "api needle")],
+    )?;
+    set_lines(&mut app, 1, &[(1, 300, "web needle")])?;
+    search(&mut app, "needle");
+    draw(&mut app);
+
+    press(&mut app, KeyCode::Char('A'));
+    press(&mut app, KeyCode::Char('n'));
+
+    assert!(
+        screen(&draw(&mut app)).contains("/needle 2/2"),
+        "{}",
+        screen(&draw(&mut app))
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn the_view_stays_on_its_line_while_services_drop_old_lines() -> eyre::Result<()> {
     let mut app = all_logs_app()?;
@@ -796,7 +861,7 @@ async fn a_selection_and_a_scrolled_view_stay_while_a_service_joins() -> eyre::R
 
     // A service that sorts first joins at the top of the sidebar, as a reconciled config or a
     // dynamic service adds one, with lines among the others' though none inside the selection.
-    let mut joined = Service::new(micromux::ServiceSnapshot::initial(
+    let joined = Service::new(micromux::ServiceSnapshot::initial(
         "aaa".to_string(),
         "aaa".to_string(),
         Vec::new(),
@@ -805,10 +870,12 @@ async fn a_selection_and_a_scrolled_view_stay_while_a_service_joins() -> eyre::R
         Vec::new(),
         None,
     ));
-    joined.cached_format = Some(joined.line_format(app.pretty_json_logs));
-    joined.logs_dirty = false;
-    joined.cached_lines = cached(&numbered("aaa", 1..=40, 7));
+    let format = joined.line_format(app.pretty_json_logs);
     app.state.services.insert(0, joined);
+    app.state
+        .shown_log_mut(0)
+        .ok_or_eyre("all logs are hidden")?
+        .read_lines(format, cached(&numbered("aaa", 1..=40, 7)));
     if let Some(all_logs) = &mut app.state.all_logs {
         all_logs.dirty = true;
     }

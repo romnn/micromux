@@ -8,6 +8,9 @@
   error names the unknown arguments and lists the accepted ones.
 - **MCP log tools take an `exclude` regex that drops matching entries.** The `grep` description
   now names its Rust `regex` dialect, which has no look-around.
+- **The TUI keeps only the logs on screen and updates them line by line.** Switching services no
+  longer leaves each visited service's rendered logs in memory, and new lines no longer re-render
+  the whole pane.
 - **Linux release binaries use mimalloc, so long-running sessions keep far less memory.**
 - **Every micromux process runs four async worker threads instead of one per CPU.**
 

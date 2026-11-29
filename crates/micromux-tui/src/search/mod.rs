@@ -542,6 +542,7 @@ impl App {
     /// The view stops following the tail, so the match stays where it was put while new lines
     /// arrive.
     pub(crate) fn jump_to_match(&mut self, direction: Direction) {
+        self.prepare_shown_log();
         let viewport = usize::from(self.log_viewport_height()).max(1);
         let Some(shown) = self.state.shown_log() else {
             return;

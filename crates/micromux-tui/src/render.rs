@@ -2900,7 +2900,7 @@ impl App {
     ///
     /// A view off the tail stays on the rows it shows while new lines arrive and the oldest are
     /// dropped, which would otherwise shift the text up under it.
-    fn update_log_text(&mut self, area: Rect) {
+    pub(crate) fn update_log_text(&mut self, area: Rect) {
         let shown = self.state.shown_log();
         let top = shown
             .filter(|_| !self.log_view.follow_tail)

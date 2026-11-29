@@ -6,7 +6,10 @@
 
 use std::collections::HashMap;
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use ansi_to_tui::IntoText as _;
+use ratatui::style::Style;
 use ratatui::text::{Line, Span, Text};
 
 use crate::render::log_view::RenderedLineIndex;
@@ -108,42 +111,107 @@ pub(crate) struct LogText {
     pub line_index: RenderedLineIndex,
     /// The layout `line_index` describes, or `None` before the first build.
     layout: Option<RowLayout>,
-    /// Counts the changes to the text and its layout, so what was computed from them, such as
-    /// search matches and scroll anchors, can tell when it is stale.
+    /// Names the text's current state, changing with every change to the text or its layout, so
+    /// what was computed from it, such as search matches and scroll anchors, can tell when it is
+    /// stale.
+    /// No two texts share one, so neither does a pane built anew for the same logs.
     pub generation: u64,
     /// How the last change edited the text, or `None` when it rebuilt it whole.
     pub last_edit: Option<Edit>,
 }
 
 impl LogText {
-    /// Replaces the text with `records`, laid out for `wrap` at `width` columns.
-    ///
-    /// The records are parsed as one text, so a color carries from one line to the next as it
-    /// does in a terminal.
-    pub(crate) fn rebuild<'a>(
+    /// Replaces the text with `records`, each given as its parsed lines, laid out for `wrap` at
+    /// `width` columns.
+    pub(crate) fn rebuild_lines(
         &mut self,
-        records: impl IntoIterator<Item = (RecordKey, &'a str)> + Clone,
+        records: impl IntoIterator<Item = (RecordKey, Vec<Line<'static>>)>,
         wrap: bool,
         width: u16,
     ) {
-        let joined = records
-            .clone()
-            .into_iter()
-            .map(|(_, text)| text)
-            .collect::<Vec<_>>()
-            .join("\n");
-        self.text = parse_ansi(&joined);
+        self.text = Text::default();
         self.clear_records();
-        let mut next = 0;
-        for (key, text) in records {
-            self.push_record(key, next);
-            next += 1 + text.matches('\n').count();
-        }
-        // Joining drops the line of a blank last record, which keeps a line of its own.
-        if self.text.lines.len() < next {
-            self.text.lines.resize(next, Line::default());
-        }
+        self.append_lines(records);
         self.lay_out(wrap, width);
+    }
+
+    /// Cuts out the records `keep` rejects and appends `records`, each given as its parsed lines,
+    /// laying out only the new lines.
+    ///
+    /// The text must be laid out already; the change is recorded in [`Self::last_edit`].
+    pub(crate) fn edit_lines(
+        &mut self,
+        keep: impl Fn(RecordKey) -> bool,
+        records: impl IntoIterator<Item = (RecordKey, Vec<Line<'static>>)>,
+    ) {
+        if self.layout.is_none() {
+            return;
+        }
+        let removed_lines = self.cut_out(keep);
+        self.edit(removed_lines, records);
+    }
+
+    /// Appends `records`, each given as its parsed lines, laying out only the new lines.
+    ///
+    /// The text must be laid out already; the change is recorded in [`Self::last_edit`].
+    pub(crate) fn extend_lines(
+        &mut self,
+        records: impl IntoIterator<Item = (RecordKey, Vec<Line<'static>>)>,
+    ) {
+        self.edit(Vec::new(), records);
+    }
+
+    /// Appends `records` to the text the lines `removed_lines` were just cut out of, laying out
+    /// only the new lines, and records the change.
+    fn edit(
+        &mut self,
+        removed_lines: Vec<std::ops::Range<usize>>,
+        records: impl IntoIterator<Item = (RecordKey, Vec<Line<'static>>)>,
+    ) {
+        let Some(RowLayout { wrap, width }) = self.layout else {
+            return;
+        };
+        let first_new_line = self.text.lines.len();
+        self.append_lines(records);
+        self.line_index.extend(
+            self.text.lines.get(first_new_line..).unwrap_or_default(),
+            wrap,
+            width,
+        );
+        let from_generation = self.generation;
+        self.generation = next_generation();
+        self.last_edit = Some(Edit {
+            from_generation,
+            removed_lines,
+            first_new_line,
+        });
+    }
+
+    /// Whether the text was laid out, as building it does.
+    pub(crate) fn is_laid_out(&self) -> bool {
+        self.layout.is_some()
+    }
+
+    /// The key of the text's first record, if any.
+    pub(crate) fn first_record(&self) -> Option<RecordKey> {
+        self.record_starts.first().map(|start| start.key)
+    }
+
+    /// The key of the text's last record, if any.
+    pub(crate) fn last_record(&self) -> Option<RecordKey> {
+        self.record_starts.last().map(|start| start.key)
+    }
+
+    /// The key of the text's last record that `matches`, if any.
+    pub(crate) fn last_record_where(
+        &self,
+        matches: impl Fn(RecordKey) -> bool,
+    ) -> Option<RecordKey> {
+        self.record_starts
+            .iter()
+            .rev()
+            .map(|start| start.key)
+            .find(|key| matches(*key))
     }
 
     /// Replaces the text with `records`, each line led by its record's tag, laid out for `wrap`
@@ -157,10 +225,7 @@ impl LogText {
         wrap: bool,
         width: u16,
     ) {
-        self.text = Text::default();
-        self.clear_records();
-        self.append_tagged(records);
-        self.lay_out(wrap, width);
+        self.rebuild_lines(records.into_iter().map(tagged_lines), wrap, width);
     }
 
     /// Cuts out the records `keep` rejects and appends `records`, each line led by its record's
@@ -172,24 +237,17 @@ impl LogText {
         keep: impl Fn(RecordKey) -> bool,
         records: impl IntoIterator<Item = TaggedRecord<'a>>,
     ) {
-        let Some(RowLayout { wrap, width }) = self.layout else {
-            return;
-        };
-        let removed_lines = self.cut_out(keep);
-        let first_new_line = self.text.lines.len();
-        self.append_tagged(records);
-        self.line_index.extend(
-            self.text.lines.get(first_new_line..).unwrap_or_default(),
-            wrap,
-            width,
-        );
-        let from_generation = self.generation;
-        self.generation = self.generation.wrapping_add(1);
-        self.last_edit = Some(Edit {
-            from_generation,
-            removed_lines,
-            first_new_line,
-        });
+        self.edit_lines(keep, records.into_iter().map(tagged_lines));
+    }
+
+    /// Appends `records`, each line led by its record's tag, laying out only the new lines.
+    ///
+    /// The text must be laid out already; the change is recorded in [`Self::last_edit`].
+    pub(crate) fn extend_tagged<'a>(
+        &mut self,
+        records: impl IntoIterator<Item = TaggedRecord<'a>>,
+    ) {
+        self.extend_lines(records.into_iter().map(tagged_lines));
     }
 
     /// Cuts out the records `keep` rejects, with their lines and rows, and returns the lines cut
@@ -272,24 +330,21 @@ impl LogText {
         });
     }
 
-    fn append_tagged<'a>(&mut self, records: impl IntoIterator<Item = TaggedRecord<'a>>) {
-        for TaggedRecord { key, text, tag } in records {
+    fn append_lines(&mut self, records: impl IntoIterator<Item = (RecordKey, Vec<Line<'static>>)>) {
+        for (key, mut lines) in records {
             self.push_record(key, self.text.lines.len());
-            let mut lines = parse_ansi(text).lines;
+            // A blank record still takes a line.
             if lines.is_empty() {
                 lines.push(Line::default());
             }
-            for mut line in lines {
-                line.spans.splice(0..0, tag.iter().cloned());
-                self.text.lines.push(line);
-            }
+            self.text.lines.extend(lines);
         }
     }
 
     fn lay_out(&mut self, wrap: bool, width: u16) {
         self.line_index.rebuild(&self.text, wrap, width);
         self.layout = Some(RowLayout { wrap, width });
-        self.generation = self.generation.wrapping_add(1);
+        self.generation = next_generation();
         self.last_edit = None;
     }
 
@@ -326,7 +381,17 @@ impl LogText {
             self.record_starts.get(index)
         });
         if let Some(start) = found {
-            return Ok(start.first_line + key.line);
+            // A live screen redrawn in place may now have fewer lines than when the key was taken.
+            let end = self
+                .record_starts
+                .get(
+                    self.record_starts
+                        .partition_point(|other| other.ordinal <= start.ordinal),
+                )
+                .map_or(self.text.lines.len(), |next| next.first_line);
+            return Ok(
+                (start.first_line + key.line).min(end.saturating_sub(1).max(start.first_line))
+            );
         }
         // Records are ordered by capture time; a single service's pane, which leaves that at
         // zero, by sequence.
@@ -400,6 +465,55 @@ impl<'a> RemovedLines<'a> {
     }
 }
 
+/// A text generation no other text had.
+fn next_generation() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// `record`'s lines, each led by its tag.
+///
+/// Each record is parsed on its own, so a color one record leaves set never bleeds into the
+/// next, which may come from another service.
+fn tagged_lines(record: TaggedRecord<'_>) -> (RecordKey, Vec<Line<'static>>) {
+    let TaggedRecord { key, text, tag } = record;
+    let mut lines = parse_ansi(text).lines;
+    if lines.is_empty() {
+        lines.push(Line::default());
+    }
+    for line in &mut lines {
+        line.spans.splice(0..0, tag.iter().cloned());
+    }
+    (key, lines)
+}
+
+/// The lines of a record of one service, drawn in the style `carry` the record before it left
+/// set, as a terminal would, and the style this record leaves set for the next one.
+///
+/// The parser starts from the default style and patches each escape sequence it reads onto the
+/// style before, so a record parsed on its own and patched onto `carry` gets the styles it would
+/// get parsed after its predecessors.
+/// The style it leaves set is read from a probe character on a line of its own after it, which
+/// also catches escape sequences that change the style without printing anything.
+pub(crate) fn parse_carried(text: &str, carry: Style) -> (Vec<Line<'static>>, Style) {
+    let mut lines = parse_ansi(&format!("{text}\n{CARRY_PROBE}")).lines;
+    // The probe's line is the last, drawn in the style the text left set.
+    let probe = lines
+        .pop()
+        .and_then(|line| line.spans.first().map(|span| span.style))
+        .unwrap_or_default();
+    let left_set = carry.patch(probe);
+    for line in &mut lines {
+        for span in &mut line.spans {
+            span.style = carry.patch(span.style);
+        }
+    }
+    (lines, left_set)
+}
+
+/// The character [`parse_carried`] reads the style a record leaves set from.
+const CARRY_PROBE: &str = "x";
+
 /// `text` with its ANSI colors parsed, or stripped of them when it cannot be parsed.
 fn parse_ansi(text: &str) -> Text<'static> {
     text.into_text().unwrap_or_else(|err| {
@@ -410,4 +524,75 @@ fn parse_ansi(text: &str) -> Text<'static> {
         );
         strip_ansi_escapes::strip_str(text).into()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use ratatui::style::{Color, Style};
+    use ratatui::text::Line;
+    use similar_asserts::assert_eq;
+
+    use super::{LogText, RecordKey, RecordLine, parse_carried};
+
+    #[test]
+    fn a_record_starts_in_the_style_the_one_before_left_set() {
+        let (_, left_set) = parse_carried("\x1b[31mred", Style::default());
+        assert_eq!(left_set.fg, Some(Color::Red));
+
+        let (lines, left_set) = parse_carried("carried\x1b[0m", left_set);
+        assert_eq!(
+            lines
+                .first()
+                .and_then(|line| line.spans.first())
+                .and_then(|span| span.style.fg),
+            Some(Color::Red)
+        );
+        // A reset that prints nothing still ends the color for the next record.
+        assert_eq!(left_set.fg, Some(Color::Reset));
+        let (lines, _) = parse_carried("", Style::default());
+        assert_eq!(lines, vec![Line::default()]);
+    }
+
+    /// Records parsed one after another draw what parsing them as one text draws, as a terminal
+    /// would.
+    #[test]
+    fn records_parsed_in_turn_draw_what_parsing_them_joined_draws() {
+        let records = [
+            "\x1b[1;31mbold red",
+            "still bold red",
+            "\x1b[22mred\x1b[0m",
+            "plain\x1b[44m",
+            "on blue\nsecond row\x1b[0m",
+            "",
+            "end",
+        ];
+        let mut carry = Style::default();
+        let mut lines = Vec::new();
+        for record in records {
+            let (record_lines, left_set) = parse_carried(record, carry);
+            lines.extend(record_lines);
+            carry = left_set;
+        }
+        assert_eq!(lines, super::parse_ansi(&records.join("\n")).lines);
+    }
+
+    #[test]
+    fn a_line_beyond_its_records_end_is_found_on_its_last_line() {
+        let mut text = LogText::default();
+        text.rebuild_lines(
+            [
+                (RecordKey::of_seq(1), vec![Line::from("one line")]),
+                (RecordKey::of_seq(2), vec![Line::from("next record")]),
+            ],
+            false,
+            80,
+        );
+
+        // A key taken while record 1 drew three lines stays on record 1.
+        let key = RecordLine {
+            record: RecordKey::of_seq(1),
+            line: 2,
+        };
+        assert_eq!(text.find_record_line(key), Ok(0));
+    }
 }
