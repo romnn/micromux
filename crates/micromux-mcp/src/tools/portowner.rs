@@ -119,10 +119,10 @@ fn lsof_path() -> Option<&'static str> {
 
 #[cfg(target_os = "macos")]
 pub(crate) fn listening_owner(port: u16) -> Option<PortOwner> {
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
     use std::time::{Duration, Instant};
 
-    let mut child = Command::new(lsof_path()?)
+    let mut child = micromux::child_process::command(lsof_path()?)
         .args(["-nP", &format!("-iTCP:{port}"), "-sTCP:LISTEN", "-Fpc"])
         .stdin(Stdio::null())
         .stderr(Stdio::null())

@@ -251,7 +251,7 @@ fn keyboard() -> Keyboard {
 /// modifyOtherKeys is asked for nowhere else. Every program started from a pane inherits `TMUX`,
 /// a terminal window included, so tmux must name micromux's own terminal as the pane's.
 fn tmux_reports_keys_as_csi_u() -> bool {
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
     use std::time::{Duration, Instant};
 
     /// How long tmux may take to answer before micromux starts without it.
@@ -266,7 +266,7 @@ fn tmux_reports_keys_as_csi_u() -> bool {
     let Some(own_tty) = crate::platform::own_tty() else {
         return false;
     };
-    let Ok(mut child) = Command::new("tmux")
+    let Ok(mut child) = micromux::child_process::command("tmux")
         .arg("display-message")
         .arg("-p")
         .arg("-t")

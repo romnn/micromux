@@ -147,7 +147,8 @@ impl ProxyLauncher {
     }
 
     fn launch(&self, preference: PortPreference) -> std::io::Result<tokio::process::Child> {
-        let mut command = tokio::process::Command::new(&self.program);
+        let mut command =
+            tokio::process::Command::from(micromux::child_process::command(&self.program));
         command
             .args(&self.args)
             .arg("--port")

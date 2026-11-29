@@ -4,6 +4,9 @@
 
 - **A PTY service's child no longer allocates between fork and exec, where mimalloc could hang
   it.** A program that fails to exec now fails the start instead of reading as started.
+- **Child processes no longer inherit file descriptors micromux holds without close-on-exec.**
+  The `mark-fds-on-every-spawn` cargo feature also keeps them out of the containment shim itself,
+  at the cost of a fork per health check and cleanup.
 - **`follow_logs` and `follow_all_logs` page through a long backlog instead of failing with
   `LimitExceeded`.**
 - **MCP tools reject arguments they do not declare instead of silently ignoring them.** The

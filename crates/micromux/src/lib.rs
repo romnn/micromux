@@ -19,6 +19,7 @@
 //! # Ok(()) }
 //! ```
 
+pub mod child_process;
 mod cleanup;
 mod config;
 pub mod containment;

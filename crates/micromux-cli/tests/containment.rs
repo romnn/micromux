@@ -238,6 +238,52 @@ fn shim_reports_the_command_status() -> eyre::Result<()> {
     Ok(())
 }
 
+/// Neither a shim's command nor a cleanup-only shim's cleanup inherits an fd that the supervisor
+/// holds without close-on-exec, since the shim marks the fds it inherited before it starts them.
+#[test]
+fn shim_commands_do_not_inherit_fds_the_supervisor_leaked() -> eyre::Result<()> {
+    use std::os::fd::AsRawFd as _;
+
+    // An fd without close-on-exec at 200, which the plain launches below pass to the shim, as
+    // the supervisor's own launch does.
+    let leaked = rustix::io::fcntl_dupfd_cloexec(std::fs::File::open("/dev/null")?, 200)?;
+    rustix::io::fcntl_setfd(&leaked, rustix::io::FdFlags::empty())?;
+    let script = format!(
+        "test -e /dev/fd/{} && echo leaked || echo clean",
+        leaked.as_raw_fd()
+    );
+
+    // A service's or probe's command
+    let output = shim(std::process::id(), &["sh", "-c", &script]).output()?;
+    eyre::ensure!(output.status.success(), "{output:?}");
+    assert_eq!(String::from_utf8(output.stdout)?, "clean\n");
+
+    // A cleanup, which writes to its log
+    let directory = tempfile::tempdir()?;
+    let log = directory.path().join("cleanup.log");
+    let status = Command::new(MICROMUX)
+        .args([
+            "__shim",
+            "--cleanup-only",
+            "--stop-signal",
+            "TERM",
+            "--cleanup-timeout-ms",
+            "10000",
+            "--cleanup-log",
+        ])
+        .arg(&log)
+        .env("MICROMUX_SHIM_ARG_0", "sh")
+        .env("MICROMUX_SHIM_ARG_1", "-c")
+        .env("MICROMUX_SHIM_ARG_2", &script)
+        // A closed stdin starts the cleanup at once.
+        .stdin(Stdio::null())
+        .status()?;
+    eyre::ensure!(status.success(), "{status:?}");
+    let logged = std::fs::read_to_string(&log)?;
+    assert_eq!(logged.lines().next(), Some("clean"), "{logged}");
+    Ok(())
+}
+
 /// A supervisor that dies during a graceful stop leaves the stop to the shim without signaling
 /// again, since a second interrupt often means "abort the cleanup".
 #[test]

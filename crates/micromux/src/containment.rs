@@ -24,6 +24,10 @@
 //! command.
 //! When the command exits on its own, the shim exits with the same status.
 //!
+//! The shim first marks every fd from 3 up that it inherited close-on-exec, so its commands get
+//! only their stdio, whatever the supervisor leaked into it.
+//! That lets the supervisor launch a probe's or a cleanup's shim without a fork hook.
+//!
 //! A service with a `cleanup` command also hands that command to its shim, which runs it once
 //! it has stopped the service's processes after the supervisor died.
 //! While the supervisor lives, the supervisor runs every cleanup through a second, cleanup-only
@@ -123,6 +127,29 @@ pub(crate) struct Wrapped {
     pub(crate) program: PathBuf,
     pub(crate) args: Vec<OsString>,
     pub(crate) env: Vec<(String, OsString)>,
+}
+
+impl Wrapped {
+    /// Returns the command that starts the shim with its argv; the caller adds the environment,
+    /// then [`Self::env`].
+    ///
+    /// The shim marks the fds it inherited close-on-exec itself, so by default this launch needs no
+    /// fork hook, and std starts the shim with `posix_spawn`.
+    /// A leaked fd then lives in the shim until it starts its command, though never in the command.
+    ///
+    /// The `mark-fds-on-every-spawn` feature launches the shim through
+    /// [`crate::child_process::command`] instead, so no leaked fd reaches even the shim.
+    /// That costs a fork per contained spawn, which takes about 6 ms in a supervisor holding
+    /// 150 MiB, against well under 1 ms for `posix_spawn`.
+    pub(crate) fn command(&self) -> std::process::Command {
+        let mut command = if cfg!(feature = "mark-fds-on-every-spawn") {
+            crate::child_process::command(&self.program)
+        } else {
+            std::process::Command::new(&self.program)
+        };
+        command.args(&self.args);
+        command
+    }
 }
 
 /// How to run `program` with `args` under the shim, or `None` when containment is off.
@@ -331,6 +358,13 @@ fn stop_signal_name(signal: crate::spec::StopSignal) -> &'static str {
 #[cfg(unix)]
 #[must_use]
 pub fn run_shim(args: impl Iterator<Item = OsString>) -> i32 {
+    // The supervisor launches the shim without marking its fds, so the shim marks every fd from 3
+    // up it inherited before it opens any of its own, and its commands keep only their stdio.
+    // A shim that cannot mark them still runs its command, as a leaked fd harms less than a
+    // service that never starts or a cleanup that never runs.
+    if let Err(err) = crate::child_process::mark_inherited_fds_cloexec() {
+        eprintln!("micromux shim: cannot mark inherited fds close-on-exec: {err}");
+    }
     match Invocation::parse(args, std::env::vars_os()) {
         Ok(Invocation::Supervise(args)) => shim::run(&args),
         Ok(Invocation::CleanupOnly(args)) => shim::run_cleanup_only(&args),
