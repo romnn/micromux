@@ -40,23 +40,23 @@ pub(super) fn spawn(
         .stdin(Stdio::from(tty.try_clone()?))
         .stdout(Stdio::from(tty.try_clone()?))
         .stderr(Stdio::from(tty));
-    // Read before the fork, since `sysconf` is not async-signal-safe.
-    let open_max = open_fd_limit();
+    // Found before the fork, where reading a directory may allocate.
+    let fd_end = fd_sweep_end();
     #[expect(
         unsafe_code,
         reason = "`lead_session` makes only async-signal-safe calls and allocates nothing, as \
                   code between fork and exec must"
     )]
     unsafe {
-        command.pre_exec(move || lead_session(open_max));
+        command.pre_exec(move || lead_session(fd_end));
     }
     command.spawn()
 }
 
 /// The child's side of [`spawn`], between `fork` and `exec`.
-fn lead_session(open_max: libc::c_int) -> io::Result<()> {
-    // A service starts with default signal handling and no blocked signals, whatever the
-    // supervisor set up for itself.
+fn lead_session(fd_end: libc::c_int) -> io::Result<()> {
+    // The signals the supervisor handles itself are back to their defaults in the service, and
+    // none is blocked.
     for signal in [
         libc::SIGCHLD,
         libc::SIGHUP,
@@ -83,18 +83,19 @@ fn lead_session(open_max: libc::c_int) -> io::Result<()> {
     // The service leads its own session with the PTY, its stdin, as the controlling terminal, so
     // job control and window size changes reach it, and the session can be signalled as a group.
     rustix::process::setsid()?;
-    rustix::process::ioctl_tiocsctty(io::stdin())?;
+    // Fd 0 as such, since `io::stdin()` sets up a buffer on first use.
+    rustix::process::ioctl_tiocsctty(rustix::stdio::stdin())?;
 
-    mark_inherited_fds_cloexec(open_max);
+    mark_inherited_fds_cloexec(fd_end);
     Ok(())
 }
 
-/// Marks every fd from 3 up close-on-exec, so descriptors the supervisor inherited without the
-/// flag do not leak into the service.
+/// Marks every fd from 3 up to `fd_end` close-on-exec, so descriptors the supervisor inherited
+/// without the flag do not leak into the service.
 ///
 /// Marking rather than closing keeps the pipe through which std reports a failed `exec`, which is
 /// close-on-exec already.
-fn mark_inherited_fds_cloexec(open_max: libc::c_int) {
+fn mark_inherited_fds_cloexec(fd_end: libc::c_int) {
     #[cfg(target_os = "linux")]
     {
         #[expect(
@@ -115,7 +116,7 @@ fn mark_inherited_fds_cloexec(open_max: libc::c_int) {
         }
     }
     // Kernels without `close_range`, and other Unixes, take one call per possible fd.
-    for fd in 3..open_max {
+    for fd in 3..fd_end {
         #[expect(
             unsafe_code,
             reason = "`fcntl` on an fd that is not open fails with `EBADF` and changes nothing"
@@ -126,13 +127,32 @@ fn mark_inherited_fds_cloexec(open_max: libc::c_int) {
     }
 }
 
-/// The number of fds the process may have open, which bounds the fds there are to mark.
-fn open_fd_limit() -> libc::c_int {
-    let limit = nix::unistd::sysconf(nix::unistd::SysconfVar::OPEN_MAX)
-        .ok()
-        .flatten()
-        .unwrap_or(1024);
-    libc::c_int::try_from(limit).unwrap_or(libc::c_int::MAX)
+/// One past the highest fd the supervisor has open, which bounds the fds there are to mark.
+///
+/// The fd limit is no bound, as fds opened before it was lowered stay open above it.
+/// Fds opened after this count are close-on-exec, as std and the libraries open them.
+fn fd_sweep_end() -> libc::c_int {
+    let highest = std::fs::read_dir("/dev/fd").ok().and_then(|entries| {
+        entries
+            .filter_map(|entry| {
+                entry
+                    .ok()?
+                    .file_name()
+                    .to_str()?
+                    .parse::<libc::c_int>()
+                    .ok()
+            })
+            .max()
+    });
+    match highest {
+        Some(fd) => fd.saturating_add(1),
+        // Without a list of open fds, the fd limit is the best bound there is.
+        None => nix::unistd::sysconf(nix::unistd::SysconfVar::OPEN_MAX)
+            .ok()
+            .flatten()
+            .and_then(|limit| libc::c_int::try_from(limit).ok())
+            .unwrap_or(libc::c_int::MAX),
+    }
 }
 
 #[cfg(test)]
@@ -145,24 +165,37 @@ mod tests {
 
     use super::spawn;
 
-    /// The child leads its own session on the PTY, and an fd the supervisor leaked without
-    /// close-on-exec does not reach it.
+    /// The child leads its own session with the PTY as its controlling terminal, and an fd the
+    /// supervisor leaked without close-on-exec does not reach it.
     #[test]
     fn the_child_leads_its_session_on_the_pty_without_leaked_fds() -> eyre::Result<()> {
         let pair = portable_pty::native_pty_system()
             .openpty(portable_pty::PtySize::default())
             .map_err(|err| eyre::eyre!(err))?;
-        let slave = pair.master.tty_name().ok_or_eyre("the pty has no slave path")?;
+        let slave = pair
+            .master
+            .tty_name()
+            .ok_or_eyre("the pty has no slave path")?;
         let mut reader = pair
             .master
             .try_clone_reader()
             .map_err(|err| eyre::eyre!(err))?;
 
-        // An fd without close-on-exec, as a supervisor might inherit one from its own parent.
-        let leaked = rustix::io::dup(std::io::stdin())?;
+        // An fd without close-on-exec, as a supervisor might inherit one from its own parent,
+        // above an fd limit lowered after it was opened.
+        let leaked = rustix::io::fcntl_dupfd_cloexec(std::fs::File::open("/dev/null")?, 200)?;
         rustix::io::fcntl_setfd(&leaked, rustix::io::FdFlags::empty())?;
+        let limit = rustix::process::getrlimit(rustix::process::Resource::Nofile);
+        rustix::process::setrlimit(
+            rustix::process::Resource::Nofile,
+            rustix::process::Rlimit {
+                current: Some(64),
+                ..limit
+            },
+        )?;
+        // `/dev/tty` opens only in a process with a controlling terminal.
         let script = format!(
-            "test -t 0 && test \"$(ps -o sid= -p $$ | tr -d ' ')\" = \"$$\" && echo leader; \
+            "(exec 9</dev/tty) && echo controlling; \
              test -e /dev/fd/{} && echo leaked || echo clean",
             leaked.as_raw_fd()
         );
@@ -177,12 +210,11 @@ mod tests {
         drop(pair.slave);
         drop(pair.master);
         let mut output = String::new();
-        // The read ends with an error once the PTY closes, after the child's output.
-        let _ = reader.read_to_string(&mut output);
+        reader.read_to_string(&mut output)?;
 
         assert!(status.success(), "{output}");
         let lines = output.lines().map(str::trim).collect::<Vec<_>>();
-        assert_eq!(lines, ["leader", "clean"]);
+        assert_eq!(lines, ["controlling", "clean"]);
         Ok(())
     }
 
@@ -192,7 +224,10 @@ mod tests {
         let pair = portable_pty::native_pty_system()
             .openpty(portable_pty::PtySize::default())
             .map_err(|err| eyre::eyre!(err))?;
-        let slave = pair.master.tty_name().ok_or_eyre("the pty has no slave path")?;
+        let slave = pair
+            .master
+            .tty_name()
+            .ok_or_eyre("the pty has no slave path")?;
 
         let spawned = spawn(
             &slave,

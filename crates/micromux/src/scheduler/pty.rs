@@ -2,7 +2,7 @@ use super::{LogUpdateKind, OutputStream, ProcessEvent, RunId, ServiceID, input::
 use crate::{health_check, model::RunSink, service::Service};
 use parking_lot::Mutex;
 use std::collections::HashMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::{self, Read, Write};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -2720,12 +2720,20 @@ pub(super) fn start_service_with_pty_size(
     .map_err(|err| Error::operation("failed to spawn in pty", err))?;
     let (program, args, carriers) = match wrapped {
         Some(wrapped) => (wrapped.program, wrapped.args, wrapped.env),
-        None => (program, args.iter().map(OsString::from).collect(), Vec::new()),
+        None => (
+            program,
+            args.iter().map(OsString::from).collect(),
+            Vec::new(),
+        ),
     };
     let env = env_vars
         .iter()
-        .map(|(name, value)| (OsString::from(name), OsString::from(value)))
-        .chain(carriers.into_iter().map(|(name, value)| (OsString::from(name), value)));
+        .map(|(name, value)| (OsStr::new(name), OsStr::new(value)))
+        .chain(
+            carriers
+                .iter()
+                .map(|(name, value)| (OsStr::new(name), value.as_os_str())),
+        );
 
     #[cfg(unix)]
     let child: Box<dyn portable_pty::Child + Send + Sync> = {
@@ -2733,8 +2741,14 @@ pub(super) fn start_service_with_pty_size(
             Error::operation("failed to spawn in pty", "the pty has no slave device path")
         })?;
         Box::new(
-            spawn::spawn(&slave, program.as_os_str(), args, working_dir.as_path(), env)
-                .map_err(|err| Error::operation("failed to spawn in pty", err))?,
+            spawn::spawn(
+                &slave,
+                program.as_os_str(),
+                args,
+                working_dir.as_path(),
+                env,
+            )
+            .map_err(|err| Error::operation("failed to spawn in pty", err))?,
         )
     };
     #[cfg(not(unix))]
