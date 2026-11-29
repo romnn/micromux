@@ -31,11 +31,13 @@ use rmcp::{
     ErrorData, RoleServer, ServerHandler, ServiceExt,
     handler::server::{
         router::tool::ToolRouter,
+        tool::ToolCallContext,
         wrapper::{Json, Parameters},
     },
     model::{
-        CacheScope, Implementation, ListToolsResult, PaginatedRequestParams, ProtocolVersion,
-        ServerCapabilities, ServerConfig,
+        CacheScope, CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock,
+        Implementation, JsonObject, ListToolsResult, PaginatedRequestParams, ProtocolVersion,
+        ServerCapabilities, ServerConfig, Tool,
     },
     service::{MaybeSendFuture, RequestContext},
     tool, tool_handler, tool_router,
@@ -3498,7 +3500,13 @@ impl ServerHandler for McpServer {
         _request: Option<PaginatedRequestParams>,
         context: RequestContext<RoleServer>,
     ) -> impl Future<Output = Result<ListToolsResult, ErrorData>> + MaybeSendFuture + '_ {
-        let result = ListToolsResult::with_all_items(self.tool_router.list_all());
+        let tools = self
+            .tool_router
+            .list_all()
+            .into_iter()
+            .map(closed_schema)
+            .collect();
+        let result = ListToolsResult::with_all_items(tools);
         // Emit the same cache hints as `#[tool_handler]`; only protocol 2026-07-28 and later
         // define them.
         let supports_cache_hints = context
@@ -3510,6 +3518,23 @@ impl ServerHandler for McpServer {
             result
         };
         std::future::ready(Ok(result))
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        if let Some(message) = self
+            .tool_router
+            .get(&request.name)
+            .and_then(|tool| unknown_arguments(tool, request.arguments.as_ref()))
+        {
+            return Ok(CallToolResult::error(vec![ContentBlock::text(message)]).into());
+        }
+        self.tool_router
+            .call(ToolCallContext::new(self, request, context))
+            .await
     }
 
     fn get_info(&self) -> ServerConfig {
@@ -3527,6 +3552,50 @@ impl ServerHandler for McpServer {
         info.instructions = Some(instructions);
         info
     }
+}
+
+/// Says in the listed schema what [`unknown_arguments`] enforces, so a client that validates
+/// arguments against it rejects an unknown one before sending it.
+fn closed_schema(mut tool: Tool) -> Tool {
+    std::sync::Arc::make_mut(&mut tool.input_schema).insert(
+        "additionalProperties".to_string(),
+        serde_json::Value::Bool(false),
+    );
+    tool
+}
+
+/// The error for arguments that `tool`'s input schema does not declare, if any.
+///
+/// Deserializing a tool's arguments drops unknown fields, so without this check a misspelled
+/// filter, such as `regex` for `grep`, would silently run the tool without it.
+fn unknown_arguments(tool: &Tool, arguments: Option<&JsonObject>) -> Option<String> {
+    let declared = tool
+        .input_schema
+        .get("properties")
+        .and_then(serde_json::Value::as_object);
+    let unknown = arguments?
+        .keys()
+        .filter(|name| !declared.is_some_and(|declared| declared.contains_key(*name)))
+        .map(|name| format!("`{name}`"))
+        .collect::<Vec<_>>();
+    if unknown.is_empty() {
+        return None;
+    }
+    let accepted = declared
+        .map(|declared| {
+            declared
+                .keys()
+                .map(|name| format!("`{name}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .filter(|accepted| !accepted.is_empty())
+        .unwrap_or_else(|| "none".to_string());
+    Some(format!(
+        "`{}` does not accept the argument(s) {}; it accepts: {accepted}",
+        tool.name,
+        unknown.join(", ")
+    ))
 }
 
 /// Compile an optional `grep` pattern, mapping a bad regex to an invalid-params error.
@@ -3816,7 +3885,7 @@ mod tests {
         RestartAndWaitResult, SessionMutationResult, SessionRef, StartDynamicAndWaitResult,
         StopSessionResult, WaitForExitResult, WaitForExitStatus, WaitResult,
         best_effort_mutation_cursor, compile_grep, matching_service, parse_since_text,
-        session_has_service, session_selector,
+        session_has_service, session_selector, unknown_arguments,
     };
     use crate::select::ToolError;
     use crate::tools::health::health_attempt_matches_snapshot;
@@ -4349,6 +4418,50 @@ services:
         }
         assert!(scanned > 1, "found no MCP sources to scan");
         Ok(())
+    }
+
+    #[test]
+    fn unknown_arguments_are_named_with_the_accepted_ones() -> eyre::Result<()> {
+        let server = McpServer::new();
+        let get_logs = server
+            .tool_router
+            .get("get_logs")
+            .ok_or_else(|| eyre::eyre!("missing get_logs tool"))?;
+        let arguments = |value: serde_json::Value| value.as_object().cloned();
+
+        let declared = arguments(serde_json::json!({ "service": "api", "grep": "x", "tail": 5 }));
+        assert_eq!(unknown_arguments(get_logs, declared.as_ref()), None);
+        assert_eq!(unknown_arguments(get_logs, None), None);
+
+        let misspelled = arguments(serde_json::json!({ "service": "api", "regex": "x" }));
+        let message = unknown_arguments(get_logs, misspelled.as_ref())
+            .ok_or_else(|| eyre::eyre!("`regex` was accepted"))?;
+        assert!(message.contains("`regex`"), "{message}");
+        assert!(message.contains("`grep`"), "{message}");
+
+        let list_sessions = server
+            .tool_router
+            .get("list_sessions")
+            .ok_or_else(|| eyre::eyre!("missing list_sessions tool"))?;
+        let any = arguments(serde_json::json!({ "session": "a" }));
+        assert!(unknown_arguments(list_sessions, any.as_ref()).is_some());
+        Ok(())
+    }
+
+    /// The unknown-argument check compares against each schema's top-level `properties`, so a
+    /// tool whose schema had none would reject every argument.
+    #[test]
+    fn every_tool_schema_lists_its_arguments() {
+        let server = McpServer::new();
+        for tool in server.tool_router.list_all() {
+            assert!(
+                tool.input_schema
+                    .get("properties")
+                    .is_some_and(serde_json::Value::is_object),
+                "{} has no top-level properties",
+                tool.name
+            );
+        }
     }
 
     #[test]
