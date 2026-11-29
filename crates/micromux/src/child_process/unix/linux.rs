@@ -102,7 +102,7 @@ fn mark_listed_fds_cloexec() -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::os::fd::AsRawFd as _;
+    use std::os::fd::IntoRawFd as _;
 
     use color_eyre::eyre::{self, OptionExt as _};
     use nix::libc;
@@ -127,8 +127,8 @@ mod tests {
     #[cfg(target_env = "gnu")]
     #[test]
     fn closing_the_listed_fds_keeps_only_stdio_open() -> eyre::Result<()> {
-        let leaked = super::super::tests::leaked_fd()?;
-        let leaked = leaked.as_raw_fd();
+        // Ownership is given up, so nothing in the forked child owns the fd its close takes.
+        let leaked = super::super::tests::leaked_fd()?.into_raw_fd();
 
         #[expect(
             unsafe_code,

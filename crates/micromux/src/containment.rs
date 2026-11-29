@@ -356,6 +356,9 @@ fn stop_signal_name(signal: crate::spec::StopSignal) -> &'static str {
 ///
 /// The caller must be the process's dedicated shim entry: no other thread runs, and nothing in
 /// the process, `args` included, owns an fd from 3 up.
+/// Code a dynamic loader runs before `main` is outside that guarantee: a library a service's
+/// environment preloads, through `LD_PRELOAD` for example, may own an fd the shim closes.
+/// The static musl release runs no such code.
 #[cfg(unix)]
 #[must_use]
 #[expect(
