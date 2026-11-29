@@ -54,23 +54,29 @@ fn app(yaml: &str) -> eyre::Result<App> {
 
 /// Gives the selected service `lines` as its log, as if it had printed them.
 fn set_logs(app: &mut App, lines: impl IntoIterator<Item = String>) -> eyre::Result<()> {
-    let service = app
+    let format = app
         .state
-        .current_service_mut()
+        .current_service()
+        .ok_or_else(|| eyre::eyre!("no service is selected"))?
+        .line_format(app.pretty_json_logs);
+    let log = app
+        .state
+        .shown_log_mut(app.state.selected_service)
         .ok_or_else(|| eyre::eyre!("no service is selected"))?;
     // The first frame read the model's log already, so these lines are not overwritten.
-    service.logs_dirty = false;
-    service.cached_lines = lines
-        .into_iter()
-        .enumerate()
-        // Sequence numbers start at 1, apart from the line indices.
-        .map(|(index, text)| CachedLine {
-            seq: u64::try_from(index).unwrap_or(u64::MAX) + 1,
-            timestamp_unix_ms: 0,
-            text,
-        })
-        .collect();
-    service.text_dirty = true;
+    log.read_lines(
+        format,
+        lines
+            .into_iter()
+            .enumerate()
+            // Sequence numbers start at 1, apart from the line indices.
+            .map(|(index, text)| CachedLine {
+                seq: u64::try_from(index).unwrap_or(u64::MAX) + 1,
+                timestamp_unix_ms: 0,
+                text,
+            })
+            .collect(),
+    );
     draw(app);
     Ok(())
 }
@@ -607,17 +613,16 @@ async fn a_selection_stays_on_its_text_while_a_full_log_drops_its_oldest_lines()
     // The log reaches its cap: five new lines arrive and the five oldest go.
     let service = app
         .state
-        .current_service_mut()
+        .shown_log_mut(app.state.selected_service)
         .ok_or_else(|| eyre::eyre!("no service is selected"))?;
     for seq in 21..26u64 {
-        service.cached_lines.pop_front();
-        service.cached_lines.push_back(CachedLine {
+        service.lines.pop_front();
+        service.lines.push_back(CachedLine {
             seq,
             timestamp_unix_ms: 0,
             text: format!("line {seq} of the log"),
         });
     }
-    service.text_dirty = true;
     let frame = draw(&mut app);
 
     // The highlight moved up with its line, and copying it again still gives that line's text.
@@ -758,19 +763,15 @@ async fn a_blank_last_line_keeps_the_selection_on_its_text() -> eyre::Result<()>
     for text in ["next", ""] {
         let service = app
             .state
-            .current_service_mut()
+            .shown_log_mut(app.state.selected_service)
             .ok_or_else(|| eyre::eyre!("no service is selected"))?;
-        let seq = service
-            .cached_lines
-            .back()
-            .map_or(1, |cached| cached.seq + 1);
-        service.cached_lines.pop_front();
-        service.cached_lines.push_back(CachedLine {
+        let seq = service.lines.back().map_or(1, |cached| cached.seq + 1);
+        service.lines.pop_front();
+        service.lines.push_back(CachedLine {
             seq,
             timestamp_unix_ms: 0,
             text: text.to_string(),
         });
-        service.text_dirty = true;
         draw(&mut app);
         assert_eq!(
             app.selected_text().as_deref(),
@@ -852,19 +853,15 @@ async fn a_selection_stays_on_its_text_next_to_a_screen_snapshot_record() -> eyr
     // The log drops its oldest record, the snapshot, and gains a line.
     let service = app
         .state
-        .current_service_mut()
+        .shown_log_mut(app.state.selected_service)
         .ok_or_else(|| eyre::eyre!("no service is selected"))?;
-    let seq = service
-        .cached_lines
-        .back()
-        .map_or(1, |cached| cached.seq + 1);
-    service.cached_lines.pop_front();
-    service.cached_lines.push_back(CachedLine {
+    let seq = service.lines.back().map_or(1, |cached| cached.seq + 1);
+    service.lines.pop_front();
+    service.lines.push_back(CachedLine {
         seq,
         timestamp_unix_ms: 0,
         text: "next".to_string(),
     });
-    service.text_dirty = true;
     draw(&mut app);
     assert_eq!(app.selected_text().as_deref(), Some("line 5"));
     Ok(())
@@ -992,19 +989,15 @@ async fn a_selection_holds_while_its_text_moves_and_copies_later() -> eyre::Resu
     for round in 0..5u64 {
         let service = app
             .state
-            .current_service_mut()
+            .shown_log_mut(app.state.selected_service)
             .ok_or_else(|| eyre::eyre!("no service is selected"))?;
-        let seq = service
-            .cached_lines
-            .back()
-            .map_or(1, |cached| cached.seq + 1);
-        service.cached_lines.pop_front();
-        service.cached_lines.push_back(CachedLine {
+        let seq = service.lines.back().map_or(1, |cached| cached.seq + 1);
+        service.lines.pop_front();
+        service.lines.push_back(CachedLine {
             seq,
             timestamp_unix_ms: 0,
             text: format!("arrived in round {round}"),
         });
-        service.text_dirty = true;
         draw(&mut app);
     }
     let logs = find(&draw(&mut app), "Logs")?;

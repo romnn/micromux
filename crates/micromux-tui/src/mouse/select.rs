@@ -485,17 +485,23 @@ impl App {
             Ok(line) => (line, true),
             Err(line) => (line, false),
         };
-        let first_row = self
-            .pane_text(pane)
-            .map_or(Some(line), |(_, index)| index.line_start(line));
+        let index = self.pane_text(pane).map(|(_, index)| index);
+        let first_row = index.map_or(Some(line), |index| index.line_start(line));
         match first_row {
-            Some(first_row) if kept => (
-                TextPos {
-                    row: first_row + anchor.row_in_line,
-                    col: anchor.col,
-                },
-                true,
-            ),
+            Some(first_row) if kept => {
+                // A line redrawn in place may now wrap onto fewer rows than it did.
+                let last_row = index.map_or(usize::MAX, |index| {
+                    let next_row = index.line_start(line + 1).unwrap_or(index.total_lines());
+                    next_row.saturating_sub(1).max(first_row)
+                });
+                (
+                    TextPos {
+                        row: (first_row + anchor.row_in_line).min(last_row),
+                        col: anchor.col,
+                    },
+                    true,
+                )
+            }
             // The line was dropped, so the selection starts or ends where the next one does.
             Some(first_row) => (
                 TextPos {

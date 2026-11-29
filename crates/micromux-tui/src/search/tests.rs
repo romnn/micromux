@@ -82,21 +82,27 @@ fn set_records(
     app: &mut App,
     records: impl IntoIterator<Item = (u64, String)>,
 ) -> eyre::Result<()> {
-    let service = app
+    let format = app
         .state
-        .current_service_mut()
+        .current_service()
+        .ok_or_else(|| eyre::eyre!("no service is selected"))?
+        .line_format(app.pretty_json_logs);
+    let log = app
+        .state
+        .shown_log_mut(app.state.selected_service)
         .ok_or_else(|| eyre::eyre!("no service is selected"))?;
     // The first frame read the model's log already, so these lines are not overwritten.
-    service.logs_dirty = false;
-    service.cached_lines = records
-        .into_iter()
-        .map(|(seq, text)| CachedLine {
-            seq,
-            timestamp_unix_ms: 0,
-            text,
-        })
-        .collect();
-    service.text_dirty = true;
+    log.read_lines(
+        format,
+        records
+            .into_iter()
+            .map(|(seq, text)| CachedLine {
+                seq,
+                timestamp_unix_ms: 0,
+                text,
+            })
+            .collect(),
+    );
     draw(app);
     Ok(())
 }
@@ -660,8 +666,8 @@ async fn a_match_deep_in_a_wrapped_line_is_scrolled_into_view() -> eyre::Result<
     let viewport = app.log_viewport_height();
     let line_rows = app
         .state
-        .current_service()
-        .map(|service| service.log.line_index.total_lines())
+        .shown_log()
+        .map(|shown| shown.log.line_index.total_lines())
         .unwrap_or_default()
         - 38;
     assert!(

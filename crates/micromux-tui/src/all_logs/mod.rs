@@ -11,22 +11,22 @@
 //! The pane draws what each service's own pane would: every service's level threshold,
 //! timestamps and hidden fields apply to its lines here too.
 //!
-//! The text is merged from the lines each service keeps for its own pane, so memory stays within
-//! the services' own retention.
+//! The text is merged from each service's log as its own pane would render it, which the view
+//! keeps while it shows, so memory stays within the services' own retention.
 //! A busy service drops its oldest lines sooner than a quiet one, so far back its lines may be
 //! missing among the others'.
 //!
 //! While services only log new lines and drop their oldest, the text is edited, dropped lines
 //! cut out wherever they are and new ones appended, rather than built again.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use ratatui::style::{Color, Stylize as _};
 use ratatui::text::Span;
 
 use crate::cells::{Keep, str_cells, take_cells};
 use crate::log_text::{LogText, RecordId, RecordKey, TaggedRecord};
-use crate::state::{CachedLine, Service};
+use crate::state::{CachedLine, Service, ServiceLog};
 
 /// Widest service name a tag shows in full; a longer one is cut short, so the tags leave the
 /// log text room.
@@ -47,11 +47,14 @@ const TAG_COLORS: [Color; 8] = [
     Color::LightBlue,
 ];
 
-/// The log pane's text of every service's logs, built from the services' own lines.
+/// The log pane's text of every service's logs, built from each service's rendered lines.
 #[derive(Debug)]
 pub(crate) struct AllLogs {
     pub log: LogText,
-    /// Whether the roster changed since the text was built, which builds it again.
+    /// Each service's rendered lines, by service ID.
+    pub(crate) logs: HashMap<String, ServiceLog>,
+    /// Whether the roster changed, or a service's lines changed other than by logging and
+    /// dropping lines, since the text was built, which builds it again.
     pub dirty: bool,
     /// The number of each service ID, which stays with the service while the roster changes.
     numbers: HashMap<String, u32>,
@@ -70,8 +73,6 @@ pub(crate) struct AllLogs {
 /// What the text holds of one service's lines.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct MergedService {
-    /// The service's [`Service::rewrites`] when its lines were merged.
-    rewrites: u64,
     /// The oldest sequence the service still kept, or `None` while it kept none.
     oldest_seq: Option<u64>,
     /// The newest sequence merged.
@@ -84,6 +85,7 @@ impl AllLogs {
     pub(crate) fn new() -> Self {
         Self {
             log: LogText::default(),
+            logs: HashMap::new(),
             dirty: true,
             numbers: HashMap::new(),
             names: Vec::new(),
@@ -91,6 +93,39 @@ impl AllLogs {
             merged: HashMap::new(),
             last: None,
             ordered: false,
+        }
+    }
+
+    /// Reads the new log records of `services` from `source`, each rendered as its own pane
+    /// would, and forgets the logs of services no longer among them.
+    pub(crate) fn read(
+        &mut self,
+        services: &[Service],
+        source: &crate::SessionSource,
+        pretty_json: bool,
+    ) {
+        self.logs
+            .retain(|id, _| services.iter().any(|service| service.snapshot.id == *id));
+        for service in services {
+            let id = &service.snapshot.id;
+            let log = self.logs.entry(id.clone()).or_default();
+            log.read(source, id, &service.line_format(pretty_json));
+            // A line redrawn in place or a new format changes text already merged.
+            self.dirty |= log.changed_from.take().is_some();
+        }
+    }
+
+    /// Notes that service `id` may have logged.
+    pub(crate) fn mark_dirty(&mut self, id: &str) {
+        if let Some(log) = self.logs.get_mut(id) {
+            log.dirty = true;
+        }
+    }
+
+    /// Notes that every service may have logged.
+    pub(crate) fn mark_all_dirty(&mut self) {
+        for log in self.logs.values_mut() {
+            log.dirty = true;
         }
     }
 
@@ -138,7 +173,7 @@ impl AllLogs {
             .zip(numbers)
             .map(|(service, number)| (*number, tag(&service.snapshot.name, *number, name_width)))
             .collect();
-        let records = merge(sources(services, numbers, |_| 0)).collect::<Vec<_>>();
+        let records = merge(sources(&self.logs, services, numbers, |_| 0)).collect::<Vec<_>>();
         self.ordered = records.windows(2).all(|pair| match pair {
             [before, after] => order(names, before.key) < order(names, after.key),
             _ => true,
@@ -153,7 +188,7 @@ impl AllLogs {
         self.merged = services
             .iter()
             .zip(numbers)
-            .map(|(service, number)| (*number, merged_service(service)))
+            .map(|(service, number)| (*number, merged_service(lines(&self.logs, service))))
             .collect();
     }
 
@@ -167,18 +202,18 @@ impl AllLogs {
             return false;
         }
         let mut before = HashMap::new();
-        for (service, number) in services.iter().zip(numbers) {
+        for number in numbers {
             match self.merged.get(number) {
-                Some(merged) if merged.rewrites == service.rewrites => {
+                Some(merged) => {
                     before.insert(*number, *merged);
                 }
-                _ => return false,
+                None => return false,
             }
         }
         let names = &self.names;
 
         // The lines each service logged since, which must be later than what it logged before.
-        let new = merge(sources(services, numbers, |number| {
+        let new = merge(sources(&self.logs, services, numbers, |number| {
             before.get(&number).map_or(0, |merged| merged.read_to_seq)
         }))
         .collect::<Vec<_>>();
@@ -204,7 +239,12 @@ impl AllLogs {
         let oldest = services
             .iter()
             .zip(numbers)
-            .map(|(service, number)| (*number, service.cached_lines.front().map(|line| line.seq)))
+            .map(|(service, number)| {
+                (
+                    *number,
+                    lines(&self.logs, service).front().map(|line| line.seq),
+                )
+            })
             .collect::<HashMap<_, _>>();
         let mut dropped_any = false;
         for (number, merged) in &before {
@@ -234,18 +274,24 @@ impl AllLogs {
         self.merged = services
             .iter()
             .zip(numbers)
-            .map(|(service, number)| (*number, merged_service(service)))
+            .map(|(service, number)| (*number, merged_service(lines(&self.logs, service))))
             .collect();
         true
     }
 }
 
-/// What the text holds of `service` once all its lines are merged.
-fn merged_service(service: &Service) -> MergedService {
-    let newest = service.cached_lines.back();
+/// The rendered lines of `service` in `logs`, empty before they were read.
+fn lines<'a>(logs: &'a HashMap<String, ServiceLog>, service: &Service) -> &'a VecDeque<CachedLine> {
+    static EMPTY: VecDeque<CachedLine> = VecDeque::new();
+    logs.get(&service.snapshot.id)
+        .map_or(&EMPTY, |log| &log.lines)
+}
+
+/// What the text holds of a service with `lines` once they are all merged.
+fn merged_service(lines: &VecDeque<CachedLine>) -> MergedService {
+    let newest = lines.back();
     MergedService {
-        rewrites: service.rewrites,
-        oldest_seq: service.cached_lines.front().map(|line| line.seq),
+        oldest_seq: lines.front().map(|line| line.seq),
         read_to_seq: newest.map_or(0, |line| line.seq),
         last_ms: newest.map_or(0, |line| line.timestamp_unix_ms),
     }
@@ -346,6 +392,7 @@ impl Source<'_> {
 /// The lines of `services`, numbered `numbers`, after the sequence `after` gives for each
 /// number.
 fn sources<'a>(
+    logs: &'a HashMap<String, ServiceLog>,
     services: &'a [Service],
     numbers: &[u32],
     after: impl Fn(u32) -> u64,
@@ -355,13 +402,12 @@ fn sources<'a>(
         .zip(numbers)
         .map(|(service, number)| {
             let after = after(*number);
-            let first = service
-                .cached_lines
-                .partition_point(|line| line.seq <= after);
+            let lines = lines(logs, service);
+            let first = lines.partition_point(|line| line.seq <= after);
             Source {
                 number: *number,
                 name: &service.snapshot.id,
-                lines: service.cached_lines.range(first..).peekable(),
+                lines: lines.range(first..).peekable(),
             }
         })
         .collect()

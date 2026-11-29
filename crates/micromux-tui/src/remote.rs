@@ -1013,13 +1013,17 @@ async fn request_log_page<C: RequestConnection>(
 }
 
 fn append_log_page(entry: &mut MirrorEntry, lines: Vec<LogLine>) {
-    for line in lines {
+    for mut line in lines {
         if entry
             .logs
             .back()
             .is_some_and(|current| current.seq == line.seq)
         {
-            entry.logs.pop_back();
+            // A live screen redrawn in place stays at the time of its first frame, even from a
+            // session too old to keep that time itself.
+            if let Some(first_frame) = entry.logs.pop_back() {
+                line.timestamp_unix_ms = first_frame.timestamp_unix_ms;
+            }
             entry.logs.push_back(line);
         } else if line.seq > entry.next_log_seq {
             entry.logs.push_back(line);
@@ -1554,6 +1558,30 @@ mod tests {
             events: Timeline::default(),
             clear_logs_after_generation: None,
         }
+    }
+
+    /// A frame redrawn in place keeps the time of the first one, which a session too old to keep
+    /// it sends anew with every frame.
+    #[test]
+    fn a_redrawn_frame_keeps_the_mirrored_time_of_its_first_frame() {
+        let mut entry = entry_with_log(1, "frame one");
+        let first = entry.logs.front().map(|line| line.timestamp_unix_ms);
+
+        append_log_page(
+            &mut entry,
+            vec![LogLine {
+                timestamp_unix_ms: first.unwrap_or_default() + 1_000,
+                ..line(1, "frame two")
+            }],
+        );
+
+        let lines = entry.logs.iter().collect::<Vec<_>>();
+        assert_eq!(lines.len(), 1);
+        assert_eq!(
+            lines.first().map(|line| line.line.as_str()),
+            Some("frame two")
+        );
+        assert_eq!(lines.first().map(|line| line.timestamp_unix_ms), first);
     }
 
     /// A sweep reads every resource the services name and drops the reads of resources they no

@@ -84,10 +84,13 @@ impl MemoryLogBuffer {
         self.push(line);
     }
 
-    pub(super) fn replace_last(&mut self, line: LogLine) {
+    /// Replaces the newest record with `line`, a later frame of the same live screen, which keeps
+    /// the time of the first frame so it stays where it started among every service's logs.
+    pub(super) fn replace_last(&mut self, mut line: LogLine) {
         if self.entries.back().is_some_and(|last| last.seq == line.seq) {
             if let Some(old) = self.entries.pop_back() {
                 self.current_bytes = self.current_bytes.saturating_sub(old.line.len());
+                line.timestamp_unix_ms = old.timestamp_unix_ms;
             }
             self.push(line);
         }
@@ -144,6 +147,31 @@ mod tests {
             timestamp_unix_ms: 0,
             line: line.to_string(),
         }
+    }
+
+    #[test]
+    fn replace_last_keeps_the_first_frames_capture_time() {
+        let mut buffer = MemoryLogBuffer::new(MemoryLogRetention {
+            max_lines: LogLimit::Unbounded,
+            max_bytes: LogLimit::Unbounded,
+        });
+        buffer.append(LogLine {
+            timestamp_unix_ms: 10,
+            ..log_line(1, "frame one")
+        });
+
+        buffer.replace_last(LogLine {
+            timestamp_unix_ms: 20,
+            ..log_line(1, "frame two")
+        });
+
+        let lines = buffer.lines(None);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines.first().map(|line| line.timestamp_unix_ms), Some(10));
+        assert_eq!(
+            lines.first().map(|line| line.line.as_str()),
+            Some("frame two")
+        );
     }
 
     #[test]
