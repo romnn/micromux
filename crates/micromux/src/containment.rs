@@ -526,12 +526,14 @@ mod shim {
     use std::fs::File;
     use std::io::{IsTerminal as _, Read as _, Write as _};
     use std::os::fd::{AsFd as _, BorrowedFd};
+    use std::os::unix::net::UnixStream;
     use std::process::Stdio;
-    use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
     use nix::sys::signal::Signal;
     use rustix::process::{Pid, WaitOptions, WaitStatus};
+    use signal_hook::iterator::backend::SignalDelivery;
+    use signal_hook::iterator::exfiltrator::WithOrigin;
 
     use super::{
         CLEANUP_POLL_INTERVAL, Cleanup, CleanupOnlyArgs, EXIT_CANNOT_RUN, POLL_INTERVAL,
@@ -553,6 +555,9 @@ mod shim {
         sender: Option<i32>,
     }
 
+    /// The signals the shim watches, as their handlers recorded them for the shim's one thread.
+    type Signals = SignalDelivery<UnixStream, WithOrigin>;
+
     pub(super) fn run(args: &ShimArgs) -> i32 {
         // Adopt every orphan below us, so cleanup can still reach detached descendants.
         #[cfg(target_os = "linux")]
@@ -561,8 +566,8 @@ mod shim {
         }
 
         // Handlers, unlike a blocked mask, are reset to the defaults in the command at exec.
-        let events = match watch_signals() {
-            Ok(events) => events,
+        let mut signals = match watch_signals() {
+            Ok(signals) => signals,
             Err(err) => {
                 eprintln!("micromux shim: cannot watch signals: {err}");
                 return EXIT_CANNOT_RUN;
@@ -607,35 +612,40 @@ mod shim {
         // the signal nor restarts the grace period.
         let mut stop_requested: Option<Instant> = None;
         loop {
-            match events.recv_timeout(POLL_INTERVAL) {
-                Ok(Received { signal, sender }) => {
-                    let from_supervisor =
-                        sender.is_some_and(|sender| u32::try_from(sender) == Ok(args.supervisor));
-                    // The kernel's hangup signal can name the dying supervisor as its sender on
-                    // some systems, so a signal that comes with a hangup is never the stop.
-                    if from_supervisor && signal == args.stop_signal && !hung_up() {
-                        stop_requested.get_or_insert_with(Instant::now);
-                    } else if !from_supervisor
-                        && sender.is_some_and(|sender| sender != 0 && Some(sender) != own_pid)
-                        && !sender.is_some_and(in_own_group)
-                        && signal != Signal::SIGCHLD
-                        && ended.is_none()
-                        && let Some(child) = child
-                    {
-                        let _ = nix::sys::signal::kill(
-                            nix::unistd::Pid::from_raw(child.as_raw_nonzero().get()),
-                            signal,
-                        );
-                    }
+            wait_for_signal(&signals, POLL_INTERVAL);
+            // Looked at before the signals are read, so a stop the supervisor sent before it died
+            // is among them: the shim runs on one thread, which runs a signal's handler before it
+            // can see the supervisor gone.
+            let supervisor_gone = !supervisor_alive(args.supervisor);
+            let terminal_hung_up = hung_up();
+            for Received { signal, sender } in received(&mut signals) {
+                let from_supervisor =
+                    sender.is_some_and(|sender| u32::try_from(sender) == Ok(args.supervisor));
+                // The kernel's hangup signal can name the dying supervisor as its sender on some
+                // systems, so a SIGHUP that comes with a hangup is never the stop.
+                // Any other stop signal from the supervisor is its stop, even when the supervisor
+                // died right after sending it.
+                if from_supervisor
+                    && signal == args.stop_signal
+                    && !(signal == Signal::SIGHUP && hung_up())
+                {
+                    stop_requested.get_or_insert_with(Instant::now);
+                } else if !from_supervisor
+                    && sender.is_some_and(|sender| sender != 0 && Some(sender) != own_pid)
+                    && !sender.is_some_and(in_own_group)
+                    && signal != Signal::SIGCHLD
+                    && ended.is_none()
+                    && let Some(child) = child
+                {
+                    let _ = nix::sys::signal::kill(
+                        nix::unistd::Pid::from_raw(child.as_raw_nonzero().get()),
+                        signal,
+                    );
                 }
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                // The watcher thread ended; keep polling at the same pace.
-                Err(mpsc::RecvTimeoutError::Disconnected) => std::thread::sleep(POLL_INTERVAL),
             }
             let _ = reap(child, &mut ended);
 
-            let supervisor_gone = !supervisor_alive(args.supervisor);
-            if supervisor_gone || hung_up() {
+            if supervisor_gone || terminal_hung_up {
                 // Claim the cleanup's lock before the teardown, so a restarted session waits for
                 // all of it, not just for the cleanup command.
                 let lock = args.cleanup.as_ref().and_then(|cleanup| {
@@ -853,34 +863,41 @@ mod shim {
         }
     }
 
-    /// Forwards the signals the shim cares about, with their senders, to a channel, from a
-    /// thread of its own.
-    fn watch_signals() -> std::io::Result<mpsc::Receiver<Received>> {
+    /// Records the signals the shim cares about, with their senders, until it is dropped.
+    fn watch_signals() -> std::io::Result<Signals> {
         use signal_hook::consts::signal::{
             SIGCHLD, SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGUSR1, SIGUSR2,
         };
-        use signal_hook::iterator::SignalsInfo;
-        use signal_hook::iterator::exfiltrator::WithOrigin;
 
-        let mut signals = SignalsInfo::<WithOrigin>::new([
-            SIGTERM, SIGINT, SIGHUP, SIGQUIT, SIGUSR1, SIGUSR2, SIGCHLD,
-        ])?;
-        let (sender, receiver) = mpsc::channel();
-        std::thread::spawn(move || {
-            for origin in signals.forever() {
-                let Ok(signal) = Signal::try_from(origin.signal) else {
-                    continue;
-                };
-                let event = Received {
-                    signal,
-                    sender: origin.process.map(|process| process.pid),
-                };
-                if sender.send(event).is_err() {
-                    return;
-                }
-            }
-        });
-        Ok(receiver)
+        let (read, write) = UnixStream::pair()?;
+        SignalDelivery::with_pipe(
+            read,
+            write,
+            WithOrigin::default(),
+            [SIGTERM, SIGINT, SIGHUP, SIGQUIT, SIGUSR1, SIGUSR2, SIGCHLD],
+        )
+    }
+
+    /// Waits up to `timeout` for a signal to arrive.
+    fn wait_for_signal(signals: &Signals, timeout: Duration) {
+        use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+
+        let mut fds = [PollFd::new(signals.get_read().as_fd(), PollFlags::POLLIN)];
+        // A failed poll, such as one a signal interrupted, ends the wait as a signal does.
+        let _ = poll(
+            &mut fds,
+            PollTimeout::try_from(timeout).unwrap_or(PollTimeout::MAX),
+        );
+    }
+
+    /// The signals received since the last call, each once, with the process that sent it.
+    fn received(signals: &mut Signals) -> impl Iterator<Item = Received> {
+        signals.pending().filter_map(|origin| {
+            Some(Received {
+                signal: Signal::try_from(origin.signal).ok()?,
+                sender: origin.process.map(|process| process.pid),
+            })
+        })
     }
 
     /// Whether `sender` shares the shim's process group, whose signals, such as a `kill 0` from
