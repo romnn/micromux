@@ -127,12 +127,19 @@ fn mark_inherited_fds_cloexec(fd_end: libc::c_int) {
     }
 }
 
-/// One past the highest fd the supervisor has open, which bounds the fds there are to mark.
+/// One past the highest fd there may be to mark: the fd limit, or one past the highest fd the
+/// supervisor has open when that is higher.
 ///
-/// The fd limit is no bound, as fds opened before it was lowered stay open above it.
-/// Fds opened after this count are close-on-exec, as std and the libraries open them.
+/// Fds opened before the limit was lowered stay open above it.
+/// Below it, the sweep also covers fds another thread opens after this count and before it sets
+/// their close-on-exec flag, as `openpty` leaves a new PTY.
 fn fd_sweep_end() -> libc::c_int {
-    let highest = std::fs::read_dir("/dev/fd").ok().and_then(|entries| {
+    let limit = nix::unistd::sysconf(nix::unistd::SysconfVar::OPEN_MAX)
+        .ok()
+        .flatten()
+        .and_then(|limit| libc::c_int::try_from(limit).ok())
+        .unwrap_or(libc::c_int::MAX);
+    let highest_open = std::fs::read_dir("/dev/fd").ok().and_then(|entries| {
         entries
             .filter_map(|entry| {
                 entry
@@ -144,15 +151,7 @@ fn fd_sweep_end() -> libc::c_int {
             })
             .max()
     });
-    match highest {
-        Some(fd) => fd.saturating_add(1),
-        // Without a list of open fds, the fd limit is the best bound there is.
-        None => nix::unistd::sysconf(nix::unistd::SysconfVar::OPEN_MAX)
-            .ok()
-            .flatten()
-            .and_then(|limit| libc::c_int::try_from(limit).ok())
-            .unwrap_or(libc::c_int::MAX),
-    }
+    highest_open.map_or(limit, |fd| limit.max(fd.saturating_add(1)))
 }
 
 #[cfg(test)]
@@ -199,14 +198,16 @@ mod tests {
              test -e /dev/fd/{} && echo leaked || echo clean",
             leaked.as_raw_fd()
         );
-        let mut child = spawn(
+        let child = spawn(
             &slave,
             "sh".as_ref(),
             ["-c", &script],
             std::path::Path::new("/"),
             std::iter::empty::<(&str, &str)>(),
-        )?;
-        let status = child.wait()?;
+        );
+        // Other tests in this process need the fds the lowered limit denies them.
+        rustix::process::setrlimit(rustix::process::Resource::Nofile, limit)?;
+        let status = child?.wait()?;
         drop(pair.slave);
         drop(pair.master);
         let mut output = String::new();
