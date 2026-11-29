@@ -256,10 +256,15 @@ struct LogFilterArgs {
     /// Keep ANSI color escapes instead of stripping them. Default false (stripped) to save tokens.
     #[serde(default)]
     raw: bool,
-    /// Keep only entries matching this regex (applied after ANSI stripping).
+    /// Keep only entries matching this regex, in Rust `regex` syntax: no look-around or
+    /// backreferences. Applied after ANSI stripping.
     #[serde(default)]
     #[schemars(length(max = 65536))]
     grep: Option<String>,
+    /// Drop entries matching this regex, in the same syntax as `grep`, such as noise to skip.
+    #[serde(default)]
+    #[schemars(length(max = 65536))]
+    exclude: Option<String>,
     /// Include this many neighboring entries before and after each grep match (like grep -C).
     /// Has no effect unless `grep` is set. Capped at 20.
     #[serde(default)]
@@ -1363,6 +1368,7 @@ async fn service_result<T>(
 
 struct LogFilters {
     grep: Option<Regex>,
+    exclude: Option<Regex>,
     grep_context: usize,
     min_level: Option<logproc::Level>,
     since_unix_ms: Option<u64>,
@@ -1374,6 +1380,7 @@ impl LogFilters {
     fn from_args(args: &LogFilterArgs) -> Result<Self, ErrorData> {
         Ok(Self {
             grep: compile_grep(args.grep.as_deref())?,
+            exclude: compile_grep(args.exclude.as_deref())?,
             grep_context: args.grep_context.unwrap_or(0).min(20),
             min_level: parse_min_level(args.min_level.as_deref())?,
             since_unix_ms: parse_since(args.since.as_deref(), args.since_unix_ms)?,
@@ -1386,6 +1393,7 @@ impl LogFilters {
         logproc::Shape {
             raw,
             grep: self.grep.as_ref(),
+            exclude: self.exclude.as_ref(),
             context: self.grep_context,
             min_level: self.min_level,
             since_unix_ms: self.since_unix_ms,
@@ -1397,6 +1405,7 @@ impl LogFilters {
 
     fn filters_records(&self) -> bool {
         self.grep.is_some()
+            || self.exclude.is_some()
             || self.min_level.is_some()
             || self.since_unix_ms.is_some()
             || self.trace_id.is_some()
@@ -1902,7 +1911,7 @@ impl McpServer {
         bounded tail of a current or previous disk-backed run (single-service only). Use follow_logs to page through a \
         retained run with a cursor. ANSI color is stripped by default (raw=true keeps it), terminal \
         padding is trimmed, and tail counts logical log entries, not wrapped terminal rows. Filter \
-        with grep (regex), grep_context, since, trace_id, or, for JSON-log services, min_level. Use \
+        with grep (regex), exclude, grep_context, since, trace_id, or, for JSON-log services, min_level. Use \
         format=\"compact\" for token-efficient structured JSON logs; entries carry micromux \
         ingestion timestamps, a detected `level`, optional parsed service timestamp, and parsed \
         `message`/`fields` for structured JSON logs."
@@ -2690,7 +2699,7 @@ impl McpServer {
         evicted unread entries, the response includes a gap object. Pass run_generation for a full \
         disk-backed retained run page; omit it for the bounded visible stream. For the visible \
         stream, omitting after_seq returns the latest tail; pass 0 to start at the first retained \
-        visible entry. Supports the same raw/grep/grep_context/min_level/since/trace_id/format filters as get_logs; next_seq still \
+        visible entry. Supports the same raw/grep/exclude/grep_context/min_level/since/trace_id/format filters as get_logs; next_seq still \
         advances past filtered-out entries."
     )]
     async fn follow_logs(&self, args: Parameters<FollowArgs>) -> ToolResult<FollowLogsResult> {
@@ -2738,7 +2747,7 @@ impl McpServer {
         Returns entries merged by parsed service timestamp when present, otherwise micromux \
         ingestion timestamp, while preserving each service's cursor order. This is additive to \
         follow_logs; retained run paging stays single-service because run_generation and seq are \
-        service-scoped. Supports the same raw/grep/grep_context/min_level/since/trace_id/format filters as \
+        service-scoped. Supports the same raw/grep/exclude/grep_context/min_level/since/trace_id/format filters as \
         get_logs."
     )]
     async fn follow_all_logs(
@@ -2777,7 +2786,7 @@ impl McpServer {
         and updated cursors. By default this starts at the current end of the log stream, making it \
         useful for 'perform an action, then wait for the backend log evidence'. Pass service=\"*\" \
         with `after` from log_cursors/follow_all_logs to wait across all services. Supports the \
-        same raw/grep/grep_context/min_level/since/trace_id/format filters as get_logs."
+        same raw/grep/exclude/grep_context/min_level/since/trace_id/format filters as get_logs."
     )]
     async fn wait_for_log(&self, args: Parameters<WaitLogArgs>) -> ToolResult<WaitForLogResult> {
         let Parameters(args) = args;
@@ -3607,7 +3616,14 @@ fn compile_grep(pattern: Option<&str>) -> Result<Option<Regex>, ErrorData> {
                 .dfa_size_limit(GREP_REGEX_SIZE_LIMIT)
                 .build()
                 .map_err(|err| {
-                    ErrorData::invalid_params(format!("invalid grep regex: {err}"), None)
+                    ErrorData::invalid_params(
+                        format!(
+                            "invalid regex, which takes Rust `regex` syntax without look-around \
+                             or backreferences; to drop matching entries, pass a pattern as \
+                             `exclude`: {err}"
+                        ),
+                        None,
+                    )
                 })
         })
         .transpose()
@@ -4134,6 +4150,7 @@ services:
                 filters: LogFilterArgs {
                     raw: false,
                     grep: None,
+                    exclude: None,
                     grep_context: None,
                     min_level: None,
                     since: None,

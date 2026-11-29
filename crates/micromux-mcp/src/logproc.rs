@@ -279,6 +279,8 @@ pub struct Shape<'a> {
     pub raw: bool,
     /// Keep only entries matching this regex.
     pub grep: Option<&'a Regex>,
+    /// Drop entries matching this regex, before `grep` and its context see them.
+    pub exclude: Option<&'a Regex>,
     /// Include this many neighboring entries before and after each grep match.
     pub context: usize,
     /// Keep only structured-JSON entries at or above this level; drops entries without a JSON
@@ -339,6 +341,12 @@ fn push_shaped_segment(
     options: &Shape,
     apply_grep: bool,
 ) {
+    if options
+        .exclude
+        .is_some_and(|regex| regex.is_match(&segment.text))
+    {
+        return;
+    }
     if apply_grep
         && let Some(regex) = options.grep
         && !regex.is_match(&segment.text)
@@ -708,6 +716,27 @@ mod tests {
             },
         );
         assert_eq!(lines(&out), vec!["ERROR boom"]);
+    }
+
+    #[test]
+    fn exclude_drops_matching_entries_even_as_grep_context() {
+        let records = vec![
+            record(1, "heartbeat"),
+            record(2, "ERROR boom"),
+            record(3, "ok"),
+        ];
+        let grep = Regex::new("ERROR").unwrap();
+        let exclude = Regex::new("heartbeat").unwrap();
+        let out = shape(
+            &records,
+            &Shape {
+                grep: Some(&grep),
+                exclude: Some(&exclude),
+                context: 1,
+                ..Shape::default()
+            },
+        );
+        assert_eq!(lines(&out), vec!["ERROR boom", "ok"]);
     }
 
     #[test]

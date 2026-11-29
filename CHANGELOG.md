@@ -6,6 +6,8 @@
   `LimitExceeded`.**
 - **MCP tools reject arguments they do not declare instead of silently ignoring them.** The
   error names the unknown arguments and lists the accepted ones.
+- **MCP log tools take an `exclude` regex that drops matching entries.** The `grep` description
+  now names its Rust `regex` dialect, which has no look-around.
 - **Linux release binaries use mimalloc, so long-running sessions keep far less memory.**
 - **Every micromux process runs four async worker threads instead of one per CPU.**
 
