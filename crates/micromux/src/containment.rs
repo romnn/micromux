@@ -348,13 +348,30 @@ fn stop_signal_name(signal: crate::spec::StopSignal) -> &'static str {
 ///
 /// Call it before starting an async runtime or anything else: the shim is meant to stay a small,
 /// single-purpose process.
+///
+/// It first closes every fd from 3 up, which the supervisor may have leaked into it, and runs
+/// nothing if it cannot.
+///
+/// # Safety
+///
+/// The caller must be the process's dedicated shim entry: no other thread runs, and nothing in
+/// the process, `args` included, owns an fd from 3 up.
 #[cfg(unix)]
 #[must_use]
-pub fn run_shim(args: impl Iterator<Item = OsString>) -> i32 {
+#[expect(
+    unsafe_code,
+    reason = "the shim closes fds it does not own, which only its process's entry can vouch for"
+)]
+pub unsafe fn run_shim(args: impl Iterator<Item = OsString>) -> i32 {
     // The supervisor launches the shim without a fork hook, so the shim closes every fd from 3 up
     // it inherited before it opens any of its own; the cleanup-only shim's fence is its stdout.
     // A shim that cannot close them runs nothing, which its supervisor sees as a failed start.
-    if let Err(err) = crate::child_process::close_inherited_fds() {
+    #[expect(
+        unsafe_code,
+        reason = "the caller guarantees that nothing owns the fds from 3 up"
+    )]
+    let closed = unsafe { crate::child_process::close_inherited_fds() };
+    if let Err(err) = closed {
         eprintln!("micromux shim: cannot close inherited fds: {err}");
         return EXIT_CANNOT_RUN;
     }
@@ -369,9 +386,17 @@ pub fn run_shim(args: impl Iterator<Item = OsString>) -> i32 {
 }
 
 /// The shim only exists on Unix.
+///
+/// # Safety
+///
+/// None here; it is `unsafe` only to match the Unix shim, whose caller vouches for its fd table.
 #[cfg(not(unix))]
 #[must_use]
-pub fn run_shim(_args: impl Iterator<Item = OsString>) -> i32 {
+#[expect(
+    unsafe_code,
+    reason = "the same signature as the Unix shim, so its one caller compiles on every platform"
+)]
+pub unsafe fn run_shim(_args: impl Iterator<Item = OsString>) -> i32 {
     eprintln!("micromux shim: not supported on this platform");
     2
 }

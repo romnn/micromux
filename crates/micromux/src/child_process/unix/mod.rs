@@ -65,14 +65,25 @@ fn set_cloexec(fd: libc::c_int) -> io::Result<()> {
     Ok(())
 }
 
-/// Closes the fds from 3 up that `/dev/fd` lists.
+/// Closes the fds from 3 up that the fd listing `directory` names: `/proc/self/fd` on Linux,
+/// `/dev/fd` on macOS.
 ///
 /// It allocates, so it runs only in an ordinary process, never between fork and exec of a
 /// multithreaded one.
-fn close_listed_fds() -> io::Result<()> {
+///
+/// # Safety
+///
+/// Nothing in the process may own an fd from 3 up, since it would go on to use or close a number
+/// that is closed or names another file by then.
+#[expect(
+    unsafe_code,
+    reason = "closing fds that something owns breaks I/O safety, so the caller vouches that \
+              nothing does"
+)]
+unsafe fn close_listed_fds(directory: &std::path::Path) -> io::Result<()> {
     // The whole listing comes first, since the directory's own fd is among the listed ones and
     // closes with the listing.
-    let names = std::fs::read_dir("/dev/fd")?
+    let names = std::fs::read_dir(directory)?
         .map(|entry| Ok(entry?.file_name()))
         .collect::<io::Result<Vec<_>>>()?;
     let fds = names
@@ -80,23 +91,17 @@ fn close_listed_fds() -> io::Result<()> {
         .filter_map(|name| name.to_str()?.parse::<libc::c_int>().ok())
         .filter(|&fd| fd >= 3);
     for fd in fds {
-        close(fd)?;
-    }
-    Ok(())
-}
-
-/// Closes `fd`, succeeding for an fd that is not open, such as the listing's own.
-fn close(fd: libc::c_int) -> io::Result<()> {
-    #[expect(
-        unsafe_code,
-        reason = "only a process that owns none of its fds from 3 up closes them, so no owner \
-                  is left holding a closed fd"
-    )]
-    let result = unsafe { libc::close(fd) };
-    if result == -1 {
-        let error = io::Error::last_os_error();
-        if error.raw_os_error() != Some(libc::EBADF) {
-            return Err(error);
+        #[expect(
+            unsafe_code,
+            reason = "the caller guarantees that nothing owns the fds from 3 up"
+        )]
+        let result = unsafe { libc::close(fd) };
+        // The listing's own fd is closed already.
+        if result == -1 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::EBADF) {
+                return Err(error);
+            }
         }
     }
     Ok(())
@@ -133,26 +138,12 @@ mod tests {
     /// forked child sees it.
     #[test]
     fn marking_covers_fds_above_a_lowered_fd_limit() -> eyre::Result<()> {
-        assert_eq!(
-            leaked_past(super::mark_inherited_fds_cloexec)?,
-            "clean"
-        );
-        Ok(())
-    }
-
-    /// Closing the listed fds leaves a program none of the fds from 3 up, whatever their flags.
-    ///
-    /// The listing allocates, which a forked child of this test process may do, since glibc's
-    /// fork handlers leave its allocator usable there.
-    #[cfg(target_env = "gnu")]
-    #[test]
-    fn closing_the_listed_fds_leaves_only_stdio() -> eyre::Result<()> {
-        assert_eq!(leaked_past(super::close_listed_fds)?, "clean");
+        assert_eq!(leaked_past(super::mark_inherited_fds_cloexec)?, "clean");
         Ok(())
     }
 
     /// An fd at 200 without close-on-exec, as a supervisor might inherit one from its own parent.
-    fn leaked_fd() -> eyre::Result<std::os::fd::OwnedFd> {
+    pub(super) fn leaked_fd() -> eyre::Result<std::os::fd::OwnedFd> {
         let leaked = rustix::io::fcntl_dupfd_cloexec(std::fs::File::open("/dev/null")?, 200)?;
         rustix::io::fcntl_setfd(&leaked, rustix::io::FdFlags::empty())?;
         Ok(leaked)

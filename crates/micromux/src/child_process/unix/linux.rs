@@ -2,6 +2,10 @@ use std::io;
 
 use nix::libc;
 
+/// The directory that lists the process's open fds; `/dev/fd` may be missing, as in a minimal
+/// chroot, or be an empty directory.
+const FD_LISTING: &str = "/proc/self/fd";
+
 /// Marks every fd from 3 up close-on-exec with one `close_range`, or by walking `/proc/self/fd`
 /// where the kernel refuses that.
 pub(super) fn mark_inherited_fds_cloexec() -> io::Result<()> {
@@ -30,13 +34,23 @@ pub(super) fn mark_inherited_fds_cloexec() -> io::Result<()> {
     }
 }
 
-/// Closes every fd from 3 up with one `close_range`, or by listing them where the kernel refuses
-/// that.
-pub(crate) fn close_inherited_fds() -> io::Result<()> {
+/// Closes every fd from 3 up with one `close_range`, or by listing `/proc/self/fd` where the kernel
+/// refuses that.
+///
+/// # Safety
+///
+/// Nothing in the process may own an fd from 3 up, since it would go on to use or close a number
+/// that is closed or names another file by then.
+#[expect(
+    unsafe_code,
+    reason = "closing fds that something owns breaks I/O safety, so the caller vouches that \
+              nothing does"
+)]
+pub(crate) unsafe fn close_inherited_fds() -> io::Result<()> {
     #[expect(
         unsafe_code,
-        reason = "`close_range` takes plain integers, and only a process that owns none of its \
-                  fds from 3 up closes them"
+        reason = "`close_range` takes plain integers, and the caller guarantees that nothing owns \
+                  the fds it closes"
     )]
     let closed = unsafe { libc::syscall(libc::SYS_close_range, 3, libc::c_uint::MAX, 0) };
     if closed == 0 {
@@ -45,7 +59,15 @@ pub(crate) fn close_inherited_fds() -> io::Result<()> {
     let error = io::Error::last_os_error();
     match error.raw_os_error() {
         // Kernels before 5.9 lack `close_range`, and a seccomp filter may deny it.
-        Some(libc::ENOSYS | libc::EPERM) => super::close_listed_fds(),
+        Some(libc::ENOSYS | libc::EPERM) => {
+            #[expect(
+                unsafe_code,
+                reason = "the caller guarantees that nothing owns the fds from 3 up"
+            )]
+            unsafe {
+                super::close_listed_fds(std::path::Path::new(FD_LISTING))
+            }
+        }
         _ => Err(error),
     }
 }
@@ -80,7 +102,10 @@ fn mark_listed_fds_cloexec() -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use color_eyre::eyre;
+    use std::os::fd::AsRawFd as _;
+
+    use color_eyre::eyre::{self, OptionExt as _};
+    use nix::libc;
     use similar_asserts::assert_eq;
 
     /// The fallback for kernels without `close_range` covers an fd above a lowered fd limit too.
@@ -90,6 +115,59 @@ mod tests {
             super::super::tests::leaked_past(super::mark_listed_fds_cloexec)?,
             "clean"
         );
+        Ok(())
+    }
+
+    /// The fallback for kernels without `close_range` closes a leaked fd in the process itself,
+    /// not only for the program it starts, and keeps its stdio open.
+    ///
+    /// It runs in a forked child of this test process, which exits without returning to the test
+    /// harness, so closing its fds harms nothing else.
+    /// The listing allocates there, which glibc's fork handlers keep safe.
+    #[cfg(target_env = "gnu")]
+    #[test]
+    fn closing_the_listed_fds_keeps_only_stdio_open() -> eyre::Result<()> {
+        let leaked = super::super::tests::leaked_fd()?;
+        let leaked = leaked.as_raw_fd();
+
+        #[expect(
+            unsafe_code,
+            reason = "the child only closes fds, reads fd flags and exits, as checked below"
+        )]
+        let pid = unsafe { libc::fork() };
+        if pid == 0 {
+            // Child
+            #[expect(
+                unsafe_code,
+                reason = "the forked child owns nothing that holds an fd, and exits without \
+                          returning to code that does"
+            )]
+            unsafe {
+                let closed =
+                    super::super::close_listed_fds(std::path::Path::new(super::FD_LISTING));
+                let open = |fd| libc::fcntl(fd, libc::F_GETFD) != -1;
+                let status = if closed.is_err() {
+                    1
+                } else if open(leaked)
+                    || std::io::Error::last_os_error().raw_os_error() != Some(libc::EBADF)
+                {
+                    2
+                } else if !(0..=2).all(open) {
+                    3
+                } else {
+                    0
+                };
+                libc::_exit(status);
+            }
+        }
+
+        // Parent: 1 is a failed close, 2 a leaked fd still open, 3 a closed stdio fd.
+        eyre::ensure!(pid > 0, "fork failed: {}", std::io::Error::last_os_error());
+        let pid = rustix::process::Pid::from_raw(pid).ok_or_eyre("the child has no pid")?;
+        let (_, status) =
+            rustix::process::waitpid(Some(pid), rustix::process::WaitOptions::empty())?
+                .ok_or_eyre("the child reported no status")?;
+        assert_eq!(status.exit_status(), Some(0));
         Ok(())
     }
 }

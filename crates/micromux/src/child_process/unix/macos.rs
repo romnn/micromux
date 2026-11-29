@@ -15,7 +15,23 @@ pub(super) fn mark_inherited_fds_cloexec() -> io::Result<()> {
     Ok(())
 }
 
-/// Closes every fd from 3 up that the process holds.
-pub(crate) fn close_inherited_fds() -> io::Result<()> {
-    super::close_listed_fds()
+/// Closes every fd from 3 up that `/dev/fd` lists.
+///
+/// # Safety
+///
+/// Nothing in the process may own an fd from 3 up, since it would go on to use or close a number
+/// that is closed or names another file by then.
+#[expect(
+    unsafe_code,
+    reason = "closing fds that something owns breaks I/O safety, so the caller vouches that \
+              nothing does"
+)]
+pub(crate) unsafe fn close_inherited_fds() -> io::Result<()> {
+    #[expect(
+        unsafe_code,
+        reason = "the caller guarantees that nothing owns the fds from 3 up"
+    )]
+    unsafe {
+        super::close_listed_fds(std::path::Path::new("/dev/fd"))
+    }
 }
