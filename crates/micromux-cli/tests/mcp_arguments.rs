@@ -5,6 +5,7 @@ use std::io::{BufRead as _, BufReader, Write as _};
 use std::process::Stdio;
 
 use color_eyre::eyre::{self, OptionExt as _};
+use similar_asserts::assert_eq;
 
 mod common;
 
