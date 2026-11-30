@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use color_eyre::eyre;
+use color_eyre::eyre::{self, OptionExt as _};
 use micromux::CancellationToken;
 use micromux_control::{ControlEndpoint, ControlServer, SessionIdentity, bind};
 use micromux_tui::RemoteSource;
@@ -139,7 +139,8 @@ async fn remote_source_observes_logs_and_restart_generation() -> eyre::Result<()
     let initial_line = loop {
         if let Some(line) = source
             .logs_since("svc", 0)
-            .1
+            .ok_or_eyre("the service is mirrored")?
+            .lines
             .into_iter()
             .find(|line| line.line.contains("attached-line"))
         {
@@ -159,7 +160,10 @@ async fn remote_source_observes_logs_and_restart_generation() -> eyre::Result<()
         let restarted = source
             .service("svc")
             .is_some_and(|snapshot| snapshot.run_generation > initial_generation);
-        let lines = source.logs_since("svc", 0).1;
+        let lines = source
+            .logs_since("svc", 0)
+            .ok_or_eyre("the service is mirrored")?
+            .lines;
         let replacement_log = lines
             .iter()
             .any(|line| line.line.contains("attached-line") && line.line != initial_line);
@@ -195,7 +199,10 @@ async fn remote_terminal_types_into_and_resizes_the_service() -> eyre::Result<()
         let input = terminal.prepare_input("svc".to_string(), b"ping\r".to_vec())?;
         terminal.try_send(input)?;
         tokio::time::sleep(Duration::from_millis(100)).await;
-        let lines = source.logs_since("svc", 0).1;
+        let lines = source
+            .logs_since("svc", 0)
+            .ok_or_eyre("the service is mirrored")?
+            .lines;
         let echoed = lines.iter().any(|line| line.line.trim() == "got:ping");
         let resized = lines.iter().any(|line| line.line.trim() == "33 120");
         if echoed && resized {
@@ -211,29 +218,48 @@ async fn remote_terminal_types_into_and_resizes_the_service() -> eyre::Result<()
     Ok(())
 }
 
+/// Log records followed the way the render path follows them.
+#[derive(Default)]
+struct Followed {
+    /// The stream `lines` were read from.
+    stream: Option<micromux::LogStreamId>,
+    lines: Vec<micromux::LogLine>,
+}
+
 /// Follow logs exactly the way the render path does: an incremental cursor just below the newest
-/// cached seq, clearing on a `None` retention marker and pruning below a `Some` one.
+/// cached seq, starting afresh on another stream, clearing on a `None` retention marker and
+/// pruning below a `Some` one.
 async fn follow_until<T>(
     source: &RemoteSource,
-    cached: &mut Vec<micromux::LogLine>,
+    cached: &mut Followed,
     timeout: Duration,
     check: impl Fn(&[micromux::LogLine]) -> Option<T>,
 ) -> eyre::Result<T> {
     let deadline = Instant::now() + timeout;
     loop {
-        let after = cached.last().map_or(0, |line| line.seq.saturating_sub(1));
-        let (first_retained, new_lines) = source.logs_since("svc", after);
+        let after = cached
+            .lines
+            .last()
+            .map_or(0, |line| line.seq.saturating_sub(1));
+        let mut logs = source.logs_since("svc", after);
+        if logs.as_ref().map(|logs| logs.stream) != cached.stream {
+            cached.lines.clear();
+            logs = source.logs_since("svc", 0);
+        }
+        cached.stream = logs.as_ref().map(|logs| logs.stream);
+        let first_retained = logs.as_ref().and_then(|logs| logs.first_retained_seq);
+        let new_lines = logs.map(|logs| logs.lines).unwrap_or_default();
         match first_retained {
-            None => cached.clear(),
-            Some(first) => cached.retain(|line| line.seq >= first),
+            None => cached.lines.clear(),
+            Some(first) => cached.lines.retain(|line| line.seq >= first),
         }
         for line in new_lines {
-            match cached.last_mut() {
+            match cached.lines.last_mut() {
                 Some(cached_line) if cached_line.seq == line.seq => *cached_line = line,
-                _ => cached.push(line),
+                _ => cached.lines.push(line),
             }
         }
-        if let Some(found) = check(cached) {
+        if let Some(found) = check(&cached.lines) {
             return Ok(found);
         }
         if Instant::now() >= deadline {
@@ -263,7 +289,7 @@ async fn replaced_session_instance_recovers_the_render_log_cursor() -> eyre::Res
     let session = build_session(dir.path(), TICKER_YAML)?;
     let source = RemoteSource::connect(session.endpoint.clone(), std::env::current_dir()?).await?;
 
-    let mut cached = Vec::new();
+    let mut cached = Followed::default();
     let initial_line = follow_until(&source, &mut cached, Duration::from_secs(3), |cached| {
         cached
             .iter()
@@ -290,7 +316,7 @@ async fn replaced_session_instance_recovers_the_render_log_cursor() -> eyre::Res
             .then_some(())
     })
     .await?;
-    assert!(!cached.iter().any(|line| line.line == initial_line));
+    assert!(!cached.lines.iter().any(|line| line.line == initial_line));
 
     source.cancel();
     replacement.shutdown.cancel();

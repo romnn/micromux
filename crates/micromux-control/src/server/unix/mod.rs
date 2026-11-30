@@ -1195,7 +1195,14 @@ fn follow_logs(
 
     // The bounded visible stream: page forward from a cursor, else return its most recent tail.
     if let Some(cursor) = after {
-        let (first_retained_seq, lines) = reader.logs_since(service, cursor);
+        let Some(micromux::LogsSince {
+            first_retained_seq,
+            lines,
+            ..
+        }) = reader.logs_since(service, cursor)
+        else {
+            return unknown_service(service);
+        };
         let (lines, truncated) = bound_follow_response_lines_page(lines, first_retained_seq);
         return logs_response(lines, truncated, first_retained_seq);
     }

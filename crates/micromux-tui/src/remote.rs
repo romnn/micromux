@@ -7,9 +7,9 @@ use std::time::Duration;
 use futures::FutureExt as _;
 use indexmap::IndexMap;
 use micromux::{
-    CancellationToken, ChangeKind, HealthAttempt, LogLine, PreparedPtyInput, PtyInputKind,
-    ServiceCommandAck, ServiceID, ServiceSnapshot, SessionChange, TerminalControl,
-    TerminalForwarding, TerminalSize,
+    CancellationToken, ChangeKind, HealthAttempt, LogLine, LogStreamId, LogsSince,
+    PreparedPtyInput, PtyInputKind, ServiceCommandAck, ServiceID, ServiceSnapshot, SessionChange,
+    TerminalControl, TerminalForwarding, TerminalSize,
 };
 use micromux_control::{
     Client, ControlEndpoint, ControlError, ErrorCode, IdentifiedConnection, InputBytes,
@@ -54,6 +54,8 @@ struct MirrorStore {
 
 struct MirrorEntry {
     snapshot: ServiceSnapshot,
+    /// The sequence space of `logs`, which lasts as long as this entry.
+    log_stream: LogStreamId,
     logs: VecDeque<LogLine>,
     next_log_seq: u64,
     first_retained_seq: Option<u64>,
@@ -261,33 +263,23 @@ impl RemoteSource {
             .map(|entry| entry.snapshot.clone())
     }
 
-    /// Return mirrored log records newer than `after` and the cache's retention marker.
+    /// Return mirrored log records newer than `after` and the cache's retention marker, or `None`
+    /// for a service the mirror does not hold.
+    ///
+    /// Each mirror entry is its own stream, since the mirror makes every service's entry anew when
+    /// the session instance is replaced, which restarts the service's sequences.
     #[must_use]
-    pub fn logs_since(&self, id: &str, after: u64) -> (Option<u64>, Vec<LogLine>) {
-        self.store.read().services.get(id).map_or_else(
-            || (None, Vec::new()),
-            |entry| {
-                // A cursor at or beyond the newest exposed seq means the caller cached a seq
-                // space this mirror no longer serves — the session instance was replaced or the
-                // service entry was recreated, restarting server sequences from one. Callers
-                // track a strictly lower cursor (the render path re-fetches its newest seq), so
-                // this cannot occur within one seq space. Report a cleared history with the full
-                // tail so the caller drops its dead cache and repopulates in the same query.
-                let regressed = entry.logs.back().is_some_and(|newest| after >= newest.seq);
-                if regressed {
-                    return (None, entry.logs.iter().cloned().collect());
-                }
-                (
-                    entry.first_retained_seq,
-                    entry
-                        .logs
-                        .iter()
-                        .filter(|line| line.seq > after)
-                        .cloned()
-                        .collect(),
-                )
-            },
-        )
+    pub fn logs_since(&self, id: &str, after: u64) -> Option<LogsSince> {
+        self.store.read().services.get(id).map(|entry| LogsSince {
+            stream: entry.log_stream,
+            first_retained_seq: entry.first_retained_seq,
+            lines: entry
+                .logs
+                .iter()
+                .filter(|line| line.seq > after)
+                .cloned()
+                .collect(),
+        })
     }
 
     /// Return retained healthcheck attempts for one mirrored service.
@@ -391,6 +383,20 @@ impl RemoteSource {
         self.store.write().session.config_path = path.to_string();
     }
 
+    /// Mirrors `lines` as the newest log records of service `id`, as a refresh would.
+    pub(crate) fn mirror_logs(&self, id: &str, lines: Vec<LogLine>) {
+        if let Some(entry) = self.store.write().services.get_mut(id) {
+            append_log_page(entry, lines);
+        }
+    }
+
+    /// Mirrors another instance of the session, as a reconnect to a restarted session does.
+    pub(crate) fn replace_session(&self) {
+        let mut session = self.store.read().session.clone();
+        session.pid = session.pid.wrapping_add(1);
+        update_session(&self.store, session);
+    }
+
     /// Replaces the mirrored lifecycle events of service `id` with `events`, as a refresh after an
     /// events change would, and tells the TUI with that change alone.
     pub(crate) fn record_events(&self, id: &str, events: Vec<micromux::ServiceEvent>) {
@@ -420,6 +426,7 @@ impl RemoteSource {
             id.clone(),
             MirrorEntry {
                 snapshot,
+                log_stream: LogStreamId::fresh(),
                 logs: VecDeque::new(),
                 next_log_seq: 0,
                 first_retained_seq: None,
@@ -906,6 +913,7 @@ fn reconcile_services(
             needs_hydration.push(id.clone());
             MirrorEntry {
                 snapshot,
+                log_stream: LogStreamId::fresh(),
                 logs: VecDeque::new(),
                 next_log_seq: 0,
                 first_retained_seq: None,
@@ -1404,7 +1412,7 @@ mod tests {
     use std::assert_matches;
 
     use super::*;
-    use color_eyre::eyre;
+    use color_eyre::eyre::{self, OptionExt as _};
     use micromux::RestartPolicy;
     use similar_asserts::assert_eq;
 
@@ -1551,6 +1559,7 @@ mod tests {
     fn entry_with_log(seq: u64, text: &str) -> MirrorEntry {
         MirrorEntry {
             snapshot: snapshot("svc", 1),
+            log_stream: LogStreamId::fresh(),
             logs: [line(seq, text)].into_iter().collect(),
             next_log_seq: seq,
             first_retained_seq: Some(seq),
@@ -1643,10 +1652,12 @@ mod tests {
         refresh_logs(&mut request, &store, "svc").await?;
 
         let source = source_for(store);
-        let (first_retained, lines) = source.logs_since("svc", 10);
-        assert_eq!(first_retained, Some(20));
+        let logs = source
+            .logs_since("svc", 10)
+            .ok_or_eyre("the service is mirrored")?;
+        assert_eq!(logs.first_retained_seq, Some(20));
         assert_eq!(
-            lines
+            logs.lines
                 .iter()
                 .map(|line| (line.seq, line.line.as_str()))
                 .collect::<Vec<_>>(),
@@ -1678,10 +1689,12 @@ mod tests {
         refresh_logs(&mut request, &store, "svc").await?;
 
         let source = source_for(store);
-        let (first_retained, lines) = source.logs_since("svc", 0);
-        assert_eq!(first_retained, Some(11));
+        let logs = source
+            .logs_since("svc", 0)
+            .ok_or_eyre("the service is mirrored")?;
+        assert_eq!(logs.first_retained_seq, Some(11));
         assert_eq!(
-            lines
+            logs.lines
                 .iter()
                 .map(|line| (line.seq, line.line.as_str()))
                 .collect::<Vec<_>>(),
@@ -1697,27 +1710,32 @@ mod tests {
         Ok(())
     }
 
+    /// A replaced session instance restarts every service's sequences, so the mirror's entries for
+    /// it are new streams, while a description of the same instance keeps the streams it has.
     #[test]
-    fn stale_cursor_beyond_the_exposed_seq_space_reports_a_cleared_history() {
-        let source = source_for(store_with(entry_with_log(3, "fresh instance")));
+    fn a_replaced_session_instance_starts_new_log_streams() -> eyre::Result<()> {
+        let store = store_with(entry_with_log(3, "line"));
+        let stream = |store: &Arc<RwLock<MirrorStore>>| {
+            store
+                .read()
+                .services
+                .get("svc")
+                .map(|entry| entry.log_stream)
+                .ok_or_eyre("the service is mirrored")
+        };
+        let before = stream(&store)?;
 
-        let (first_retained, lines) = source.logs_since("svc", 59);
-        assert_eq!(first_retained, None);
-        assert_eq!(
-            lines
-                .iter()
-                .map(|line| (line.seq, line.line.as_str()))
-                .collect::<Vec<_>>(),
-            vec![(3, "fresh instance")]
-        );
+        update_session(&store, session());
+        assert_eq!(stream(&store)?, before);
 
-        let (first_retained, lines) = source.logs_since("svc", 3);
-        assert_eq!(first_retained, None);
-        assert_eq!(lines.len(), 1);
-
-        let (first_retained, lines) = source.logs_since("svc", 2);
-        assert_eq!(first_retained, Some(3));
-        assert_eq!(lines.len(), 1);
+        let replaced = SessionInfo {
+            pid: 2,
+            ..session()
+        };
+        update_session(&store, replaced);
+        reconcile_services(&store, vec![snapshot("svc", 1)]);
+        assert_ne!(stream(&store)?, before);
+        Ok(())
     }
 
     /// A periodic description updates the attached view's routing status and wakes the TUI, but
@@ -1789,7 +1807,10 @@ mod tests {
         refresh_logs(&mut request, &store, "svc").await?;
 
         let source = source_for(store);
-        let (_, lines) = source.logs_since("svc", 6);
+        let lines = source
+            .logs_since("svc", 6)
+            .ok_or_eyre("the service is mirrored")?
+            .lines;
         assert_eq!(lines.len(), 1);
         assert_eq!(
             lines.first().map(|line| line.line.as_str()),

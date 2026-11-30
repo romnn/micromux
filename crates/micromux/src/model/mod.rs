@@ -16,6 +16,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use indexmap::IndexMap;
@@ -537,6 +538,38 @@ pub struct LogLine {
     pub line: String,
 }
 
+/// The identity of one sequence space of a service's log records.
+///
+/// A log record's [`LogLine::seq`] identifies it only within its stream.
+/// A service entry made anew, such as for a reused service ID, starts a new stream whose
+/// sequences restart at 1, so a reader holding a cursor checks the stream before trusting the
+/// cursor.
+/// Every stream made in a process has its own identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LogStreamId(u64);
+
+impl LogStreamId {
+    /// Returns an identity no other stream of this process has.
+    #[must_use]
+    pub fn fresh() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+/// A service's visible log records newer than a cursor.
+#[derive(Debug, Clone)]
+pub struct LogsSince {
+    /// The stream the records and the cursor belong to.
+    pub stream: LogStreamId,
+    /// The oldest retained sequence, or `None` while the visible log is empty.
+    ///
+    /// A reader prunes the records it holds that are older than this.
+    pub first_retained_seq: Option<u64>,
+    /// The records newer than the cursor, oldest first.
+    pub lines: Vec<LogLine>,
+}
+
 /// Summary of one retained service run's logs.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct LogRunSummary {
@@ -808,6 +841,8 @@ struct ServiceEntry {
     latest_begun_run: u64,
     visible: MemoryLogBuffer,
     runs: VecDeque<RunLogEntry>,
+    /// The sequence space `next_log_seq` counts in, which lasts as long as this entry.
+    log_stream: LogStreamId,
     next_log_seq: u64,
     last_ingest_timestamp_unix_ms: u64,
     log_retention: LogRetention,
@@ -857,6 +892,7 @@ impl ServiceEntry {
             latest_begun_run,
             visible: MemoryLogBuffer::new(log_retention.memory),
             runs: VecDeque::new(),
+            log_stream: LogStreamId::fresh(),
             next_log_seq: 1,
             last_ingest_timestamp_unix_ms: 0,
             log_retention,
@@ -1111,8 +1147,13 @@ impl ServiceEntry {
         self.visible.lines(tail)
     }
 
-    fn visible_lines_since(&self, after: u64) -> (Option<u64>, Vec<LogLine>) {
-        self.visible.lines_since(after)
+    fn visible_lines_since(&self, after: u64) -> LogsSince {
+        let (first_retained_seq, lines) = self.visible.lines_since(after);
+        LogsSince {
+            stream: self.log_stream,
+            first_retained_seq,
+            lines,
+        }
     }
 
     fn first_visible_log_seq(&self) -> Option<u64> {
@@ -1303,14 +1344,15 @@ impl SessionModelReader {
     }
 
     /// Visible log records with `seq > after`, plus the first retained sequence so incremental
-    /// consumers can prune entries the visible buffer has evicted or cleared.
+    /// consumers can prune entries the visible buffer has evicted or cleared, or `None` for an
+    /// unknown service.
+    ///
+    /// The records' stream tells whether `after` counts in their sequence space.
     #[must_use]
-    pub fn logs_since(&self, id: &str, after: u64) -> (Option<u64>, Vec<LogLine>) {
+    pub fn logs_since(&self, id: &str, after: u64) -> Option<LogsSince> {
         self.inner
             .service_entry(id)
-            .map_or((None, Vec::new()), |entry| {
-                entry.read().visible_lines_since(after)
-            })
+            .map(|entry| entry.read().visible_lines_since(after))
     }
 
     /// The first sequence retained by a service's visible log stream.
@@ -1863,7 +1905,7 @@ pub(crate) fn new(
 mod tests {
     use super::*;
     use crate::test_util::{initial_model_entry as entry, initial_snapshot as snapshot};
-    use color_eyre::eyre;
+    use color_eyre::eyre::{self, OptionExt as _};
     use serde_json::json;
     use similar_asserts::assert_eq;
 
@@ -2160,9 +2202,15 @@ mod tests {
     }
 
     #[test]
-    fn logs_since_returns_incremental_lines_and_retention_marker() {
+    fn logs_since_returns_incremental_lines_and_retention_marker() -> eyre::Result<()> {
         let (reader, writer) = new([entry("svc")]);
         let id = "svc".to_string();
+        let since = |after| {
+            reader
+                .logs_since(&id, after)
+                .map(|logs| (logs.first_retained_seq, logs.lines))
+                .ok_or_eyre("the service is in the model")
+        };
         writer.begin_run(&id, 1);
         writer.append_log(
             &id,
@@ -2179,7 +2227,7 @@ mod tests {
             "b".into(),
         );
 
-        let (first, lines) = reader.logs_since(&id, 0);
+        let (first, lines) = since(0)?;
         assert_eq!(first, Some(1));
         assert_eq!(reader.first_retained_log_seq(&id), Some(1));
         assert_eq!(
@@ -2189,7 +2237,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["a", "b"]
         );
-        let (first, lines) = reader.logs_since(&id, 1);
+        let (first, lines) = since(1)?;
         assert_eq!(first, Some(1));
         assert_eq!(
             lines
@@ -2213,7 +2261,7 @@ mod tests {
             LogUpdateKind::LiveSnapshot { id: 7 },
             "frame two".into(),
         );
-        let (first, lines) = reader.logs_since(&id, 2);
+        let (first, lines) = since(2)?;
         assert_eq!(first, Some(1));
         assert_eq!(
             lines
@@ -2222,7 +2270,8 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![(3, "frame two")]
         );
-        assert!(reader.logs_since(&id, 3).1.is_empty());
+        let (_, lines) = since(3)?;
+        assert!(lines.is_empty());
 
         writer.reconfigure_log_retention(
             &id,
@@ -2234,7 +2283,7 @@ mod tests {
                 disk: DiskLogRetention::default(),
             },
         );
-        let (first, lines) = reader.logs_since(&id, 0);
+        let (first, lines) = since(0)?;
         assert_eq!(first, Some(3));
         assert_eq!(reader.first_retained_log_seq(&id), Some(3));
         assert_eq!(
@@ -2246,10 +2295,32 @@ mod tests {
         );
 
         writer.clear_logs(&id);
-        let (first, lines) = reader.logs_since(&id, 0);
+        let (first, lines) = since(0)?;
         assert_eq!(first, None);
         assert_eq!(reader.first_retained_log_seq(&id), None);
         assert!(lines.is_empty());
+        Ok(())
+    }
+
+    /// A service ID removed and added again restarts its sequences, so it names a new stream.
+    #[test]
+    fn a_reused_service_id_starts_a_new_log_stream() -> eyre::Result<()> {
+        let (reader, writer) = new([entry("svc")]);
+        let id = "svc".to_string();
+        let stream = |reader: &SessionModelReader| {
+            reader
+                .logs_since(&id, 0)
+                .map(|logs| logs.stream)
+                .ok_or_eyre("the service is in the model")
+        };
+        let before = stream(&reader)?;
+
+        writer.remove_service(&id);
+        assert!(reader.logs_since(&id, 0).is_none());
+        writer.insert_service(snapshot("svc"), LogRetention::default());
+
+        assert_ne!(stream(&reader)?, before);
+        Ok(())
     }
 
     #[test]

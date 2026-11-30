@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 
-use micromux::LogLine;
+use micromux::{LogLine, LogStreamId};
 use ratatui::style::Style;
 use ratatui::text::Line;
 
@@ -150,7 +150,11 @@ pub struct ServiceLog {
     pub lines: VecDeque<CachedLine>,
     /// Whether the source may hold records not read yet.
     pub dirty: bool,
-    /// Highest log sequence read into `lines`, including records the format filtered out.
+    /// The stream `lines` were read from, or `None` before the first read and while the source
+    /// does not know the service.
+    stream: Option<LogStreamId>,
+    /// Highest log sequence of `stream` read into `lines`, including records the format filtered
+    /// out.
     cursor: u64,
     /// The format `lines` were rendered with; a different format renders them anew.
     format: Option<LineFormat>,
@@ -158,8 +162,9 @@ pub struct ServiceLog {
     /// front, since the text built from `lines` last took it: the newest line redrawn in place or
     /// dropped by the level filter, or every line when the log was read anew.
     pub changed_from: Option<u64>,
-    /// Whether the last read found none of the records read before still retained, such as after
-    /// a restart cleared the log, so what it read starts afresh.
+    /// Whether a read since the pane last took this found none of the records read before still
+    /// retained, such as after a restart cleared the log or the session was replaced, so what it
+    /// read starts afresh.
     pub restarted: bool,
 }
 
@@ -168,6 +173,7 @@ impl Default for ServiceLog {
         Self {
             lines: VecDeque::new(),
             dirty: true,
+            stream: None,
             cursor: 0,
             format: None,
             changed_from: None,
@@ -209,8 +215,28 @@ impl ServiceLog {
         if !self.dirty {
             return;
         }
-        let (first_retained, records) = source.logs_since(id, self.read_cursor());
+        let after = self.read_cursor();
+        let mut logs = source.logs_since(id, after);
+        let stream = logs.as_ref().map(|logs| logs.stream);
+        if stream != self.stream {
+            // The cursor counts in another stream, whose records share nothing with those read.
+            self.start_afresh();
+            if after > 0 {
+                logs = source.logs_since(id, 0);
+            }
+        }
+        self.stream = logs.as_ref().map(|logs| logs.stream);
+        let first_retained = logs.as_ref().and_then(|logs| logs.first_retained_seq);
+        let records = logs.map(|logs| logs.lines).unwrap_or_default();
         self.apply_records(first_retained, &records, format);
+    }
+
+    /// Drops every line read, for the next read to take the source's records from the start.
+    fn start_afresh(&mut self) {
+        self.lines.clear();
+        self.cursor = 0;
+        self.changed(0);
+        self.restarted = true;
     }
 
     /// Merges records read after [`Self::read_cursor`] into the rendered lines.
@@ -231,7 +257,7 @@ impl ServiceLog {
                 }
             }
             Some(first) => {
-                self.restarted = self.cursor > 0 && first > self.cursor;
+                self.restarted |= self.cursor > 0 && first > self.cursor;
                 while self.lines.front().is_some_and(|cached| cached.seq < first) {
                     self.lines.pop_front();
                 }
@@ -646,6 +672,8 @@ impl State {
 mod tests {
     use super::{ServiceLog, ServicePane, State};
     use crate::json_log::LineFormat;
+    use crate::{RemoteSource, SessionSource};
+    use color_eyre::eyre;
     use micromux::{LogLine, StructuredLogLevel};
     use similar_asserts::assert_eq;
 
@@ -830,6 +858,63 @@ mod tests {
             pane.text.text.lines,
             vec![ratatui::text::Line::from("plain")]
         );
+    }
+
+    /// A reconnect to a replaced session keeps the service's log, whose cursor the new session's
+    /// sequences may pass before the next read; the log then holds the new session's lines alone,
+    /// from its first.
+    #[test]
+    fn a_replaced_session_that_logged_past_the_cursor_is_read_afresh() -> eyre::Result<()> {
+        let (remote, _forwarding) = RemoteSource::offline();
+        let source = SessionSource::Remote(remote);
+        let SessionSource::Remote(remote) = &source else {
+            eyre::bail!("the source is not attached");
+        };
+        let snapshot = || {
+            micromux::ServiceSnapshot::initial(
+                "svc".to_string(),
+                "svc".to_string(),
+                Vec::new(),
+                None,
+                micromux::RestartPolicy::Never,
+                vec!["true".to_string()],
+                None,
+            )
+        };
+        let format = format();
+        let mut log = ServiceLog::default();
+
+        // Read the old session's two lines, which leaves the cursor at 2.
+        remote.mirror_service(snapshot(), Vec::new());
+        remote.mirror_logs("svc", vec![record(1, "old one"), record(2, "old two")]);
+        log.read(&source, "svc", &format);
+        assert_eq!(cached(&log), vec![(1, "old one"), (2, "old two")]);
+        // The pane takes both marks when it renders.
+        log.changed_from = None;
+        log.restarted = false;
+
+        // The replacement logs three lines, numbered from 1 again, before the next read.
+        remote.replace_session();
+        remote.mirror_service(snapshot(), Vec::new());
+        remote.mirror_logs(
+            "svc",
+            vec![
+                record(1, "new one"),
+                record(2, "new two"),
+                record(3, "new three"),
+            ],
+        );
+        log.dirty = true;
+        log.read(&source, "svc", &format);
+
+        // No old line survives, the new first line is not skipped, and the text starts afresh.
+        assert_eq!(
+            cached(&log),
+            vec![(1, "new one"), (2, "new two"), (3, "new three")]
+        );
+        assert_eq!(log.changed_from, Some(0));
+        assert!(log.restarted);
+        Ok(())
     }
 
     #[test]
