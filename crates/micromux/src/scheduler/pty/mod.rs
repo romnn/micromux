@@ -1503,9 +1503,14 @@ fn spawn_termination_task_with_timing(args: TerminationTaskArgs, timing: Termina
                     // A contained run's shim stops its processes itself once it read the stop
                     // request, so the supervisor sweeps nothing after it.
                     if termination_started && target.shim.is_none() {
+                        // On Unix the writer is released before the reap, so the reap's grace
+                        // wait cannot pin PTY input meanwhile.
+                        if cfg!(unix) {
+                            drop(pty_shutdown.take());
+                        }
                         target
                             .process
-                            .reap_escapees(&service_id, run_id, kill_deadline, &mut pty_shutdown)
+                            .reap_escapees(&service_id, run_id, kill_deadline)
                             .await;
                     }
                     finish_child_exit(FinishChildExitArgs {
@@ -1703,7 +1708,7 @@ pub(super) fn start_service_with_pty_size(
         }
     };
 
-    let process_job = ProcessJob::attach(child.as_ref())?;
+    let process_job = platform::attach_job(child.as_ref())?;
 
     let (reader, log_reader) = PtyOutputReader::new(pair.master.as_ref())?;
 

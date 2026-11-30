@@ -392,14 +392,14 @@ pub(super) fn spawn_child<'a>(
 /// Unix has no job objects: the stop sweeps the service's process tree itself.
 pub(super) struct ProcessJob;
 
-impl ProcessJob {
-    #[expect(
-        clippy::unnecessary_wraps,
-        reason = "attaching the Windows job is fallible; one constructor keeps the caller portable"
-    )]
-    pub(super) fn attach(_child: &(dyn portable_pty::Child + Send + Sync)) -> Result<Self, Error> {
-        Ok(Self)
-    }
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "attaching the Windows job is fallible; one constructor keeps the caller portable"
+)]
+pub(super) fn attach_job(
+    _child: &(dyn portable_pty::Child + Send + Sync),
+) -> Result<ProcessJob, Error> {
+    Ok(ProcessJob)
 }
 
 #[cfg(test)]

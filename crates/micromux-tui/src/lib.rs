@@ -2288,7 +2288,13 @@ mod tests {
                 .lines()
                 .enumerate()
                 .find(|(_, row)| row.contains("┌Logs"))
-                .ok_or_else(|| eyre::eyre!("no Logs title:\n{screen}"))?;
+                .ok_or_else(|| {
+                    eyre::eyre!(indoc::formatdoc!(
+                        r"
+                            no Logs title:
+                            {screen}"
+                    ))
+                })?;
             let column = |needle: &str| -> eyre::Result<u16> {
                 let byte = row
                     .find(needle)
@@ -2430,7 +2436,11 @@ mod tests {
                     return Ok(Position::new(u16::try_from(x)?, u16::try_from(y)?));
                 }
             }
-            eyre::bail!("{needle} is not on screen:\n{screen}")
+            eyre::bail!(indoc::formatdoc!(
+                r"
+                    {needle} is not on screen:
+                    {screen}"
+            ))
         }
 
         fn send(app: &mut App, kind: MouseEventKind, at: Position) {
@@ -2601,7 +2611,12 @@ mod tests {
                     .lines()
                     .nth(usize::from(api.y))
                     .is_some_and(|row| row.contains(API_URL)),
-                "the help popup covers the URL:\n{popup}"
+                "{}",
+                indoc::formatdoc!(
+                    r"
+                        the help popup covers the URL:
+                        {popup}"
+                )
             );
             let word = find_on(&popup, "Follow tail")?;
             let end = Position::new(word.x + 5, word.y);
@@ -2672,7 +2687,16 @@ mod tests {
                         .skip(usize::from(link.area.x))
                         .take(usize::from(link.area.width))
                         .collect::<String>();
-                    assert_eq!(shown, link.url, "{height} rows:\n{screen}");
+                    assert_eq!(
+                        shown,
+                        link.url,
+                        "{}",
+                        indoc::formatdoc!(
+                            r"
+                                {height} rows:
+                                {screen}"
+                        )
+                    );
                 }
             }
             screen_text(app, 200, chrome.header + chrome.footer);
@@ -2955,7 +2979,15 @@ mod tests {
                     .find(|&width| !footer(app, width).contains("copied the URL"))
                     .ok_or_else(|| eyre::eyre!("every footer has room for the notice"))?;
                 let shown = footer(app, full);
-                assert!(shown.contains("URL copied"), "{full} columns:\n{shown}");
+                assert!(
+                    shown.contains("URL copied"),
+                    "{}",
+                    indoc::formatdoc!(
+                        r"
+                            {full} columns:
+                            {shown}"
+                    )
+                );
                 assert!(!shown.contains("y Copied"), "{shown}");
                 let after = (60..=200)
                     .map(|width| app.chrome_rows(width))
@@ -4217,7 +4249,14 @@ mod tests {
                     let byte = text.find("frozen")?;
                     Some((y, text[..byte].chars().count()))
                 })
-                .ok_or_else(|| eyre::eyre!("log line not rendered:\n{}", rows.join("\n")))?;
+                .ok_or_else(|| {
+                    eyre::eyre!(indoc::formatdoc!(
+                        r"
+                            log line not rendered:
+                            {}",
+                        rows.join("\n")
+                    ))
+                })?;
             let x = u16::try_from(offset)?;
             buffer
                 .cell((x, y))

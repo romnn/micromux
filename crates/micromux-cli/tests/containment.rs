@@ -1007,6 +1007,10 @@ fn a_stopped_services_cleanup_runs_once_by_the_live_supervisor() -> eyre::Result
         .args(["ctl", "wait", "svc", "--exit", "--timeout", "60s"])
         .current_dir(directory.path())
         .output();
+    let listed = common::micromux(directory.path())
+        .args(["ctl", "ls"])
+        .current_dir(directory.path())
+        .output();
     let cleanups = std::fs::read_to_string(directory.path().join("cleanups"));
     let log = std::fs::read_to_string(state.log("svc"));
     supervisor.kill()?;
@@ -1021,6 +1025,14 @@ fn a_stopped_services_cleanup_runs_once_by_the_live_supervisor() -> eyre::Result
         "{:?}: {}",
         exited.status,
         String::from_utf8_lossy(&exited.stderr)
+    );
+    // The wait also ends on a completed or failed run, but a stopped service must read as exited.
+    let listed = String::from_utf8(listed?.stdout)?;
+    assert!(
+        listed.lines().any(|line| {
+            line.split_whitespace().next() == Some("svc") && line.contains(" execution=Exited ")
+        }),
+        "{listed}"
     );
     assert_eq!(cleanups?, "cleaned\n");
     // The supervisor's log names the run the cleanup followed, which the shim cannot.

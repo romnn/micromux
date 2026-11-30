@@ -6,25 +6,14 @@ use std::process::ExitStatus;
 /// Does nothing: Windows has no process groups, and a probe's job holds what it starts instead.
 pub(crate) fn lead_own_group(_command: &mut tokio::process::Command) {}
 
-/// The kill-on-close job that holds a probe's process tree, which closing it terminates.
-pub(super) struct ProcessJob {
-    #[expect(
-        dead_code,
-        reason = "held only so the job, and with it the probe's process tree, lives until the \
-                  attempt drops it"
-    )]
-    job: win32job::Job,
-}
+pub(super) use win32job::Job as ProcessJob;
 
-impl ProcessJob {
-    pub(super) fn attach(process: &tokio::process::Child) -> io::Result<Self> {
-        let handle = process
-            .raw_handle()
-            .ok_or_else(|| io::Error::other("healthcheck child exposed no process handle"))?;
-        let job =
-            crate::windows_job::attach_kill_on_close(handle as isize).map_err(io::Error::other)?;
-        Ok(Self { job })
-    }
+/// Puts a probe's process tree in a kill-on-close job, which closing terminates.
+pub(super) fn attach_job(process: &tokio::process::Child) -> io::Result<ProcessJob> {
+    let handle = process
+        .raw_handle()
+        .ok_or_else(|| io::Error::other("healthcheck child exposed no process handle"))?;
+    crate::windows_job::attach_kill_on_close(handle as isize).map_err(io::Error::other)
 }
 
 /// Does nothing: closing the probe's job kills its process tree instead.

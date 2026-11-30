@@ -19,23 +19,14 @@ use std::path::{Path, PathBuf};
 
 use futures::future;
 
+use crate::ControlError;
 use crate::endpoint::ControlEndpoint;
 use crate::protocol::{
     PROTOCOL_VERSION, ProtocolVersion, Request, Response, SessionInfo,
     supports_versioned_subscriptions,
 };
-use crate::{ControlError, PROBE_TIMEOUT, REQUEST_TIMEOUT};
 
-/// A connected control client.
-pub struct Client {
-    conn: platform::Connection,
-}
-
-/// A streaming subscription to liveness-only session changes.
-pub struct Subscription {
-    conn: platform::Connection,
-    read_timeout: Option<std::time::Duration>,
-}
+pub use platform::{Client, Subscription};
 
 /// Probe result for one concrete endpoint.
 #[derive(Debug, Clone)]
@@ -151,26 +142,19 @@ impl Client {
     /// Returns [`ControlError::Io`] if the endpoint refuses the connection (dead session) or
     /// [`ControlError::Unsupported`] on a platform without a transport.
     pub async fn connect(endpoint: &ControlEndpoint) -> Result<Self, ControlError> {
-        Ok(Self {
-            conn: platform::Connection::open(endpoint).await?,
-        })
+        Self::open(endpoint).await
     }
 
     /// Send one request and await one response, bounded by [`REQUEST_TIMEOUT`].
+    ///
+    /// [`REQUEST_TIMEOUT`]: crate::REQUEST_TIMEOUT
     ///
     /// # Errors
     ///
     /// Returns [`ControlError::Timeout`] if the peer does not reply in time, [`ControlError::Closed`]
     /// if the connection ends first, or an I/O/serialization error.
     pub async fn request(&mut self, request: Request) -> Result<Response, ControlError> {
-        self.conn.send(&request).await?;
-        let read = tokio::time::timeout(REQUEST_TIMEOUT, self.conn.recv())
-            .await
-            .map_err(|_| ControlError::Timeout)?;
-        match read? {
-            Some(response) => Ok(response),
-            None => Err(ControlError::Closed),
-        }
+        self.exchange(request).await
     }
 
     /// Subscribe to liveness-only [`micromux::SessionChange`] notifications from an endpoint.
@@ -206,16 +190,6 @@ impl Client {
         };
         let read_timeout = version_aware.then_some(crate::SUBSCRIPTION_READ_TIMEOUT);
         Self::subscribe_request(endpoint, request, read_timeout).await
-    }
-
-    async fn subscribe_request(
-        endpoint: &ControlEndpoint,
-        request: Request,
-        read_timeout: Option<std::time::Duration>,
-    ) -> Result<Subscription, ControlError> {
-        let mut conn = platform::Connection::open(endpoint).await?;
-        conn.send(&request).await?;
-        Ok(Subscription { conn, read_timeout })
     }
 
     /// Fetch and compatibility-check the session identity.
@@ -270,14 +244,7 @@ impl Subscription {
     /// Returns [`ControlError::Timeout`] when a version-aware subscription receives no frame before
     /// its liveness deadline, or a transport/protocol error if the stream is malformed.
     pub async fn recv(&mut self) -> Result<Option<micromux::SessionChange>, ControlError> {
-        let response = if let Some(timeout) = self.read_timeout {
-            tokio::time::timeout(timeout, self.conn.recv())
-                .await
-                .map_err(|_| ControlError::Timeout)??
-        } else {
-            self.conn.recv().await?
-        };
-        match response {
+        match self.next_response().await? {
             Some(Response::Change(change)) => Ok(Some(change)),
             Some(Response::Error { code, message }) => Err(ControlError::Unexpected(format!(
                 "subscription error {code:?}: {message}"
@@ -308,8 +275,7 @@ pub async fn probe_runtime_dir(runtime_dir: &Path) -> Result<Vec<EndpointProbe>,
 pub async fn probe_runtime_dirs(
     runtime_dirs: &[PathBuf],
 ) -> Result<Vec<EndpointProbe>, ControlError> {
-    let endpoints = platform::runtime_dir_endpoints(runtime_dirs)?;
-    Ok(probe_endpoints(&endpoints).await)
+    platform::probe_runtime_dirs(runtime_dirs).await
 }
 
 /// Probe known endpoints in order.
@@ -318,87 +284,10 @@ pub async fn probe_endpoints(endpoints: &[ControlEndpoint]) -> Vec<EndpointProbe
 }
 
 /// Probe one known endpoint.
-pub async fn probe_endpoint(endpoint: &ControlEndpoint) -> EndpointProbe {
-    enum ProbeError {
-        Connect(ControlError),
-        Describe(ControlError),
-    }
-
-    let outcome = tokio::time::timeout(PROBE_TIMEOUT, async {
-        let mut client = Client::connect(endpoint)
-            .await
-            .map_err(ProbeError::Connect)?;
-        client.describe().await.map_err(ProbeError::Describe)
-    })
-    .await;
-    match outcome {
-        Err(_) => EndpointProbe {
-            endpoint: endpoint.clone(),
-            result: EndpointProbeResult::Unreachable("probe timed out".to_string()),
-        },
-        Ok(Ok(info)) => EndpointProbe {
-            endpoint: endpoint.clone(),
-            result: EndpointProbeResult::Session(Box::new(info)),
-        },
-        Ok(Err(ProbeError::Describe(ControlError::ProtocolMismatch { peer, ours }))) => {
-            EndpointProbe {
-                endpoint: endpoint.clone(),
-                result: EndpointProbeResult::ProtocolMismatch { peer, ours },
-            }
-        }
-        Ok(Err(ProbeError::Connect(ControlError::Io(err))))
-            if is_hard_connection_error(&err) || !platform::endpoint_path_is_socket(endpoint) =>
-        {
-            EndpointProbe {
-                endpoint: endpoint.clone(),
-                result: EndpointProbeResult::Absent(absent_after_connect(endpoint, &err)),
-            }
-        }
-        Ok(Err(ProbeError::Describe(ControlError::Io(err)))) if is_hard_connection_error(&err) => {
-            EndpointProbe {
-                endpoint: endpoint.clone(),
-                result: EndpointProbeResult::Absent(format!("describe: {err}")),
-            }
-        }
-        Ok(Err(ProbeError::Describe(ControlError::Closed))) => EndpointProbe {
-            endpoint: endpoint.clone(),
-            result: EndpointProbeResult::Unreachable("closed before Describe".to_string()),
-        },
-        Ok(Err(ProbeError::Connect(err) | ProbeError::Describe(err))) => EndpointProbe {
-            endpoint: endpoint.clone(),
-            result: EndpointProbeResult::Unreachable(err.to_string()),
-        },
-    }
-}
-
-/// Describes an endpoint that nothing listens on, after pruning it when it is proven dead.
 ///
-/// A socket or file left behind by a crashed session is removed once its ownership lock shows
-/// that no session owns it; see [`crate::server::prune_dead_socket`].
-fn absent_after_connect(endpoint: &ControlEndpoint, err: &std::io::Error) -> String {
-    let reason = format!("connect: {err}");
-    let ControlEndpoint::Unix(path) = endpoint else {
-        return reason;
-    };
-    // A missing path leaves nothing to remove, and taking its lock would create a lock file.
-    if err.kind() == std::io::ErrorKind::NotFound {
-        return reason;
-    }
-    match crate::server::prune_dead_socket(path) {
-        Ok(true) => format!("{reason}; removed the dead endpoint"),
-        Ok(false) => reason,
-        Err(prune) => {
-            tracing::debug!(%prune, path = %path.display(), "cannot prune a dead endpoint");
-            reason
-        }
-    }
-}
-
-fn is_hard_connection_error(err: &std::io::Error) -> bool {
-    matches!(
-        err.kind(),
-        std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
-    )
+/// On a platform without a control transport, the endpoint is reported unreachable at once.
+pub async fn probe_endpoint(endpoint: &ControlEndpoint) -> EndpointProbe {
+    platform::probe_endpoint(endpoint).await
 }
 
 #[cfg(test)]

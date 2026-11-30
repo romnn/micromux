@@ -7,25 +7,14 @@ use crate::spec::StopSignal;
 /// Does nothing: Windows starts no cleanup-only shim, since only Unix has a shim.
 pub(super) fn kill_group(_child: &tokio::process::Child) {}
 
-/// The kill-on-close job that holds a direct cleanup's process tree, which closing it terminates.
-pub(super) struct ProcessJob {
-    #[expect(
-        dead_code,
-        reason = "held only so the job, and with it the cleanup's process tree, lives until the \
-                  cleanup ended"
-    )]
-    job: win32job::Job,
-}
+pub(super) use win32job::Job as ProcessJob;
 
-impl ProcessJob {
-    pub(super) fn attach(child: &tokio::process::Child) -> Result<Self, String> {
-        let handle = child
-            .raw_handle()
-            .ok_or_else(|| "the cleanup exposed no process handle".to_string())?;
-        let job = crate::windows_job::attach_kill_on_close(handle as isize)
-            .map_err(|err| err.to_string())?;
-        Ok(Self { job })
-    }
+/// Puts a direct cleanup's process tree in a kill-on-close job, which closing terminates.
+pub(super) fn attach_job(child: &tokio::process::Child) -> Result<ProcessJob, String> {
+    let handle = child
+        .raw_handle()
+        .ok_or_else(|| "the cleanup exposed no process handle".to_string())?;
+    crate::windows_job::attach_kill_on_close(handle as isize).map_err(|err| err.to_string())
 }
 
 /// Waits for a directly run cleanup, terminating its job once it runs past `timeout`, and

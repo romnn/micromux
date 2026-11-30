@@ -12,7 +12,7 @@ pub(super) fn path_bytes(path: &Path) -> Cow<'_, [u8]> {
 /// WSAEPROTONOSUPPORT.
 pub(super) const IPV6_UNSUPPORTED_ERRORS: [i32; 2] = [10047, 10043];
 
-/// Does nothing: Windows makes a rename durable without syncing its directory.
+/// Does nothing: the Windows side syncs no directory after a rename.
 #[expect(
     clippy::unnecessary_wraps,
     reason = "syncing a Unix directory is fallible; one signature keeps the caller portable"

@@ -828,12 +828,12 @@ impl ConfigError {
                     Label::primary(file_id, span.clone())
                         .with_message(format!("expected {expected}")),
                 ])
-                .with_notes(vec![unindent::unindent(&format!(
+                .with_notes(vec![indoc::formatdoc!(
                     "
-                    expected type {expected}
-                       found type `{found:?}`
+                        expected type {expected}
+                           found type `{found:?}`
                     "
-                ))]),
+                )]),
         ]
     }
 

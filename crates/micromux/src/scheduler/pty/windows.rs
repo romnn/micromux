@@ -126,29 +126,21 @@ pub(super) fn spawn_child<'a>(
         .map_err(|err| Error::operation("failed to spawn in pty", err))
 }
 
-/// The kill-on-close job that terminates the service's remaining process tree once the run
-/// ended.
-pub(super) struct ProcessJob {
-    #[expect(
-        dead_code,
-        reason = "held only so the job, and with it the service's process tree, lives until the \
-                  run ended"
-    )]
-    job: win32job::Job,
-}
+pub(super) use win32job::Job as ProcessJob;
 
-impl ProcessJob {
-    pub(super) fn attach(child: &(dyn portable_pty::Child + Send + Sync)) -> Result<Self, Error> {
-        let handle = child.as_raw_handle().ok_or_else(|| {
-            Error::operation(
-                "failed to contain service process",
-                "child did not expose a process handle",
-            )
-        })?;
-        let job = crate::windows_job::attach_kill_on_close(handle as isize)
-            .map_err(|err| Error::operation("failed to contain service process", err))?;
-        Ok(Self { job })
-    }
+/// Puts the service's process tree in a kill-on-close job, which terminates what remains of it
+/// once the run ended.
+pub(super) fn attach_job(
+    child: &(dyn portable_pty::Child + Send + Sync),
+) -> Result<ProcessJob, Error> {
+    let handle = child.as_raw_handle().ok_or_else(|| {
+        Error::operation(
+            "failed to contain service process",
+            "child did not expose a process handle",
+        )
+    })?;
+    crate::windows_job::attach_kill_on_close(handle as isize)
+        .map_err(|err| Error::operation("failed to contain service process", err))
 }
 
 /// Windows needs nothing beyond the pid to stop the spawned child.
@@ -163,7 +155,7 @@ impl LeaderIdentity {
 
 /// The spawned process the supervisor stops, which the backend terminates.
 ///
-/// Its job terminates the rest of the process tree, see [`ProcessJob`].
+/// Its job terminates the rest of the process tree, see [`attach_job`].
 pub(super) struct ProcessTarget {
     killer: Box<dyn portable_pty::ChildKiller + Send + Sync>,
     pid: Option<u32>,
@@ -218,7 +210,6 @@ impl ProcessTarget {
         _service_id: &ServiceID,
         _run_id: RunId,
         _kill_deadline: Option<tokio::time::Instant>,
-        _pty_shutdown: &mut Option<super::PtyShutdown>,
     ) -> Ready<()> {
         std::future::ready(())
     }

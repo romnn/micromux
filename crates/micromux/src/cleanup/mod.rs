@@ -649,7 +649,7 @@ async fn run_direct(task: &CleanupTask, tail: &mut Option<LogTail>) -> CleanupOu
         Ok(child) => child,
         Err(err) => return cannot_run(err.to_string()),
     };
-    let job = match platform::ProcessJob::attach(&child) {
+    let job = match platform::attach_job(&child) {
         Ok(job) => job,
         Err(error) => {
             let _ = child.start_kill();
@@ -970,6 +970,11 @@ mod tests {
     #[test]
     fn the_wait_is_bounded_by_the_longest_cleanup() -> eyre::Result<()> {
         let config = |cleanup: &str| -> eyre::Result<crate::ConfigFile<usize>> {
+            // The cleanup's keys, which the template indents below `db`.
+            let cleanup = cleanup
+                .lines()
+                .flat_map(|line| ["    ", line, "\n"])
+                .collect::<String>();
             let yaml = indoc::formatdoc!(
                 "
                     version: 1
@@ -992,11 +997,19 @@ mod tests {
 
         // No cleanup, or a short one
         assert_eq!(previous_cleanup_bound(&config("")?), default + slack);
-        let short = "    cleanup:\n      command: [\"true\"]\n      timeout: 5s\n";
+        let short = indoc::indoc! {r#"
+            cleanup:
+              command: ["true"]
+              timeout: 5s
+        "#};
         assert_eq!(previous_cleanup_bound(&config(short)?), default + slack);
 
         // A long cleanup counts with its service's stop grace period.
-        let long = "    cleanup:\n      command: [\"true\"]\n      timeout: 10m\n";
+        let long = indoc::indoc! {r#"
+            cleanup:
+              command: ["true"]
+              timeout: 10m
+        "#};
         assert_eq!(
             previous_cleanup_bound(&config(long)?),
             Duration::from_secs(30 + 600) + slack

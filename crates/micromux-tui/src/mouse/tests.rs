@@ -200,10 +200,8 @@ async fn clicks_select_services_and_focus_the_pane_under_them() -> eyre::Result<
 async fn service_clicks_follow_the_list_when_it_scrolls() -> eyre::Result<()> {
     let mut services = String::new();
     for index in 0..40 {
-        writeln!(
-            services,
-            "  svc{index:02}:\n    command: [\"sleep\", \"30\"]"
-        )?;
+        writeln!(services, "  svc{index:02}:")?;
+        writeln!(services, "    command: [\"sleep\", \"30\"]")?;
     }
     let mut app = app(&indoc::formatdoc!(
         r"
@@ -717,10 +715,8 @@ async fn an_unwrapped_line_is_copied_whole_past_the_panes_edge() -> eyre::Result
 async fn a_second_click_in_a_scrolled_list_picks_the_same_service() -> eyre::Result<()> {
     let mut services = String::new();
     for index in 0..40 {
-        writeln!(
-            services,
-            "  svc{index:02}:\n    command: [\"sleep\", \"30\"]"
-        )?;
+        writeln!(services, "  svc{index:02}:")?;
+        writeln!(services, "    command: [\"sleep\", \"30\"]")?;
     }
     let mut app = app(&indoc::formatdoc!(
         r"
@@ -824,10 +820,8 @@ async fn a_blank_last_line_keeps_the_selection_on_its_text() -> eyre::Result<()>
 async fn a_taller_pane_scrolls_the_services_list_back_up() -> eyre::Result<()> {
     let mut services = String::new();
     for index in 0..40 {
-        writeln!(
-            services,
-            "  svc{index:02}:\n    command: [\"sleep\", \"30\"]"
-        )?;
+        writeln!(services, "  svc{index:02}:")?;
+        writeln!(services, "    command: [\"sleep\", \"30\"]")?;
     }
     let mut app = app(&indoc::formatdoc!(
         r"
@@ -1112,10 +1106,8 @@ async fn a_wrapped_selection_is_dropped_when_a_resize_rewraps_it() -> eyre::Resu
 async fn one_notch_is_one_step_however_many_events_the_terminal_sends() -> eyre::Result<()> {
     let mut services = String::new();
     for index in 0..20 {
-        writeln!(
-            services,
-            "  svc{index:02}:\n    command: [\"sleep\", \"30\"]"
-        )?;
+        writeln!(services, "  svc{index:02}:")?;
+        writeln!(services, "    command: [\"sleep\", \"30\"]")?;
     }
     let mut app = app(&indoc::formatdoc!(
         r"
@@ -2141,10 +2133,8 @@ fn share(app: &mut App, indexes: &[usize], read: crate::reservation::Reservation
 fn shared_app(count: usize) -> eyre::Result<App> {
     let mut services = String::new();
     for index in 0..count {
-        writeln!(
-            services,
-            "  svc{index:02}:\n    command: [\"sleep\", \"30\"]"
-        )?;
+        writeln!(services, "  svc{index:02}:")?;
+        writeln!(services, "    command: [\"sleep\", \"30\"]")?;
     }
     let mut app = app(&indoc::formatdoc!(
         r"

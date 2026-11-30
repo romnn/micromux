@@ -264,7 +264,13 @@ fn job_group(written: &[u8]) -> eyre::Result<i32> {
             let digits = rest.split(|c: char| !c.is_ascii_digit()).next()?;
             digits.parse().ok()
         })
-        .ok_or_else(|| eyre::eyre!("the wrapper printed no job:\n{text}"))
+        .ok_or_else(|| {
+            eyre::eyre!(indoc::formatdoc!(
+                r"
+                    the wrapper printed no job:
+                    {text}"
+            ))
+        })
 }
 
 /// Whether `needle` occurs in `haystack`.
@@ -375,7 +381,12 @@ fn find(screen: &vt100::Screen, needle: &str) -> eyre::Result<(u16, u16)> {
             return Ok((u16::try_from(column)?, u16::try_from(row)?));
         }
     }
-    eyre::bail!("{needle:?} is not on screen:\n{}", screen.contents())
+    eyre::bail!(indoc::formatdoc!(
+        r"
+            {needle:?} is not on screen:
+            {}",
+        screen.contents()
+    ))
 }
 
 /// The SGR mouse report for button `code` at a zero-based cell, pressed or released.

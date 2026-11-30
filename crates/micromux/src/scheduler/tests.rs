@@ -6512,6 +6512,12 @@ async fn a_missing_healthcheck_is_judged_by_the_running_process() -> eyre::Resul
     let dir = tempfile::tempdir()?;
     let config_path = dir.path().join("micromux.yaml");
     let yaml = |healthcheck: &str| {
+        // The healthcheck's keys, which the template indents below `db`, each on a line of its
+        // own after the command.
+        let healthcheck = healthcheck
+            .lines()
+            .flat_map(|line| ["\n    ", line])
+            .collect::<String>();
         indoc::formatdoc!(
             r#"
                 version: "1"
@@ -6549,7 +6555,10 @@ async fn a_missing_healthcheck_is_judged_by_the_running_process() -> eyre::Resul
 
     fs::write(
         &config_path,
-        yaml("\n    healthcheck:\n      test: [\"CMD\", \"true\"]\n      interval: 100ms"),
+        yaml(indoc::indoc! {r#"
+            healthcheck:
+              test: ["CMD", "true"]
+              interval: 100ms"#}),
     )?;
     reconcile_accepted(harness.control.reconcile_config(Caller::Local, false).await)?;
     assert_eq!(

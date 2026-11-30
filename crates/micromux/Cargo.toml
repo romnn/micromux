@@ -63,7 +63,7 @@ tracing.workspace = true
 
 # diagnostics
 codespan-reporting.workspace = true
-unindent = "0"
+indoc.workspace = true
 
 # async runtime
 tokio.workspace = true
@@ -83,7 +83,6 @@ chrono = { workspace = true, features = ["clock"] }
 tokio = { workspace = true, features = ["test-util"] }
 color-eyre.workspace = true
 dotenvy = "0.15"
-indoc.workspace = true
 jsonschema = { version = "0", default-features = false }
 serde_yaml = "0"
 similar-asserts.workspace = true

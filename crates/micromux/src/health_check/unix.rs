@@ -11,14 +11,12 @@ pub(crate) fn lead_own_group(command: &mut tokio::process::Command) {
 /// Unix needs no job object: a probe's processes are reached through its process group.
 pub(super) struct ProcessJob;
 
-impl ProcessJob {
-    #[expect(
-        clippy::unnecessary_wraps,
-        reason = "attaching the Windows job is fallible; one constructor keeps the caller portable"
-    )]
-    pub(super) fn attach(_process: &tokio::process::Child) -> io::Result<Self> {
-        Ok(Self)
-    }
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "attaching the Windows job is fallible; one constructor keeps the caller portable"
+)]
+pub(super) fn attach_job(_process: &tokio::process::Child) -> io::Result<ProcessJob> {
+    Ok(ProcessJob)
 }
 
 /// Kills the process group the probe leads, unless the probe was already reaped.

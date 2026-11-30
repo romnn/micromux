@@ -1,6 +1,5 @@
 //! The server on platforms without a control transport, which binds nothing.
 
-use std::path::Path;
 use std::sync::Arc;
 
 use tokio_util::sync::CancellationToken;
@@ -41,15 +40,6 @@ pub(super) fn hold_unclaimed_project(
     _config_path: &crate::CanonicalConfigPath,
 ) -> Result<Option<super::UnclaimedProject>, ControlError> {
     Err(ControlError::Unsupported)
-}
-
-/// Prunes nothing, since named pipes vanish with their owner.
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "keeps one signature with the Unix implementation, whose pruning can fail"
-)]
-pub(super) fn prune_dead_socket(_socket_path: &Path) -> std::io::Result<bool> {
-    Ok(false)
 }
 
 #[expect(

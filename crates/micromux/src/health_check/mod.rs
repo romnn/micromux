@@ -936,7 +936,7 @@ async fn run(
             source: ErrorReason::Spawn(source),
         }
     })?;
-    let process_job = platform::ProcessJob::attach(&process).map_err(|source| {
+    let process_job = platform::attach_job(&process).map_err(|source| {
         emit_spawn_failed(&params.sink, attempt, &source);
         Error {
             command: command.clone(),

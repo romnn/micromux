@@ -11,8 +11,6 @@ use nix::unistd::Pid;
 use crate::process_tree::{Descendant, ProcessStamp};
 use crate::scheduler::{RunId, ServiceID};
 
-use super::super::PtyShutdown;
-
 /// Delay between post-SIGKILL verification rounds, long enough for the kernel to
 /// reparent and reap killed orphans.
 pub(super) const KILL_VERIFICATION_INTERVAL: Duration = Duration::from_millis(200);
@@ -213,18 +211,15 @@ impl ProcessTarget {
     /// Kills the retained descendants that outlived the leader, once the leader exited.
     ///
     /// The kill must land before `Exited`, see [`reap_retained`].
-    /// The writer is released first so the grace wait cannot pin PTY input meanwhile.
-    /// Extending — not replacing — the unverified stamps preserves the escalation's for the
-    /// verification tail; after escalation the retained set is empty and this reap contributes
-    /// nothing further.
+    /// The stamps it kills are appended to those recorded during escalation, which the
+    /// verification tail confirms together.
+    /// After an escalation the retained set is empty, so this reap adds nothing.
     pub(in crate::scheduler::pty) async fn reap_escapees(
         &mut self,
         service_id: &ServiceID,
         run_id: RunId,
         kill_deadline: Option<tokio::time::Instant>,
-        pty_shutdown: &mut Option<PtyShutdown>,
     ) {
-        drop(pty_shutdown.take());
         let remaining = std::mem::take(&mut self.retained);
         let reaped = reap_retained(
             service_id,

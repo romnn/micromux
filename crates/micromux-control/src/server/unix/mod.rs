@@ -379,7 +379,7 @@ fn try_lock_owner(lock_file: &std::fs::File) -> std::io::Result<bool> {
 /// older versions cannot detect that.
 /// Discovery never lists lock files, so they are invisible, and their number is bounded by the
 /// configs that ever ran.
-pub(super) fn prune_dead_socket(socket_path: &Path) -> std::io::Result<bool> {
+pub(crate) fn prune_dead_socket(socket_path: &Path) -> std::io::Result<bool> {
     let lock_file = open_endpoint_lock(socket_path)?;
     match fs2::FileExt::try_lock_shared(&lock_file) {
         Ok(()) => {}

@@ -54,27 +54,25 @@ cfg_select! {
             })
         }
     }
-    target_os = "linux" => {
-        fn spawn_paths(anchor: &File) -> io::Result<SpawnPaths> {
-            use std::os::fd::AsRawFd as _;
-
-            let path = Path::new("/proc/self/fd").join(anchor.as_raw_fd().to_string());
-            // Linux spawns from the descriptor path, so read back where the directory really is
-            // for the program paths a PTY child resolves without it.
-            let real_path = std::fs::read_link(&path)?;
-            Ok(SpawnPaths { path, real_path })
-        }
-    }
     _ => {
         fn spawn_paths(anchor: &File) -> io::Result<SpawnPaths> {
             use std::os::fd::AsRawFd as _;
 
-            let path = Path::new("/dev/fd").join(anchor.as_raw_fd().to_string());
+            let base = if cfg!(target_os = "linux") {
+                "/proc/self/fd"
+            } else {
+                "/dev/fd"
+            };
+            let path = Path::new(base).join(anchor.as_raw_fd().to_string());
+            // Linux spawns from the descriptor path, so read back where the directory really is
+            // for the program paths a PTY child resolves without it.
             // Other Unix systems offer no portable way to read the real path back.
-            Ok(SpawnPaths {
-                real_path: path.clone(),
-                path,
-            })
+            let real_path = if cfg!(target_os = "linux") {
+                std::fs::read_link(&path)?
+            } else {
+                path.clone()
+            };
+            Ok(SpawnPaths { path, real_path })
         }
     }
 }

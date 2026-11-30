@@ -563,7 +563,13 @@ mod tests {
 
         writer.writer.fail_at = usize::MAX;
         writer.write_record(b"{\"seq\":3}\n")?;
-        assert_eq!(writer.writer.bytes, b"{\"seq\":1}\n{\"seq\":3}\n");
+        assert_eq!(
+            writer.writer.bytes,
+            indoc::indoc! {br#"
+                {"seq":1}
+                {"seq":3}
+            "#}
+        );
         Ok(())
     }
 

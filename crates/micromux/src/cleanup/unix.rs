@@ -69,14 +69,12 @@ pub(super) fn kill_group(child: &tokio::process::Child) {
 /// Unix needs no job object: a direct cleanup's processes are reached through its process group.
 pub(super) struct ProcessJob;
 
-impl ProcessJob {
-    #[expect(
-        clippy::unnecessary_wraps,
-        reason = "attaching the Windows job is fallible; one constructor keeps the caller portable"
-    )]
-    pub(super) fn attach(_child: &tokio::process::Child) -> Result<Self, String> {
-        Ok(Self)
-    }
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "attaching the Windows job is fallible; one constructor keeps the caller portable"
+)]
+pub(super) fn attach_job(_child: &tokio::process::Child) -> Result<ProcessJob, String> {
+    Ok(ProcessJob)
 }
 
 /// Waits for a directly run cleanup, stopping it once it runs past `timeout`, and returns its

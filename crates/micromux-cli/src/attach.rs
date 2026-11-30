@@ -154,8 +154,13 @@ fn format_ambiguous(ambiguous: &AmbiguousSelection) -> String {
     for session in &ambiguous.candidates {
         let _ = write!(
             message,
-            "\n  {} (pid {}, config {})\n    selectors: --session pid:{} | --session name:{} | --session hash:{}",
-            session.name, session.pid, session.config_path, session.pid, session.name, session.id,
+            "\n  {} (pid {}, config {})",
+            session.name, session.pid, session.config_path,
+        );
+        let _ = write!(
+            message,
+            "\n    selectors: --session pid:{} | --session name:{} | --session hash:{}",
+            session.pid, session.name, session.id,
         );
     }
     message

@@ -13,6 +13,7 @@ cfg_select! {
         use unix as platform;
 
         pub use unix::{claim_project_at, hold_unclaimed_project_at};
+        pub(crate) use unix::prune_dead_socket;
     }
     _ => {
         mod unsupported;
@@ -218,15 +219,6 @@ pub fn hold_unclaimed_project(
     config_path: &CanonicalConfigPath,
 ) -> Result<Option<UnclaimedProject>, ControlError> {
     platform::hold_unclaimed_project(config_path)
-}
-
-/// Unlinks a dead endpoint's leftover socket when its ownership lock proves no session owns it,
-/// and returns whether it removed one.
-///
-/// A held lock, from a running or still starting session, keeps the socket.
-/// Named pipes vanish with their owner, so only Unix sockets can be left behind.
-pub(crate) fn prune_dead_socket(socket_path: &Path) -> std::io::Result<bool> {
-    platform::prune_dead_socket(socket_path)
 }
 
 /// The control server. Cheap to clone-share via `Arc`.
