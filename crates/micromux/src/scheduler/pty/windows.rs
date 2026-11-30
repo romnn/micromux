@@ -138,18 +138,32 @@ impl PtySlave {
     }
 }
 
-/// Closes the PTY's master on a thread of its own, since closing a pseudoconsole can block on
-/// older Windows until its output was read, which the run's reader keeps doing meanwhile.
-pub(super) fn close_master(master: Box<dyn portable_pty::MasterPty + Send>) {
-    // A thread that cannot start drops its closure, which closes the master here instead.
-    let spawned = std::thread::Builder::new()
-        .name("micromux-pty-close".to_string())
-        .spawn(move || drop(master));
-    if let Err(err) = spawned {
-        tracing::warn!(
-            ?err,
-            "cannot close the pty on a thread of its own; closed it here"
-        );
+/// The thread that closes a PTY's master, since closing a pseudoconsole can block on older
+/// Windows until its output was read, which the run's reader keeps doing meanwhile.
+///
+/// It starts with the terminal, so the close never falls back to the thread that asks for it.
+pub(super) struct MasterCloser(std::sync::mpsc::Sender<Box<dyn portable_pty::MasterPty + Send>>);
+
+impl MasterCloser {
+    pub(super) fn start() -> Result<Self, Error> {
+        let (master_tx, master_rx) =
+            std::sync::mpsc::channel::<Box<dyn portable_pty::MasterPty + Send>>();
+        std::thread::Builder::new()
+            .name("micromux-pty-close".to_string())
+            // A terminal that is dropped before it hands its master over ends the thread too.
+            .spawn(move || drop(master_rx.recv()))
+            .map_err(|err| Error::operation("failed to start the pty close thread", err))?;
+        Ok(Self(master_tx))
+    }
+
+    /// Hands `master` to the thread, which closes it.
+    pub(super) fn close(&self, master: Box<dyn portable_pty::MasterPty + Send>) {
+        // The thread waits for this one master, so it is gone only after a panic.
+        // The master then leaks rather than close here, where the close could block.
+        if let Err(std::sync::mpsc::SendError(master)) = self.0.send(master) {
+            tracing::error!("the pty close thread is gone; leaving the pty open");
+            std::mem::forget(master);
+        }
     }
 }
 

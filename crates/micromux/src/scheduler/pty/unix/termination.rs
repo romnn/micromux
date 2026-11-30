@@ -60,6 +60,10 @@ impl LeaderIdentity {
 /// descendants that escaped the group.
 ///
 /// It signals the leader by its pid, so its owner calls it only while the leader is unreaped.
+///
+/// Its default targets nothing, which is what a run's child keeps once it handed its target to
+/// the reaper.
+#[derive(Default)]
 pub(super) struct ProcessTarget {
     pub(super) pid: Option<u32>,
     pub(super) process_group_leader_id: Option<i32>,
@@ -117,12 +121,11 @@ impl ProcessTarget {
 
     /// Force-kills the leader, its group, and every descendant a synchronous sweep can reach.
     ///
-    /// Used when a run loses the owner of its child, whose `Drop` may run outside a runtime and
-    /// therefore cannot await: the walk and expansion run inline on the caller's thread.
+    /// The reaper calls it for a direct child whose run lost its owner, on its own thread, since
+    /// the walk and expansion block on the process table.
     /// The child has been executing since spawn and may already have forked or escaped the group,
     /// so a non-sweeping shortcut here would leak those descendants.
-    /// Losing an owner is rare enough that blocking the caller for the scans is acceptable; no
-    /// verification tail exists on this path.
+    /// No verification tail exists on this path.
     pub(super) fn force_kill(&mut self) {
         // Walk before the kill: the walk needs the leader alive to be trustworthy.
         let retained = self

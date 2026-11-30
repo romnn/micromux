@@ -24,7 +24,7 @@
 
 use std::ffi::OsString;
 use std::io::{self, Read as _, Write as _};
-use std::os::fd::{AsFd as _, AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 
@@ -229,14 +229,10 @@ impl Lifecycle {
     /// It shuts the channel down for writing only, so a report the shim sends later still
     /// arrives.
     pub(crate) fn request_stop(&self) {
+        // The shutdown takes no new fd, so it reaches the shim even when the process has none
+        // left.
         // A shim that already exited has nothing left to stop.
-        // The shutdown belongs to the socket, which a duplicate shares.
-        let shutdown = self
-            .stream
-            .as_fd()
-            .try_clone_to_owned()
-            .and_then(|stream| UnixStream::from(stream).shutdown(std::net::Shutdown::Write));
-        if let Err(err) = shutdown {
+        if let Err(err) = rustix::net::shutdown(&self.stream, rustix::net::Shutdown::Write) {
             tracing::debug!(?err, "the containment shim is gone before its stop request");
         }
     }
@@ -362,6 +358,7 @@ impl ShimEnd {
 
 #[cfg(test)]
 mod tests {
+    use std::os::fd::AsRawFd as _;
     use std::os::unix::net::UnixStream;
     use std::path::Path;
     use std::time::Duration;
@@ -450,6 +447,37 @@ mod tests {
         assert!(requested, "the stop request was not read");
         assert!(!closed_after_request, "a stop request read as a death");
         assert!(shim.supervisor_closed(), "a death read as a stop request");
+        Ok(())
+    }
+
+    /// A stop request takes no new fd, so it reaches the shim of a process that has none left,
+    /// whose shim would otherwise run on until the supervisor's watchdog kills it.
+    #[tokio::test]
+    async fn a_stop_request_needs_no_free_fd() -> eyre::Result<()> {
+        use rustix::process::{Resource, getrlimit, setrlimit};
+
+        let (start, shim) = channel()?;
+        let lifecycle = start.into_lifecycle();
+
+        // The descriptors below the lowest free one are all open, so a soft limit there leaves
+        // no fd to take, as under `EMFILE`.
+        let probe = std::fs::File::open("/dev/null")?;
+        let lowest_free = probe.as_raw_fd();
+        drop(probe);
+        let limit = getrlimit(Resource::Nofile);
+        setrlimit(
+            Resource::Nofile,
+            rustix::process::Rlimit {
+                current: Some(u64::try_from(lowest_free)?),
+                maximum: limit.maximum,
+            },
+        )?;
+        let exhausted = std::fs::File::open("/dev/null").is_err();
+        lifecycle.request_stop();
+        setrlimit(Resource::Nofile, limit)?;
+
+        assert!(exhausted, "a descriptor was still free");
+        assert!(shim.stop_requested(), "the stop request was not read");
         Ok(())
     }
 

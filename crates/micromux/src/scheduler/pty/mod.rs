@@ -13,9 +13,9 @@ use tokio::sync::mpsc;
 
 mod run;
 
-#[cfg(all(test, unix))]
-pub(super) use run::stalls;
 pub(super) use run::{FenceSource, RunParams, spawn_run};
+#[cfg(all(test, unix))]
+pub(super) use run::{LAUNCH_TIMEOUT, stalls};
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Error {
@@ -57,7 +57,9 @@ cfg_select! {
     }
 }
 
-use platform::{PtyCancellation, PtyOutputReader, Registrations, WriterEndpoint, open_pty_writer};
+use platform::{
+    MasterCloser, PtyCancellation, PtyOutputReader, Registrations, WriterEndpoint, open_pty_writer,
+};
 
 const ALT_SCREEN_MAX_UPDATES_PER_SEC: u32 = 4;
 const PTY_LOG_LINE_MAX_BYTES: usize = 16 * 1024;
@@ -119,6 +121,7 @@ pub(crate) struct PtyHandles {
 struct Terminal {
     /// The master, until it is closed.
     master: Option<Box<dyn portable_pty::MasterPty + Send>>,
+    closer: MasterCloser,
     write_queue: SharedPtyWriteQueue,
     /// The terminal's size, which the reader's emulator follows too.
     size: Arc<AtomicU32>,
@@ -146,6 +149,7 @@ impl PtyHandles {
             run_id,
             events_tx,
         } = input;
+        let closer = MasterCloser::start()?;
         let (endpoint, writer_cancellation) = WriterEndpoint::new(master.as_ref(), writer)?;
 
         let (writer_tx, writer_rx) = std_mpsc::sync_channel(PTY_WRITE_QUEUE_CAPACITY);
@@ -162,6 +166,7 @@ impl PtyHandles {
         );
         let terminal = Terminal {
             master: Some(master),
+            closer,
             write_queue: Arc::clone(&write_queue),
             size,
             reader_cancellation: log_reader.cancellation.clone(),
@@ -210,7 +215,7 @@ impl Terminal {
         self.writer_cancellation.cancel();
         self.write_queue.lock().take();
         if let Some(master) = self.master.take() {
-            platform::close_master(master);
+            self.closer.close(master);
         }
     }
 

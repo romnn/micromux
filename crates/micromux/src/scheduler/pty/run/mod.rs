@@ -28,6 +28,7 @@ use super::{
     ChildEvent, Error, HEALTH_TASK_STOP_TIMEOUT, LogReaderHandle, PTY_HANGUP_AFTER_ESCALATION,
     PtyHandles, Registrations, Spawn, Terminal,
 };
+use crate::cleanup::{CleanupOutcome, CleanupTask, PreparedCleanup};
 use crate::containment::PendingStart;
 use crate::model::RunSink;
 use crate::scheduler::{ProcessEvent, RunEnd, RunId, ServiceID};
@@ -39,7 +40,7 @@ use crate::service::{Service, SpawnWorkingDirectory};
 /// A launch takes milliseconds; the bound reports a launch held up by a slow filesystem, a loaded
 /// host or a wedged shim as a failed start, while the run still owns whatever the launch starts
 /// late.
-pub(super) const LAUNCH_TIMEOUT: Duration = Duration::from_secs(10);
+pub(in crate::scheduler) const LAUNCH_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Where a run locks the fence of the resource its service needs.
 pub(in crate::scheduler) struct FenceSource {
@@ -112,12 +113,11 @@ impl Notices {
         });
     }
 
-    fn cleanup_started(&self, exit_code: i32, exited_at: tokio::time::Instant) {
+    fn cleanup_started(&self, exit_code: i32) {
         self.send(ProcessEvent::CleanupStarted {
             service_id: self.service_id.clone(),
             run_id: self.run_id,
             exit_code,
-            exited_at,
         });
     }
 
@@ -294,12 +294,11 @@ async fn run(params: RunParams) {
     let mut stop: Option<Stop> = None;
     let mut hangup_at: Option<tokio::time::Instant> = None;
     let mut size_open = true;
+    let stopping = || shutdown.is_cancelled() || terminate.is_cancelled();
     let exit_code = loop {
         // A run reports its start, and probes it, only while nothing stops it.
         if exec == Exec::Started
-            && let Some(handles) = handles.take_if(|_| {
-                !launch_failed && !shutdown.is_cancelled() && !terminate.is_cancelled()
-            })
+            && let Some(handles) = handles.take_if(|_| !launch_failed && !stopping())
         {
             notices.started(pid, handles);
             health_task = spawn_health_task(HealthTask {
@@ -375,8 +374,6 @@ async fn run(params: RunParams) {
         }
     };
     let exited_at = tokio::time::Instant::now();
-    // Ends the probe.
-    terminate.cancel();
     // A shim that reported right before it exited may have been reaped before its report was
     // read; what it sent is queued by now.
     if exec == Exec::Pending {
@@ -392,17 +389,27 @@ async fn run(params: RunParams) {
             None => exec,
         };
     }
+    // A start read only after the reap is still reported, ahead of the end, so a dependent that
+    // waits for it sees it; nothing probes the process, which is gone.
+    if exec == Exec::Started
+        && let Some(handles) = handles.take_if(|_| !launch_failed && !stopping())
+    {
+        notices.started(pid, handles);
+    }
+    // Ends the probe.
+    terminate.cancel();
 
     // Only a process that started its command has something to clean up.
     // The cleanup goes to its shim first, so a supervisor that dies during the reap below still
     // leaves it to run; the fence goes with it.
-    let cleanup = service
+    let cleanup = match service
         .spec
         .cleanup
         .clone()
         .filter(|_| exec == Exec::Started)
-        .map(|spec| {
-            crate::cleanup::CleanupTask {
+    {
+        Some(spec) => Some(
+            prepare_cleanup(CleanupTask {
                 spec,
                 run_generation: run_id.get(),
                 stop_signal: service.spec.stop_signal,
@@ -410,11 +417,13 @@ async fn run(params: RunParams) {
                 working_dir,
                 sink,
                 fence: child.take_fence(),
-            }
-            .prepare()
-        });
+            })
+            .await,
+        ),
+        None => None,
+    };
     if cleanup.is_some() {
-        notices.cleanup_started(exit_code, exited_at);
+        notices.cleanup_started(exit_code);
     }
     // Input stops and the master closes, while the reader drains what the terminal still holds.
     terminal.release();
@@ -427,7 +436,8 @@ async fn run(params: RunParams) {
     }
     stop_health_task(service_id, &mut health_task).await;
     let cleanup = match cleanup {
-        Some(cleanup) => Some(cleanup.run().await),
+        Some(Ok(cleanup)) => Some(cleanup.run().await),
+        Some(Err(outcome)) => Some(outcome),
         None => None,
     };
     notices.exited(RunEnd {
@@ -444,6 +454,30 @@ async fn run(params: RunParams) {
     // Best-effort tail: the kills themselves already landed before `Exited`, so a runtime
     // teardown cutting this short loses only the retry rounds and the leak warning.
     child.verify_kills(service_id, run_id).await;
+}
+
+/// Prepares the run's cleanup on a thread of its own, since opening the cleanup's log and spawning
+/// its shim block, and a task blocked in them could not be aborted.
+///
+/// Returns the outcome of a cleanup that could not be prepared.
+async fn prepare_cleanup(cleanup: CleanupTask) -> Result<PreparedCleanup, CleanupOutcome> {
+    let (prepared_tx, prepared_rx) = oneshot::channel();
+    let runtime = tokio::runtime::Handle::current();
+    std::thread::Builder::new()
+        .name("micromux-cleanup".to_string())
+        .spawn(move || {
+            // Spawning the cleanup's shim registers it with the runtime.
+            let _entered = runtime.enter();
+            // A run whose task is gone drops the prepared cleanup, whose shim then runs the
+            // cleanup on its own.
+            if prepared_tx.send(cleanup.prepare()).is_err() {
+                tracing::debug!("the run's task is gone before its cleanup was prepared");
+            }
+        })
+        .map_err(|err| CleanupOutcome::failed(format!("cannot start the cleanup thread: {err}")))?;
+    prepared_rx.await.map_err(|_| {
+        CleanupOutcome::failed("the cleanup thread ended without preparing the cleanup".to_string())
+    })
 }
 
 /// What a run's probe needs.

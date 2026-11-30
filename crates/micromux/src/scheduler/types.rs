@@ -77,8 +77,6 @@ pub(crate) enum ProcessEvent {
         service_id: ServiceID,
         run_id: RunId,
         exit_code: i32,
-        /// When the run's task saw the process exit.
-        exited_at: tokio::time::Instant,
     },
     Exited {
         service_id: ServiceID,

@@ -18,9 +18,12 @@ use crate::test_util::{service_config, spanned_string};
 /// A stand-in for the shim, which `bash` runs as `__shim` from the run's working directory, so no
 /// freshly written executable is ever executed.
 ///
-/// It records its pid and the stop signals it gets, waits while `$SHIM_HOLD` exists, reports as
-/// `$SHIM_REPORT` says (`started`, `failed`, or `none`), and then waits for its channel's end of
-/// file, which it records as `closed` before it exits.
+/// It records its pid and the stop signals it gets, waits while `$SHIM_HOLD` exists, and reports
+/// as `$SHIM_REPORT` says (`started`, `failed`, or `none`).
+/// It exits right after a `failed` report, and after a `started` one for `started-exit`, as a shim
+/// whose command exits at once does.
+/// Otherwise it waits for its channel's end of file, which it records as `closed` before it
+/// exits.
 /// It ignores its terminal's hangup, which a closed terminal sends the session leader.
 const SHIM: &str = indoc::indoc! {r#"
     for fd; do :; done
@@ -32,6 +35,7 @@ const SHIM: &str = indoc::indoc! {r#"
     while [ -e "$SHIM_HOLD" ]; do sleep 0.01; done
     case "$SHIM_REPORT" in
         started) printf '\001\000\000\000\000' >&"$fd" ;;
+        started-exit) printf '\001\000\000\000\000' >&"$fd"; exit 0 ;;
         failed) printf '\002\002\000\000\000' >&"$fd"; exit 127 ;;
     esac
     cat <&"$fd" > /dev/null
@@ -300,6 +304,47 @@ async fn a_shim_killed_without_a_report_runs_no_cleanup() -> eyre::Result<()> {
         "a command that never ran was cleaned up"
     );
     assert!(reaped(shim), "the shim was not reaped");
+    Ok(())
+}
+
+/// A start the run reads only once its shim was reaped, as a shim whose command exits at once
+/// can leave it, is still reported ahead of the run's end, for a dependent that waits for it.
+#[tokio::test]
+async fn a_start_read_after_the_reap_is_reported_before_the_end() -> eyre::Result<()> {
+    let fixture = Fixture::new()?;
+    fixture.hold()?;
+    let stall = stalls::stall("quick", Stage::Spawned);
+    let mut run = run(fixture.service("quick", "exit 0", "started-exit")?, true);
+    let shim = pid_in(&fixture.path("shim-pid")).await?;
+
+    // The runtime's one thread stays here until the launch handed its result over, so the
+    // runtime polls the run's task before it looks for readiness: the task sees the shim's exit
+    // while the runtime has not seen the report arrive.
+    fixture.release()?;
+    rustix::process::waitid(
+        rustix::process::WaitId::Pid(
+            rustix::process::Pid::from_raw(shim).ok_or_eyre("the shim has no pid")?,
+        ),
+        rustix::process::WaitIdOptions::EXITED | rustix::process::WaitIdOptions::NOWAIT,
+    )?;
+    drop(stall);
+    let metrics = tokio::runtime::Handle::current().metrics();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while metrics.global_queue_depth() == 0 {
+        eyre::ensure!(
+            std::time::Instant::now() < deadline,
+            "the launch never handed its result over"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let (events, end) = until_end(&mut run).await?;
+
+    assert_eq!(events.iter().filter(|event| is_started(event)).count(), 1);
+    assert!(!end.launch_failed);
+    assert!(
+        end.cleanup.is_some(),
+        "a command that ran was not cleaned up"
+    );
     Ok(())
 }
 

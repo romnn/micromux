@@ -412,7 +412,8 @@ pub(crate) struct CleanupOutcome {
 }
 
 impl CleanupOutcome {
-    fn failed(error: String) -> Self {
+    /// A cleanup that could not run, because of `error`.
+    pub(crate) fn failed(error: String) -> Self {
         Self {
             exit_code: None,
             timed_out: false,

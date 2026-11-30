@@ -3,6 +3,8 @@
 //!
 //! It is one thread that needs no runtime, started before a run spawns its first child, so handing
 //! a child over can never fail for want of a thread.
+//! It kills a direct child's process tree itself, since that sweep reads the process table and
+//! would otherwise block whoever lost the owner.
 //! It checks each pending child on its own, so a child that never exits, such as a shim stuck in
 //! an uninterruptible `exec`, holds up no other reap.
 
@@ -14,6 +16,8 @@ use std::time::Duration;
 
 use parking_lot::Mutex;
 
+use super::termination::ProcessTarget;
+
 /// How often the reaper checks on its pending children.
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
@@ -23,6 +27,9 @@ static REAPER: Mutex<Option<Reaper>> = Mutex::new(None);
 /// A child whose owner was lost.
 pub(super) struct Orphan {
     pub(super) child: Child,
+    /// The process tree of a direct child, which the reaper force-kills before it reaps the
+    /// child; `None` for a contained child, whose shim stops its service itself.
+    pub(super) kill: Option<ProcessTarget>,
     /// The locked fence of the resource the run needed, which keeps the next holder out until the
     /// child is gone.
     #[expect(
@@ -79,7 +86,13 @@ fn reap(orphans: &mpsc::Receiver<Orphan>) {
             orphans.recv_timeout(POLL_INTERVAL)
         };
         match received {
-            Ok(orphan) => pending.push(orphan),
+            Ok(mut orphan) => {
+                // The child is still unreaped, so its pid names it for the kill.
+                if let Some(process) = &mut orphan.kill {
+                    process.force_kill();
+                }
+                pending.push(orphan);
+            }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
         }
@@ -136,10 +149,12 @@ mod tests {
         // The wedged orphan comes first, so it is pending whenever the quick one is checked.
         reaper.adopt(Orphan {
             child: wedged,
+            kill: None,
             fence: None,
         });
         reaper.adopt(Orphan {
             child: quick,
+            kill: None,
             fence: None,
         });
         let quick_reaped = wait_reaped(quick_pid)?;

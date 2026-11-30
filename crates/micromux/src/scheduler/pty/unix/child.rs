@@ -236,18 +236,20 @@ impl RunChild {
 impl Drop for RunChild {
     /// Hands an unreaped child to the reaper, since nothing else would reap it.
     ///
-    /// A direct child is killed first.
+    /// The reaper kills a direct child first.
     /// A contained one is never signalled: dropping its channel closes it, which the shim reads
     /// as the supervisor's death, so it stops the service and runs the cleanup itself.
     fn drop(&mut self) {
         let Some(child) = self.child.take() else {
             return;
         };
-        if let Owner::Direct = self.owner {
-            self.process.force_kill();
-        }
+        let kill = match self.owner {
+            Owner::Direct => Some(std::mem::take(&mut self.process)),
+            Owner::Contained(_) => None,
+        };
         self.reaper.adopt(Orphan {
             child,
+            kill,
             fence: self.fence.take(),
         });
     }

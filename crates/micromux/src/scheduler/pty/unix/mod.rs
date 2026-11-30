@@ -423,9 +423,27 @@ pub(super) fn spawn_child(slave: &PtySlave, spawn: super::Spawn<'_>) -> Result<R
     ))
 }
 
-/// Closes the PTY's master, which on Unix only closes a descriptor.
-pub(super) fn close_master(master: Box<dyn portable_pty::MasterPty + Send>) {
-    drop(master);
+/// Closes the PTY's master, which on Unix only closes a descriptor, so it needs no thread.
+pub(super) struct MasterCloser;
+
+impl MasterCloser {
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "the Windows closer starts a thread, which can fail; one constructor keeps the \
+                  caller portable"
+    )]
+    pub(super) fn start() -> Result<Self, Error> {
+        Ok(Self)
+    }
+
+    #[expect(
+        clippy::unused_self,
+        reason = "the Windows closer hands the master to its thread; one signature keeps the \
+                  caller portable"
+    )]
+    pub(super) fn close(&self, master: Box<dyn portable_pty::MasterPty + Send>) {
+        drop(master);
+    }
 }
 
 #[cfg(test)]

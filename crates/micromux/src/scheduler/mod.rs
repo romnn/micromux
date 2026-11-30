@@ -29,6 +29,11 @@ const RESTART_BACKOFF_RESET: Duration = RESTART_BACKOFF_MAX;
 
 /// Grace period for tail output before cancellation of a finished run's PTY reader is requested.
 const POST_EXIT_DRAIN_GRACE: Duration = Duration::from_secs(5);
+
+/// How long a shutdown whose drain ran out waits for the run tasks it aborted, which end at once
+/// unless one is stuck in a blocking call.
+const ABANDON_TIMEOUT: Duration = Duration::from_secs(1);
+
 /// Minimum interval between operator-visible input-drop reports for one service.
 const INPUT_DROP_REPORT_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_RETIRED_SERVICES: usize = 8;
@@ -177,8 +182,6 @@ pub(super) struct RunningService {
     pty: Option<pty::PtyHandles>,
     /// When the run's process started, as its task saw it.
     since: Option<tokio::time::Instant>,
-    /// When the process exited, while its cleanup still holds the run open.
-    exited_at: Option<tokio::time::Instant>,
     /// Whether micromux asked the run to stop. The terminate token cannot tell: the run cancels
     /// it itself once its process exits.
     stop_requested: bool,
@@ -561,11 +564,10 @@ impl ServiceRuntime {
     ///
     /// The run stays open, reported as stopping, until the cleanup ends; the process itself is
     /// gone, so the run no longer reports a pid or an uptime.
-    fn mark_cleanup_started(&mut self, exit_code: i32, exited_at: tokio::time::Instant) {
+    fn mark_cleanup_started(&mut self, exit_code: i32) {
         let Some(running) = &mut self.running else {
             return;
         };
-        running.exited_at = Some(exited_at);
         running.pid = None;
         self.uptime_started_at = None;
         self.started_at_unix_ms = None;
@@ -1507,7 +1509,8 @@ impl SchedulerRuntime {
                     self.report_input_drop(&service_id, input_kind, result);
                     false
                 }
-                event = events_rx.recv() => {
+                // A scan owed to a start comes first, see `start_unscanned`.
+                event = events_rx.recv(), if !self.start_unscanned => {
                     let Some(event) = event else {
                         break;
                     };
@@ -1534,7 +1537,8 @@ impl SchedulerRuntime {
                 }
                 // A pass that ended at a store transaction wakes the scheduler again, as late as
                 // any other source, so timers and commands get their turn in between.
-                () = std::future::ready(()), if pass_due => true,
+                // So does a start that a store await took in, whose scan is owed.
+                () = std::future::ready(()), if pass_due || self.start_unscanned => true,
             } || pass_due
                 || self.start_unscanned;
 
@@ -3317,10 +3321,9 @@ impl SchedulerRuntime {
         service_id: &ServiceID,
         run_id: RunId,
         exit_code: i32,
-        exited_at: tokio::time::Instant,
     ) {
         let command = self.services.get_mut(service_id).and_then(|runtime| {
-            runtime.mark_cleanup_started(exit_code, exited_at);
+            runtime.mark_cleanup_started(exit_code);
             runtime
                 .run_config
                 .as_ref()
@@ -3477,12 +3480,8 @@ impl SchedulerRuntime {
                 self.sync(services, &service_id);
                 true
             }
-            ProcessEvent::CleanupStarted {
-                exit_code,
-                exited_at,
-                ..
-            } => {
-                self.handle_cleanup_started(services, &service_id, run_id, exit_code, exited_at);
+            ProcessEvent::CleanupStarted { exit_code, .. } => {
+                self.handle_cleanup_started(services, &service_id, run_id, exit_code);
                 false
             }
             ProcessEvent::Exited { end, .. } => {
@@ -3603,6 +3602,8 @@ impl SchedulerRuntime {
     /// killed, a contained one's shim stops on its own, and either is reaped without a runtime.
     ///
     /// No run's task outlives the scheduler then, which an embedding runtime would keep running.
+    /// A task stuck in a blocking call ends only once the call returns, so the wait for the tasks
+    /// is bounded and leaves such a task behind.
     async fn abandon_runs(&mut self) {
         let tasks = self
             .services
@@ -3613,12 +3614,18 @@ impl SchedulerRuntime {
                 &mut running.task
             })
             .collect::<Vec<_>>();
-        for task in tasks {
-            if let Err(err) = task.await
-                && !err.is_cancelled()
-            {
-                tracing::warn!(?err, "a run's task failed");
+        let ended = tokio::time::timeout(ABANDON_TIMEOUT, async {
+            for task in tasks {
+                if let Err(err) = task.await
+                    && !err.is_cancelled()
+                {
+                    tracing::warn!(?err, "a run's task failed");
+                }
             }
+        })
+        .await;
+        if ended.is_err() {
+            tracing::warn!("a run's task is stuck in its teardown; leaving it behind");
         }
     }
 }

@@ -89,7 +89,7 @@ similar-asserts.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 nix = { workspace = true, features = ["event", "signal", "user"] }
-rustix = { workspace = true, features = ["fs", "process", "stdio"] }
+rustix = { workspace = true, features = ["fs", "net", "process", "stdio"] }
 signal-hook = { version = "0.4.4", features = ["extended-siginfo"] }
 
 [target.'cfg(unix)'.dev-dependencies]

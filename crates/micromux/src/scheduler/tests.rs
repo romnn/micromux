@@ -829,7 +829,6 @@ fn admit_dummy_run(runtime: &mut ServiceRuntime) -> RunId {
         terminate: CancellationToken::new(),
         pty: None,
         since: None,
-        exited_at: None,
         stop_requested: false,
         resource: None,
         reader_finished: false,
@@ -850,21 +849,16 @@ fn start_dummy_run(runtime: &mut ServiceRuntime) -> RunId {
     run_id
 }
 
-/// Ends the current run with `exit_code`, as its task reports it: its process exited when its
-/// cleanup started or now, and its reader still drains.
+/// Ends the current run with `exit_code`, as its task reports it: its process exited now, and its
+/// reader still drains.
 fn finish_run(runtime: &mut ServiceRuntime, spec: &crate::ServiceSpec, exit_code: i32) {
     let now = tokio::time::Instant::now();
-    let exited_at = runtime
-        .running
-        .as_ref()
-        .and_then(|running| running.exited_at)
-        .unwrap_or(now);
     runtime.finish_current_run(
         spec,
         exit_code,
         &mut RunEnd {
             exit_code: Some(exit_code),
-            exited_at,
+            exited_at: now,
             finished_at: now,
             cleanup: None,
             launch_failed: false,
@@ -6160,20 +6154,18 @@ async fn slow_cleanups_do_not_make_crash_loops_look_stable() -> eyre::Result<()>
             startup_mode: StartupMode::Enabled,
         })
     };
-    // Moves the whole run into the past, as if `by` passed since it started.
-    let age = |runtime: &mut ServiceRuntime, by: Duration| -> eyre::Result<()> {
+    // Moves the run's start into the past, as if `by` passed since, and returns the start.
+    let age = |runtime: &mut ServiceRuntime, by: Duration| -> eyre::Result<tokio::time::Instant> {
         let running = runtime
             .running
             .as_mut()
             .ok_or_else(|| eyre::eyre!("no running run"))?;
-        let earlier = |instant: tokio::time::Instant| {
-            instant
-                .checked_sub(by)
-                .ok_or_else(|| eyre::eyre!("the clock cannot go back {by:?}"))
-        };
-        running.since = running.since.map(earlier).transpose()?;
-        running.exited_at = running.exited_at.map(earlier).transpose()?;
-        Ok(())
+        let since = running
+            .since
+            .and_then(|since| since.checked_sub(by))
+            .ok_or_else(|| eyre::eyre!("the clock cannot go back {by:?}"))?;
+        running.since = Some(since);
+        Ok(since)
     };
     let slow = RESTART_BACKOFF_RESET * 3;
 
@@ -6181,9 +6173,22 @@ async fn slow_cleanups_do_not_make_crash_loops_look_stable() -> eyre::Result<()>
     let mut crashing = new_runtime();
     for _ in 0..2 {
         start_dummy_run(&mut crashing);
-        crashing.mark_cleanup_started(1, tokio::time::Instant::now());
-        age(&mut crashing, slow)?;
-        finish_run(&mut crashing, &spec_for(&policy), 1);
+        let started = age(&mut crashing, slow)?;
+        crashing.mark_cleanup_started(1);
+        let now = tokio::time::Instant::now();
+        crashing.finish_current_run(
+            &spec_for(&policy),
+            1,
+            &mut RunEnd {
+                exit_code: Some(1),
+                // The process crashed as it started, and its cleanup ran from then until now.
+                exited_at: started,
+                finished_at: now,
+                cleanup: None,
+                launch_failed: false,
+                log_reader: None,
+            },
+        );
         // The scheduling pass spends one attempt on the automatic restart.
         assert!(crashing.will_auto_restart(&policy, 1));
         crashing.restart.decrement_failure_restart(&policy);
@@ -6195,7 +6200,7 @@ async fn slow_cleanups_do_not_make_crash_loops_look_stable() -> eyre::Result<()>
     for _ in 0..2 {
         start_dummy_run(&mut stable);
         age(&mut stable, slow)?;
-        stable.mark_cleanup_started(1, tokio::time::Instant::now());
+        stable.mark_cleanup_started(1);
         finish_run(&mut stable, &spec_for(&policy), 1);
         stable.restart.decrement_failure_restart(&policy);
     }
@@ -8867,6 +8872,63 @@ mod reservations {
         );
         Ok(())
     }
+
+    /// A dependency that starts and exits while the scheduling pass that admitted it waits for
+    /// the reservation store still starts its dependent, though the pass changed nothing in the
+    /// store and leaves the scheduler to pick its next wake from the queued exit.
+    #[tokio::test]
+    async fn a_start_taken_in_by_a_store_await_gets_its_scan_first() -> eyre::Result<()> {
+        let root = tempfile::tempdir()?;
+        let registry_dir = root.path().join("registry");
+        let own = registered(&crate::PortRegistry::at(&registry_dir), root.path(), "own")?;
+        let go = root.path().join("go");
+        // `holder` needs `desk` until it completes, which admits `blip`, which exits at once,
+        // and `app` waits for `blip` to start.
+        // A descendant keeps `blip`'s terminal open for a while, so its reader ends after its
+        // exit, and the exit is the first run event the scheduler takes after the start.
+        let script = format!("while [ ! -e {} ]; do sleep 0.05; done", go.display());
+        let mut holder = service_config("holder", ("sh", &["-c", &script]));
+        holder.resource = Some(spanned_string("desk"));
+        let mut blip = service_config("blip", ("sh", &["-c", "trap '' HUP; sleep 2 & exit 0"]));
+        blip.depends_on = vec![depends_on(
+            "holder",
+            config::DependencyCondition::CompletedSuccessfully,
+        )];
+        let mut app = service_config("app", ("sh", &["-c", "sleep 60"]));
+        app.depends_on = vec![depends_on("blip", config::DependencyCondition::Started)];
+        let harness = harness(
+            roster([
+                Service::new("holder", Path::new("."), holder)?,
+                Service::new("blip", Path::new("."), blip)?,
+                Service::new("app", Path::new("."), app)?,
+            ]),
+            Arc::clone(&own),
+        );
+        running(&harness, "holder").await?;
+        held_by(store(&own)?, "desk", Some("own")).await?;
+
+        // With the registry locked, the pass after `holder` completed admits `blip`, then waits
+        // the lock's timeout out to give `desk` up, meanwhile taking in `blip`'s start but not
+        // its exit, and ends having changed nothing.
+        let registry_lock = fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(registry_dir.join("registry.lock"))?;
+        registry_lock.lock()?;
+        fs::write(&go, "")?;
+        // The owed scan runs as soon as that pass ended, about five seconds from now, not at the
+        // reservation poll two seconds later, after which the next try times out first.
+        let started = wait_within(&harness.reader, "app", Duration::from_secs(9), |app| {
+            app.execution == Execution::Running
+        })
+        .await;
+        drop(registry_lock);
+
+        started?;
+        stop(harness).await
+    }
 }
 
 /// A run's task launches it, so a launch that is slow or stuck holds up nothing else, and a run's
@@ -9059,6 +9121,170 @@ mod launches {
             wait_reaped(pid),
             "the stuck launch's process {pid} outlived its run"
         );
+        Ok(())
+    }
+
+    /// Waits up to `limit` for an event of `id` that `predicate` accepts.
+    async fn wait_for_event(
+        reader: &crate::model::SessionModelReader,
+        id: &str,
+        limit: Duration,
+        mut predicate: impl FnMut(&ServiceEvent) -> bool,
+    ) -> eyre::Result<ServiceEvent> {
+        let deadline = tokio::time::Instant::now() + limit;
+        loop {
+            if let Some(event) = reader
+                .events(id, None, None)
+                .0
+                .into_iter()
+                .find(&mut predicate)
+            {
+                return Ok(event);
+            }
+            eyre::ensure!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for an event of `{id}`"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// A launch that outlasts its deadline fails at once, while its run keeps its slot and the
+    /// process the launch started late, and once the launch gets through, the run kills and reaps
+    /// that process and closes with the failed start's backoff.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_launch_past_its_deadline_fails_at_once_and_reaps_its_late_process()
+    -> eyre::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let pid_file = dir.path().join("late");
+        let mut service = recorded("late", &pid_file)?;
+        service.spec.restart = crate::service::RestartPolicy::Always;
+        let stall = pty::stalls::stall("late", pty::stalls::Stage::Spawned);
+        let harness = spawn_harness(roster([service]), None);
+        // The launch is stuck right after its spawn, so its process runs meanwhile; the pid is
+        // read before any retry could write its own.
+        let pid = pid_in(&pid_file).await?;
+
+        // The deadline fails the launch while it is still stuck; the run and its process stay.
+        let spawn_failed = wait_for_event(
+            &harness.reader,
+            "late",
+            pty::LAUNCH_TIMEOUT + Duration::from_secs(5),
+            |event| event.kind == ServiceEventKind::SpawnFailed,
+        )
+        .await?;
+        let pinned = harness
+            .reader
+            .service("late")
+            .ok_or_else(|| eyre::eyre!("late vanished"))?;
+        let alive_after_failure =
+            nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_ok();
+        assert_eq!(
+            spawn_failed.detail,
+            format!(
+                "failed to spawn service: the service did not start within {:?}",
+                pty::LAUNCH_TIMEOUT
+            )
+        );
+        assert_eq!(
+            (
+                pinned.execution,
+                pinned.run_generation,
+                pinned.last_exit_code
+            ),
+            (Execution::Stopping, 1, None)
+        );
+        assert!(
+            alive_after_failure,
+            "the failed launch let its process go early"
+        );
+
+        // The late process is torn down, and the attempt closes and backs off.
+        drop(stall);
+        let exited = wait_for_event(&harness.reader, "late", Duration::from_secs(5), |event| {
+            event.kind == ServiceEventKind::Exited
+        })
+        .await?;
+        assert!(
+            wait_reaped(pid),
+            "the attempt closed while its process was left"
+        );
+        assert_eq!(
+            (
+                exited.run_generation,
+                exited.exit_code,
+                exited.detail.as_str()
+            ),
+            (1, Some(-1), "service spawn failed")
+        );
+        wait_for_event(&harness.reader, "late", Duration::from_secs(5), |event| {
+            event.kind == ServiceEventKind::BackoffScheduled && event.run_generation == 1
+        })
+        .await?;
+
+        harness.shutdown.cancel();
+        harness.handle.await??;
+        Ok(())
+    }
+
+    /// A run whose teardown blocks, here on opening its cleanup's log as on a hung filesystem,
+    /// holds up neither the runtime's thread nor the abandon of its run once a drain ran out.
+    #[tokio::test]
+    async fn a_blocked_teardown_holds_up_no_abandon() -> eyre::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let pid_file = dir.path().join("svc");
+        let mut service = recorded("svc", &pid_file)?;
+        let files = crate::cleanup::files_in(dir.path(), "svc");
+        // Nobody reads the log, a FIFO, so whoever opens it for writing waits.
+        let made = std::process::Command::new("mkfifo")
+            .arg(&files.log)
+            .status()?;
+        eyre::ensure!(made.success(), "cannot make the log a FIFO");
+        // A reader comes after a while and stays, so a teardown that holds up the runtime's
+        // thread fails the test instead of hanging it.
+        std::thread::spawn({
+            let log = files.log.clone();
+            move || {
+                std::thread::sleep(Duration::from_secs(10));
+                // Opened for writing too, the FIFO never blocks this open.
+                let reader = fs::File::options().read(true).write(true).open(log);
+                std::thread::sleep(Duration::from_secs(60));
+                drop(reader);
+            }
+        });
+        service.spec.cleanup = Some(crate::spec::CleanupSpec {
+            command: vec!["true".to_string()],
+            timeout: Duration::from_secs(1),
+            files: Some(files),
+        });
+        let services = roster([service]);
+        let (mut runtime, mut events_rx) = scheduler(&services);
+        runtime.start_ready(&services, &mut events_rx).await;
+        handle_until(&mut runtime, &services, &mut events_rx, "svc", |event| {
+            matches!(event, ProcessEvent::Started { .. })
+        })
+        .await?;
+        let pid = pid_in(&pid_file).await?;
+
+        // The stop ends the process, after which the run's cleanup waits to open its log.
+        let stopped_at = tokio::time::Instant::now();
+        runtime.cancel_all_running();
+        let gone = wait_until_gone(pid).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        runtime.abandon_runs().await;
+        let elapsed = stopped_at.elapsed();
+        let task_ended = runtime
+            .services
+            .get("svc")
+            .and_then(|svc| svc.running.as_ref())
+            .is_some_and(|running| running.task.is_finished());
+
+        assert!(gone, "the process outlived its stop");
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "the teardown held the runtime for {elapsed:?}"
+        );
+        assert!(task_ended, "the run's task outlived the abandon");
         Ok(())
     }
 

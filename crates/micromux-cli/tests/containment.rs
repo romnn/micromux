@@ -1050,6 +1050,77 @@ fn a_stopped_services_cleanup_runs_once_by_the_live_supervisor() -> eyre::Result
     Ok(())
 }
 
+/// A run that loses its owner while the supervisor lives on, which closes the supervisor's end of
+/// the lifecycle channel, leaves the stop to the shim: it takes the service's whole tree down and
+/// runs the cleanup exactly once, since the supervisor no longer will.
+#[test]
+fn a_lost_owner_leaves_the_teardown_and_the_cleanup_to_the_shim() -> eyre::Result<()> {
+    use std::io::Read as _;
+    use std::os::fd::{AsRawFd as _, OwnedFd};
+    use std::os::unix::net::UnixStream;
+
+    let directory = tempfile::tempdir()?;
+    // `perl` stands in for `setsid(1)`, which stock macOS lacks.
+    std::fs::write(
+        directory.path().join("tree.sh"),
+        indoc::indoc! {r#"
+            perl -MPOSIX -e 'POSIX::setsid(); open(my $f, ">", $ARGV[0]); print $f $$; close $f; exec "sleep", "300"' detached.pid &
+            echo $$ > leader.pid
+            wait
+        "#},
+    )?;
+    // The test is the supervisor: the shim's parent, which holds the other end of the channel.
+    let (supervisor, shim_end) = UnixStream::pair()?;
+    supervisor.set_read_timeout(Some(Duration::from_secs(30)))?;
+    let shim_end = OwnedFd::from(shim_end);
+    rustix::io::fcntl_setfd(&shim_end, rustix::io::FdFlags::empty())?;
+    let mut shim = KillGroupOnDrop(
+        shim(std::process::id(), &["sh", "./tree.sh"])
+            .args(["--grace-ms", "2000", "--cleanup-timeout-ms", "10000"])
+            .args(["--lifecycle-fd", &shim_end.as_raw_fd().to_string()])
+            .env("MICROMUX_SHIM_CLEANUP_0", "sh")
+            .env("MICROMUX_SHIM_CLEANUP_1", "-c")
+            .env("MICROMUX_SHIM_CLEANUP_2", "echo cleaned >> cleanups")
+            .current_dir(directory.path())
+            .stdin(Stdio::null())
+            .process_group(0)
+            .spawn()?,
+    );
+    drop(shim_end);
+    let mut report = [0; 5];
+    (&supervisor).read_exact(&mut report)?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let pids = ["leader.pid", "detached.pid"]
+        .iter()
+        .map(|name| read_pid(&directory.path().join(name), deadline))
+        .collect::<eyre::Result<Vec<_>>>()?;
+
+    // The owner is lost, and its end of the channel with it, while the supervisor lives on.
+    drop(supervisor);
+    let exited = exit_status(&mut shim.0, Duration::from_secs(30));
+    let survivors = survivors_after(&pids, Duration::from_secs(10));
+    // The cleanup ran, and only once even after settling.
+    let cleaned = read_lines(
+        &directory.path().join("cleanups"),
+        1,
+        Duration::from_secs(20),
+    );
+    std::thread::sleep(Duration::from_secs(1));
+
+    assert_eq!(report, [1, 0, 0, 0, 0], "the shim did not report a start");
+    exited?;
+    eyre::ensure!(
+        survivors.is_empty(),
+        "survived the lost owner: {survivors:?}"
+    );
+    cleaned?;
+    assert_eq!(
+        std::fs::read_to_string(directory.path().join("cleanups"))?,
+        "cleaned\n"
+    );
+    Ok(())
+}
+
 /// A cleanup the supervisor started finishes, exactly once and within its timeout, when the
 /// supervisor is killed while it runs.
 #[test]

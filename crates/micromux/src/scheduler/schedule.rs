@@ -448,7 +448,6 @@ fn start_service_if_ready(
         terminate,
         pty: None,
         since: None,
-        exited_at: None,
         stop_requested: false,
         resource: service.spec.resource.clone(),
         reader_finished: false,
