@@ -2302,14 +2302,9 @@ async fn reconcile_dry_run_and_apply_cover_add_remove_change_reload_and_revival(
     let harness = spawn_harness(services, Some(reload_config(&config_path)?));
     wait_for_log(&harness.reader, "x", "x-old").await?;
     wait_for_log(&harness.reader, "y", "y-old").await?;
-    let before_x = harness
-        .reader
-        .service("x")
-        .ok_or_else(|| eyre::eyre!("missing x"))?;
-    let before_y = harness
-        .reader
-        .service("y")
-        .ok_or_else(|| eyre::eyre!("missing y"))?;
+    // The output can arrive before the run's start is applied, which sets the pid.
+    let before_x = wait_until(&harness.reader, "x", |snapshot| snapshot.pid.is_some()).await?;
+    let before_y = wait_until(&harness.reader, "y", |snapshot| snapshot.pid.is_some()).await?;
 
     fs::write(
         &config_path,
@@ -2800,10 +2795,8 @@ async fn reconcile_applies_log_display_without_a_restart() -> eyre::Result<()> {
     let services = services_from_config_path(&config_path)?;
     let harness = spawn_harness(services, Some(reload_config(&config_path)?));
     wait_for_log(&harness.reader, "svc", "ready").await?;
-    let before = harness
-        .reader
-        .service("svc")
-        .ok_or_else(|| eyre::eyre!("missing svc"))?;
+    // The output can arrive before the run's start is applied, which sets the pid.
+    let before = wait_until(&harness.reader, "svc", |snapshot| snapshot.pid.is_some()).await?;
     // The configured settings are visible from the first snapshot on.
     assert_eq!(before.log_display.level, Some(StructuredLogLevel::Warn));
 
