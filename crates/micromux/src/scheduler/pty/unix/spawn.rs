@@ -10,6 +10,8 @@
 //! service.
 //! The `execvp` after it searches `PATH` on the stack in current glibc and musl; where it takes a
 //! lock or allocates, as macOS and old glibc do, their own fork handlers reset it.
+//! Tokio spawns that command as it is, hooks included, so the run can wait for the child without
+//! a blocking thread.
 
 use std::ffi::OsStr;
 use std::fs::OpenOptions;
@@ -18,7 +20,7 @@ use std::os::fd::RawFd;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::os::unix::process::CommandExt as _;
 use std::path::Path;
-use std::process::{Child, Stdio};
+use std::process::Stdio;
 
 use nix::libc;
 
@@ -27,6 +29,8 @@ use nix::libc;
 ///
 /// Besides its stdio, the program inherits only `pass`, a containment shim's end of its lifecycle
 /// channel.
+///
+/// It blocks until the program exec'd, and must run inside a Tokio runtime.
 pub(super) fn spawn(
     slave: &Path,
     program: &OsStr,
@@ -34,7 +38,7 @@ pub(super) fn spawn(
     cwd: &Path,
     env: impl IntoIterator<Item = (impl AsRef<OsStr>, impl AsRef<OsStr>)>,
     pass: Option<RawFd>,
-) -> io::Result<Child> {
+) -> io::Result<tokio::process::Child> {
     // Opening the slave must not make it the supervisor's own controlling terminal.
     let tty = OpenOptions::new()
         .read(true)
@@ -60,7 +64,7 @@ pub(super) fn spawn(
     if let Some(fd) = pass {
         crate::child_process::pass_fd(&mut command, fd);
     }
-    command.spawn()
+    tokio::process::Command::from(command).spawn()
 }
 
 /// The child's side of [`spawn`], between `fork` and `exec`.
@@ -110,8 +114,8 @@ mod tests {
 
     /// The child leads its own session with the PTY as its controlling terminal, and the fd the
     /// spawn passes reaches it while an fd the supervisor leaked without close-on-exec does not.
-    #[test]
-    fn the_child_leads_its_session_on_the_pty_without_leaked_fds() -> eyre::Result<()> {
+    #[tokio::test]
+    async fn the_child_leads_its_session_on_the_pty_without_leaked_fds() -> eyre::Result<()> {
         let pair = portable_pty::native_pty_system()
             .openpty(portable_pty::PtySize::default())
             .map_err(|err| eyre::eyre!(err))?;
@@ -168,11 +172,13 @@ mod tests {
             output.push_str(&String::from_utf8_lossy(&chunk));
         }
 
-        let pid = rustix::process::Pid::from_raw(i32::try_from(child.id())?)
-            .ok_or_eyre("the child has no pid")?;
+        let pid = rustix::process::Pid::from_raw(i32::try_from(
+            child.id().ok_or_eyre("the child has no pid")?,
+        )?)
+        .ok_or_eyre("the child has no pid")?;
         assert_eq!(rustix::process::getsid(Some(pid))?, pid);
         writer.write_all(b"\n")?;
-        let status = child.wait()?;
+        let status = child.wait().await?;
 
         assert!(status.success(), "{output}");
         let lines = output
@@ -185,8 +191,8 @@ mod tests {
     }
 
     /// A program that cannot be executed fails the spawn instead of reading as started.
-    #[test]
-    fn a_failed_exec_fails_the_spawn() -> eyre::Result<()> {
+    #[tokio::test]
+    async fn a_failed_exec_fails_the_spawn() -> eyre::Result<()> {
         let pair = portable_pty::native_pty_system()
             .openpty(portable_pty::PtySize::default())
             .map_err(|err| eyre::eyre!(err))?;

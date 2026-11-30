@@ -3,7 +3,9 @@ use crate::{health_check, model::RunSink, service::Service};
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
+use std::future::Future;
 use std::io::{self, Write};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc as std_mpsc;
@@ -11,11 +13,15 @@ use std::thread;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+use tracing::Instrument as _;
 
+/// Why a run's launch failed.
 #[derive(Debug, thiserror::Error)]
-pub(super) enum Error {
+pub(crate) enum Error {
     #[error("service command is empty")]
     EmptyCommand,
+    #[error("the service did not start within {0:?}")]
+    TimedOut(Duration),
     #[error("{operation}: {message}")]
     Operation {
         operation: &'static str,
@@ -51,8 +57,8 @@ cfg_select! {
 }
 
 use platform::{
-    LeaderIdentity, ProcessJob, ProcessTarget, PtyCancellation, PtyOutputReader, WriterEndpoint,
-    open_pty_writer,
+    LeaderIdentity, ProcessJob, ProcessTarget, PtyCancellation, PtyOutputReader, SpawnedChild,
+    WriterEndpoint, open_pty_writer,
 };
 
 const ALT_SCREEN_MAX_UPDATES_PER_SEC: u32 = 4;
@@ -123,7 +129,8 @@ struct PtyShutdown {
     writer_cancellation: PtyCancellation,
 }
 
-pub(super) struct StartedPty {
+/// A run whose process started, as its task hands it to the scheduler.
+pub(crate) struct StartedPty {
     /// Pid of the spawned child, when the pty backend reports one. A missing pid must never fail
     /// the start — it only degrades the runtime-identity snapshot.
     pub(super) pid: Option<u32>,
@@ -131,17 +138,30 @@ pub(super) struct StartedPty {
     pub(super) log_reader: LogReaderHandle,
 }
 
-pub(super) struct StartServiceParams<'a> {
-    pub(super) service: &'a Service,
+impl std::fmt::Debug for StartedPty {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("StartedPty")
+            .field("pid", &self.pid)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What the task of a run that the scheduler admitted needs to launch it.
+#[derive(Clone)]
+pub(super) struct LaunchParams {
+    pub(super) service: Service,
     pub(super) run_id: RunId,
     pub(super) sink: RunSink,
-    pub(super) events_tx: &'a mpsc::Sender<ProcessEvent>,
-    pub(super) shutdown: &'a CancellationToken,
-    pub(super) terminate: &'a CancellationToken,
+    pub(super) events_tx: mpsc::Sender<ProcessEvent>,
+    pub(super) shutdown: CancellationToken,
+    pub(super) terminate: CancellationToken,
     pub(super) pty_size: portable_pty::PtySize,
-    /// The fence of the resource the service needs, locked for the run: the run's shim locks it
-    /// by path too, and its cleanup gets the locked descriptor.
-    pub(super) fence: Option<crate::session::Fence>,
+    /// The session's reservations, for a service that needs a resource.
+    ///
+    /// The run locks the resource's fence before the spawn and holds it for the whole run: the
+    /// run's shim locks it by path too, and its cleanup gets the locked descriptor.
+    pub(super) resources: Option<crate::session::ResourceStore>,
 }
 
 impl PtyHandles {
@@ -282,7 +302,7 @@ impl PtyShutdown {
 impl Drop for PtyShutdown {
     fn drop(&mut self) {
         // Preserve the output reader for post-exit drain, but request writer cancellation as soon
-        // as the termination task relinquishes the run.
+        // as the run's task relinquishes the run.
         //
         // On Unix, this also wakes a terminal response waiting on backpressure without a deadline,
         // preventing it from retaining its master descriptor.
@@ -324,6 +344,9 @@ fn env_vars_for_service(service: &Service) -> HashMap<String, String> {
         env_vars.insert("CLICOLOR_FORCE".to_string(), "1".to_string());
         env_vars.insert("FORCE_COLOR".to_string(), "1".to_string());
     }
+    env_vars
+        .entry("TERM".to_string())
+        .or_insert_with(|| "xterm-256color".to_string());
 
     env_vars
 }
@@ -1183,6 +1206,9 @@ fn spawn_log_reader_thread(args: LogReaderArgs) {
     });
 }
 
+/// The wait for a run's process to exit.
+type ExitWait = Pin<Box<dyn Future<Output = io::Result<portable_pty::ExitStatus>> + Send>>;
+
 struct TerminationTaskArgs {
     service_id: ServiceID,
     run_id: RunId,
@@ -1196,7 +1222,7 @@ struct TerminationTaskArgs {
     /// A contained run's channel to its shim, which owns the stop.
     shim: Option<crate::containment::StopHandle>,
     pty_shutdown: PtyShutdown,
-    child: Box<dyn portable_pty::Child + Send + Sync>,
+    exit: ExitWait,
     health_task: Option<tokio::task::JoinHandle<()>>,
     /// The service's cleanup, which runs once the process exited.
     cleanup: Option<crate::cleanup::CleanupTask>,
@@ -1272,24 +1298,23 @@ impl TerminationTarget {
         // Signal delivery establishes the stop deadline. If notification outlives the short inline
         // wait, finish it independently so escalation continues while `Killed` remains ordered
         // before `Exited`.
-        let event = ProcessEvent::Killed {
+        let killed = || ProcessEvent::Killed {
             service_id: service_id.clone(),
             run_id,
         };
-        let pending_notification = if tokio::time::timeout(
-            TERMINATION_EVENT_NOTIFY_TIMEOUT,
-            events_tx.send(event.clone()),
-        )
-        .await
-        .is_err()
-        {
-            let events_tx = events_tx.clone();
-            Some(tokio::spawn(async move {
-                let _ = events_tx.send(event).await;
-            }))
-        } else {
-            None
-        };
+        let pending_notification =
+            if tokio::time::timeout(TERMINATION_EVENT_NOTIFY_TIMEOUT, events_tx.send(killed()))
+                .await
+                .is_err()
+            {
+                let events_tx = events_tx.clone();
+                let event = killed();
+                Some(tokio::spawn(async move {
+                    let _ = events_tx.send(event).await;
+                }))
+            } else {
+                None
+            };
         TerminationStart {
             kill_deadline,
             escalated,
@@ -1298,43 +1323,15 @@ impl TerminationTarget {
     }
 }
 
-struct SpawnedChildGuard {
-    target: Option<ProcessTarget>,
-}
-
-impl SpawnedChildGuard {
-    fn new(
-        killer: Box<dyn portable_pty::ChildKiller + Send + Sync>,
-        pid: Option<u32>,
-        leader: LeaderIdentity,
-    ) -> Self {
-        Self {
-            target: Some(ProcessTarget::new(killer, pid, leader)),
-        }
-    }
-
-    fn disarm(&mut self) {
-        self.target = None;
-    }
-}
-
-impl Drop for SpawnedChildGuard {
-    fn drop(&mut self) {
-        if let Some(mut target) = self.target.take() {
-            target.force_kill();
-        }
-    }
-}
-
 fn exit_code_from_wait(
-    result: Result<io::Result<portable_pty::ExitStatus>, tokio::task::JoinError>,
+    result: io::Result<portable_pty::ExitStatus>,
     service_id: &ServiceID,
     run_id: RunId,
     pid: Option<u32>,
 ) -> i32 {
     match result {
-        Ok(Ok(status)) => i32::try_from(status.exit_code()).unwrap_or(i32::MAX),
-        Ok(Err(err)) => {
+        Ok(status) => i32::try_from(status.exit_code()).unwrap_or(i32::MAX),
+        Err(err) => {
             tracing::error!(
                 ?err,
                 ?pid,
@@ -1344,27 +1341,15 @@ fn exit_code_from_wait(
             );
             -1
         }
-        Err(err) => {
-            tracing::error!(
-                ?err,
-                ?pid,
-                %service_id,
-                run_id = run_id.get(),
-                "process wait task failed"
-            );
-            -1
-        }
     }
 }
 
-fn spawn_termination_task(args: TerminationTaskArgs, force_kill_after: Duration) {
-    spawn_termination_task_with_timing(
-        args,
-        TerminationTiming {
-            force_kill_after,
-            pty_hangup_after: PTY_HANGUP_AFTER_ESCALATION,
-        },
-    );
+/// Waits until the run is cancelled, by its own stop or the session's.
+async fn cancelled(shutdown: &CancellationToken, terminate: &CancellationToken) {
+    tokio::select! {
+        () = shutdown.cancelled() => {}
+        () = terminate.cancelled() => {}
+    }
 }
 
 async fn stop_health_task(
@@ -1443,161 +1428,454 @@ fn hangup_unreaped_pty(
     }
 }
 
+/// Supervises a run's spawned process until it was reaped: stops it once the run or the session
+/// is cancelled, escalates a stop that overstays its grace, and reports the exit.
 #[expect(
     clippy::too_many_lines,
     reason = "the escalation ladder is one state machine; its arms share deadlines and \
               cancellation state that splitting further would have to thread by hand"
 )]
-fn spawn_termination_task_with_timing(args: TerminationTaskArgs, timing: TerminationTiming) {
-    tokio::spawn(async move {
-        let TerminationTaskArgs {
-            service_id,
+async fn supervise(args: TerminationTaskArgs, timing: TerminationTiming) {
+    let TerminationTaskArgs {
+        service_id,
+        run_id,
+        events_tx,
+        shutdown,
+        terminate,
+        pid,
+        leader,
+        stop_signal,
+        shim,
+        pty_shutdown,
+        killer,
+        mut exit,
+        mut health_task,
+        mut cleanup,
+        fence,
+        process_job: _process_job,
+    } = args;
+
+    let mut target = TerminationTarget::new(killer, pid, leader, shim);
+    let mut termination_started = false;
+    let mut termination_escalated = false;
+    let mut kill_deadline: Option<tokio::time::Instant> = None;
+    let mut pty_hangup_deadline: Option<tokio::time::Instant> = None;
+    let mut pending_killed_notification = None;
+    let mut pty_shutdown = Some(pty_shutdown);
+    loop {
+        tokio::select! {
+            biased;
+            res = &mut exit => {
+                terminate.cancel();
+                let exit_code = exit_code_from_wait(res, &service_id, run_id, pid);
+                // Hand the cleanup to its shim first, so a supervisor that dies during the
+                // reap below still leaves the cleanup to run.
+                let cleanup = cleanup.take().map(crate::cleanup::CleanupTask::prepare);
+                if cleanup.is_some() {
+                    let _ = events_tx
+                        .send(ProcessEvent::CleanupStarted {
+                            service_id: service_id.clone(),
+                            run_id,
+                            exit_code,
+                        })
+                        .await;
+                }
+                // The kill must land before `Exited`: that event frees the scheduler
+                // to start a replacement or finish a shutdown drain, and neither may
+                // outrun live escapees.
+                // A contained run's shim stops its processes itself once it read the stop
+                // request, so the supervisor sweeps nothing after it.
+                if termination_started && target.shim.is_none() {
+                    // On Unix the writer is released before the reap, so the reap's grace
+                    // wait cannot pin PTY input meanwhile.
+                    if cfg!(unix) {
+                        drop(pty_shutdown.take());
+                    }
+                    target
+                        .process
+                        .reap_escapees(&service_id, run_id, kill_deadline)
+                        .await;
+                }
+                finish_child_exit(FinishChildExitArgs {
+                    exit_code,
+                    service_id: &service_id,
+                    run_id,
+                    events_tx: &events_tx,
+                    health_task: &mut health_task,
+                    pending_killed_notification: pending_killed_notification.take(),
+                    cleanup,
+                }).await;
+                break;
+            }
+            () = cancelled(&shutdown, &terminate), if !termination_started => {
+                let started = target.request(
+                    &events_tx,
+                    &service_id,
+                    run_id,
+                    timing.force_kill_after,
+                    stop_signal,
+                ).await;
+                kill_deadline = started.kill_deadline;
+                termination_escalated = started.escalated;
+                pending_killed_notification = started.pending_notification;
+                pty_hangup_deadline = started
+                    .escalated
+                    .then(|| tokio::time::Instant::now() + timing.pty_hangup_after);
+                termination_started = true;
+            }
+            () = async {
+                match kill_deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending::<()>().await,
+                }
+            }, if termination_started && !termination_escalated => {
+                target.process.escalate().await;
+                termination_escalated = true;
+                pty_hangup_deadline =
+                    Some(tokio::time::Instant::now() + timing.pty_hangup_after);
+            }
+            () = async {
+                match pty_hangup_deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending::<()>().await,
+                }
+            }, if pty_hangup_deadline.is_some() => {
+                hangup_unreaped_pty(pid, &service_id, run_id, &mut pty_shutdown);
+                pty_hangup_deadline = None;
+            }
+        }
+    }
+    // The run has exited, so the resource's fence may go.
+    drop(fence);
+
+    // Best-effort tail: the kills themselves already landed before `Exited`, so a
+    // runtime teardown cutting this short loses only the retry rounds and the leak
+    // warning.
+    target.process.verify_kills(&service_id, run_id).await;
+}
+
+/// How long a launch may take, from the run's admission until its process started, before it
+/// fails.
+///
+/// A launch takes milliseconds: the spawn returns once the process exec'd, and a containment shim
+/// reports right after it started the command.
+/// The bound fails a launch that a slow working directory, fence or exec holds up, while the run
+/// still owns whatever that launch starts, and stops and reaps it.
+pub(super) const LAUNCH_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Starts the task that owns a run from its launch until its process was reaped.
+///
+/// The task reports the launch with [`ProcessEvent::Launched`], and the run's end with
+/// [`ProcessEvent::Exited`], which also closes a run whose launch failed once nothing the launch
+/// started is left.
+pub(super) fn launch(params: LaunchParams) {
+    tokio::spawn(run(params).instrument(tracing::Span::current()));
+}
+
+/// A process the launch spawned, with what the run needs to supervise it.
+struct Spawned {
+    child: SpawnedChild,
+    pid: Option<u32>,
+    leader: LeaderIdentity,
+    terminal: Terminal,
+    /// A contained run's channel to its shim, which asks for the stop, before the report too.
+    shim: Option<crate::containment::StopHandle>,
+    /// The shim's report that it started the command, still to come.
+    report: Option<crate::containment::PendingStart>,
+    working_dir: crate::service::SpawnWorkingDirectory,
+    env_vars: HashMap<String, String>,
+    /// The locked fence of the resource the service needs.
+    fence: Option<std::fs::File>,
+}
+
+/// The run's side of its terminal.
+struct Terminal {
+    /// What the scheduler writes input through and resizes the terminal with.
+    handles: PtyHandles,
+    log_reader: LogReaderHandle,
+    /// The capture of the output, whose thread starts once the run reported its start, so the
+    /// scheduler holds `log_reader` before the capture can report that it finished.
+    capture: LogReaderArgs,
+    shutdown: PtyShutdown,
+}
+
+/// A launch whose process spawned.
+struct LaunchedProcess {
+    spawned: Spawned,
+    process_job: ProcessJob,
+    /// Whether the process started before the run was cancelled.
+    started: bool,
+}
+
+/// Launches the run, then supervises its process until it was reaped.
+async fn run(params: LaunchParams) {
+    let Some(LaunchedProcess {
+        spawned,
+        process_job,
+        started,
+    }) = launch_process(&params).await
+    else {
+        return;
+    };
+    let Spawned {
+        child,
+        pid,
+        leader,
+        terminal,
+        shim,
+        working_dir,
+        env_vars,
+        fence: mut fence_lock,
+        ..
+    } = spawned;
+    let Terminal {
+        handles,
+        log_reader,
+        capture,
+        shutdown: pty_shutdown,
+    } = terminal;
+    let cleanup = params
+        .service
+        .spec
+        .cleanup
+        .clone()
+        .map(|spec| crate::cleanup::CleanupTask {
+            spec,
+            run_generation: params.run_id.get(),
+            stop_signal: params.service.spec.stop_signal,
+            environment: env_vars,
+            working_dir: working_dir.clone(),
+            sink: params.sink.clone(),
+            fence: fence_lock.take(),
+        });
+
+    let started_pty = StartedPty {
+        pid,
+        handles,
+        log_reader,
+    };
+    // A run stopped before its start keeps its terminal to itself, draining the output until the
+    // process is gone.
+    let mut unreported = None;
+    let health_task = if started {
+        let _ = params
+            .events_tx
+            .send(ProcessEvent::Launched {
+                service_id: params.service.id.clone(),
+                run_id: params.run_id,
+                result: Ok(Box::new(started_pty)),
+            })
+            .await;
+        spawn_log_reader_thread(capture);
+        // Probes start once the start was reported, so their results follow it.
+        start_health_task(&params, working_dir)
+    } else {
+        spawn_log_reader_thread(capture);
+        unreported = Some(started_pty);
+        None
+    };
+
+    let LaunchParams {
+        service,
+        run_id,
+        events_tx,
+        shutdown,
+        terminate,
+        ..
+    } = params;
+    supervise(
+        TerminationTaskArgs {
+            service_id: service.id,
             run_id,
+            killer: child.killer(),
+            exit: child.wait(),
             events_tx,
             shutdown,
             terminate,
             pid,
             leader,
-            stop_signal,
+            stop_signal: service.spec.stop_signal,
             shim,
             pty_shutdown,
-            killer,
-            mut child,
-            mut health_task,
-            mut cleanup,
-            fence,
-            process_job: _process_job,
-        } = args;
-
-        let mut target = TerminationTarget::new(killer, pid, leader, shim);
-        // The blocking-pool thread remains occupied until the child wait completes. Forced
-        // termination may not unblock it if the OS is still tearing the process down.
-        let mut wait_handle = tokio::task::spawn_blocking(move || child.wait());
-        let mut termination_started = false;
-        let mut termination_escalated = false;
-        let mut kill_deadline: Option<tokio::time::Instant> = None;
-        let mut pty_hangup_deadline: Option<tokio::time::Instant> = None;
-        let mut pending_killed_notification = None;
-        let mut pty_shutdown = Some(pty_shutdown);
-        loop {
-            tokio::select! {
-                biased;
-                res = &mut wait_handle => {
-                    terminate.cancel();
-                    let exit_code = exit_code_from_wait(res, &service_id, run_id, pid);
-                    // Hand the cleanup to its shim first, so a supervisor that dies during the
-                    // reap below still leaves the cleanup to run.
-                    let cleanup = cleanup.take().map(crate::cleanup::CleanupTask::prepare);
-                    if cleanup.is_some() {
-                        let _ = events_tx
-                            .send(ProcessEvent::CleanupStarted {
-                                service_id: service_id.clone(),
-                                run_id,
-                                exit_code,
-                            })
-                            .await;
-                    }
-                    // The kill must land before `Exited`: that event frees the scheduler
-                    // to start a replacement or finish a shutdown drain, and neither may
-                    // outrun live escapees.
-                    // A contained run's shim stops its processes itself once it read the stop
-                    // request, so the supervisor sweeps nothing after it.
-                    if termination_started && target.shim.is_none() {
-                        // On Unix the writer is released before the reap, so the reap's grace
-                        // wait cannot pin PTY input meanwhile.
-                        if cfg!(unix) {
-                            drop(pty_shutdown.take());
-                        }
-                        target
-                            .process
-                            .reap_escapees(&service_id, run_id, kill_deadline)
-                            .await;
-                    }
-                    finish_child_exit(FinishChildExitArgs {
-                        exit_code,
-                        service_id: &service_id,
-                        run_id,
-                        events_tx: &events_tx,
-                        health_task: &mut health_task,
-                        pending_killed_notification: pending_killed_notification.take(),
-                        cleanup,
-                    }).await;
-                    break;
-                }
-                () = async {
-                    tokio::select! {
-                        () = shutdown.cancelled() => {}
-                        () = terminate.cancelled() => {}
-                    }
-                }, if !termination_started => {
-                    let started = target.request(
-                        &events_tx,
-                        &service_id,
-                        run_id,
-                        timing.force_kill_after,
-                        stop_signal,
-                    ).await;
-                    kill_deadline = started.kill_deadline;
-                    termination_escalated = started.escalated;
-                    pending_killed_notification = started.pending_notification;
-                    pty_hangup_deadline = started
-                        .escalated
-                        .then(|| tokio::time::Instant::now() + timing.pty_hangup_after);
-                    termination_started = true;
-                }
-                () = async {
-                    match kill_deadline {
-                        Some(deadline) => tokio::time::sleep_until(deadline).await,
-                        None => std::future::pending::<()>().await,
-                    }
-                }, if termination_started && !termination_escalated => {
-                    target.process.escalate().await;
-                    termination_escalated = true;
-                    pty_hangup_deadline =
-                        Some(tokio::time::Instant::now() + timing.pty_hangup_after);
-                }
-                () = async {
-                    match pty_hangup_deadline {
-                        Some(deadline) => tokio::time::sleep_until(deadline).await,
-                        None => std::future::pending::<()>().await,
-                    }
-                }, if pty_hangup_deadline.is_some() => {
-                    hangup_unreaped_pty(pid, &service_id, run_id, &mut pty_shutdown);
-                    pty_hangup_deadline = None;
-                }
-            }
-        }
-        // The run has exited, so the resource's fence may go.
-        drop(fence);
-
-        // Best-effort tail: the kills themselves already landed before `Exited`, so a
-        // runtime teardown cutting this short loses only the retry rounds and the leak
-        // warning.
-        target.process.verify_kills(&service_id, run_id).await;
-    });
+            health_task,
+            cleanup,
+            fence: fence_lock,
+            process_job,
+        },
+        TerminationTiming {
+            force_kill_after: service.spec.stop_grace_period,
+            pty_hangup_after: PTY_HANGUP_AFTER_ESCALATION,
+        },
+    )
+    .await;
+    drop(unreported);
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "process startup wires PTY, reader, waiter, and ownership guards in one fallible path"
-)]
-pub(super) fn start_service_with_pty_size(
-    params: StartServiceParams<'_>,
-) -> Result<StartedPty, Error> {
-    use portable_pty::PtySize;
-
-    let StartServiceParams {
+/// Starts the probes of the run's healthcheck, for a service with one.
+fn start_health_task(
+    params: &LaunchParams,
+    working_dir: crate::service::SpawnWorkingDirectory,
+) -> Option<tokio::task::JoinHandle<()>> {
+    let LaunchParams {
         service,
         run_id,
         sink,
         events_tx,
         shutdown,
         terminate,
-        pty_size,
-        fence,
+        ..
     } = params;
-    let (fence_path, mut fence_lock) = fence.map(|fence| (fence.path, fence.lock)).unzip();
-    let service_id = service.id.clone();
+    let health_check = service.spec.healthcheck.clone()?;
+    Some(tokio::spawn(health_check::run_loop(
+        health_check,
+        health_check::RunLoopParams {
+            service_id: service.id.clone(),
+            run_id: *run_id,
+            sink: sink.clone(),
+            working_dir: Some(working_dir),
+            environment: service.spec.environment.clone().into_iter().collect(),
+            events_tx: events_tx.clone(),
+            shutdown: shutdown.clone(),
+            terminate: terminate.clone(),
+            stop: stop_policy(service),
+        },
+    )))
+}
+
+/// Spawns the run's process and waits, until the launch's deadline, for it to start.
+///
+/// Returns `None` for a launch that failed, once it reported the failure and the run's end, and
+/// tore down what it spawned.
+async fn launch_process(params: &LaunchParams) -> Option<LaunchedProcess> {
+    let LaunchParams {
+        service,
+        run_id,
+        events_tx,
+        shutdown,
+        terminate,
+        ..
+    } = params;
+    let run_id = *run_id;
+    let service_id = &service.id;
+    let deadline = tokio::time::sleep(LAUNCH_TIMEOUT);
+    tokio::pin!(deadline);
+    let report_failure = async |error: Error| {
+        let _ = events_tx
+            .send(ProcessEvent::Launched {
+                service_id: service_id.clone(),
+                run_id,
+                result: Err(error),
+            })
+            .await;
+    };
+    let fail = async |error: Error, spawned: Option<Spawned>| {
+        report_failure(error).await;
+        abandon(spawned, events_tx, service_id, run_id).await;
+    };
+
+    // The spawn touches the filesystem and returns only once the process exec'd, so it runs on
+    // the blocking pool.
+    // A launch past its deadline fails at once, while the run still waits for a late process,
+    // which it stops and reaps.
+    let mut spawning = tokio::task::spawn_blocking({
+        let params = params.clone();
+        move || spawn(&params)
+    });
+    let spawned = tokio::select! {
+        biased;
+        spawned = &mut spawning => spawned,
+        () = &mut deadline => {
+            report_failure(Error::TimedOut(LAUNCH_TIMEOUT)).await;
+            let late = spawning.await.ok().and_then(Result::ok);
+            abandon(late, events_tx, service_id, run_id).await;
+            return None;
+        }
+    };
+    let mut spawned = match spawned
+        .map_err(|err| Error::operation("the launch task failed", err))
+        .flatten()
+    {
+        Ok(spawned) => spawned,
+        Err(err) => {
+            fail(err, None).await;
+            return None;
+        }
+    };
+    let process_job = match platform::attach_job(&spawned.child) {
+        Ok(process_job) => process_job,
+        Err(err) => {
+            fail(err, Some(spawned)).await;
+            return None;
+        }
+    };
+
+    // A contained run has started once its shim started the command, which it reports right
+    // after; an uncontained one has once its own exec succeeded.
+    // A run cancelled before then never reports its start: it asks the shim for the stop at once
+    // instead, and a report that comes later is never read.
+    let report = spawned.report.take();
+    let reported = async move {
+        match report {
+            Some(report) => report
+                .wait()
+                .await
+                .map_err(|err| Error::operation("failed to spawn in pty", err)),
+            None => Ok(()),
+        }
+    };
+    let started = tokio::select! {
+        biased;
+        () = cancelled(shutdown, terminate) => Ok(false),
+        reported = reported => reported.map(|()| true),
+        () = &mut deadline => Err(Error::TimedOut(LAUNCH_TIMEOUT)),
+    };
+    match started {
+        Ok(started) => Some(LaunchedProcess {
+            spawned,
+            process_job,
+            started,
+        }),
+        Err(err) => {
+            fail(err, Some(spawned)).await;
+            None
+        }
+    }
+}
+
+/// The stop a contained run's shim enforces.
+fn stop_policy(service: &Service) -> crate::containment::StopPolicy {
+    crate::containment::StopPolicy {
+        signal: service.spec.stop_signal,
+        grace: service.spec.stop_grace_period,
+    }
+}
+
+/// Spawns the service's process on a new PTY: the blocking part of a launch, since resolving the
+/// working directory and locking the fence touch the filesystem, and the spawn returns only once
+/// the process exec'd.
+///
+/// Every step that can fail comes before the spawn, so a failure leaves no process behind.
+fn spawn(params: &LaunchParams) -> Result<Spawned, Error> {
+    let LaunchParams {
+        service,
+        run_id,
+        sink,
+        events_tx,
+        pty_size,
+        resources,
+        ..
+    } = params;
+    #[cfg(all(test, unix))]
+    stalls::wait(&service.id);
+    // A run whose fence cannot be locked does not start.
+    let fence = resources
+        .as_ref()
+        .zip(service.spec.resource.as_deref())
+        .map(|(store, resource)| store.lock_fence(resource))
+        .transpose()
+        .map_err(|err| Error::operation("failed to lock the resource fence", err))?;
+    let (fence_path, fence) = fence.map(|fence| (fence.path, fence.lock)).unzip();
+    let service_id = &service.id;
     let Some((prog, args)) = service.spec.command.split_first() else {
         return Err(Error::EmptyCommand);
     };
@@ -1607,14 +1885,6 @@ pub(super) fn start_service_with_pty_size(
     let program = working_dir.resolve_program(prog);
 
     let env_vars = env_vars_for_service(service);
-    let env_vars = {
-        let mut env_vars = env_vars;
-        env_vars
-            .entry("TERM".to_string())
-            .or_insert_with(|| "xterm-256color".to_string());
-        env_vars
-    };
-
     let mut env_keys = env_vars.keys().map(String::as_str).collect::<Vec<_>>();
     env_keys.sort_unstable();
     // Values may contain secrets from env files; log only the key names.
@@ -1626,40 +1896,32 @@ pub(super) fn start_service_with_pty_size(
         "start service"
     );
 
-    let pty_system = portable_pty::native_pty_system();
-    let pair = pty_system
-        .openpty(PtySize {
-            rows: pty_size.rows,
-            cols: pty_size.cols,
-            pixel_width: pty_size.pixel_width,
-            pixel_height: pty_size.pixel_height,
-        })
+    // The terminal is connected before the process starts, so nothing that can fail is left
+    // once it runs.
+    let portable_pty::PtyPair { slave, master } = portable_pty::native_pty_system()
+        .openpty(*pty_size)
         .map_err(|err| Error::operation("failed to open pty", err))?;
+    let slave = platform::PtySlave::new(slave, master.as_ref())?;
+    let terminal = connect_terminal(ConnectTerminal {
+        master,
+        service_id,
+        run_id: *run_id,
+        sink,
+        events_tx,
+        pty_size: *pty_size,
+    })?;
 
-    // Under containment the shim is the PTY's session leader and starts the command itself.
-    let stop = crate::containment::StopPolicy {
-        signal: service.spec.stop_signal,
-        grace: service.spec.stop_grace_period,
-    };
-    let contained = crate::containment::wrap(
-        &program,
+    let LaunchCommand {
+        program,
         args,
-        stop,
-        service.spec.cleanup.as_ref(),
-        fence_path.as_deref(),
-    )
-    .map_err(|err| Error::operation("failed to spawn in pty", err))?;
-    let (program, args, carriers, pending_start) = match contained {
-        Some(crate::containment::Contained { shim, start }) => {
-            (shim.program, shim.args, shim.env, Some(start))
-        }
-        None => (
-            program,
-            args.iter().map(OsString::from).collect(),
-            Vec::new(),
-            None,
-        ),
-    };
+        carriers,
+        report,
+    } = launch_command(service, &program, args, fence_path.as_deref())?;
+    let shim = report
+        .as_ref()
+        .map(crate::containment::PendingStart::stop_handle)
+        .transpose()
+        .map_err(|err| Error::operation("failed to spawn in pty", err))?;
     let env = env_vars
         .iter()
         .map(|(name, value)| (OsStr::new(name), OsStr::new(value)))
@@ -1669,65 +1931,153 @@ pub(super) fn start_service_with_pty_size(
                 .map(|(name, value)| (OsStr::new(name), value.as_os_str())),
         );
 
-    let mut child = platform::spawn_child(
-        &pair,
+    let child = platform::spawn_child(
+        &slave,
         program.as_os_str(),
         args,
         working_dir.as_path(),
         env,
-        pending_start.as_ref(),
+        report.as_ref(),
     )?;
+    let pid = child.pid();
+    let leader = LeaderIdentity::observe(pid, service_id);
+    Ok(Spawned {
+        child,
+        pid,
+        leader,
+        terminal,
+        shim,
+        report,
+        working_dir,
+        env_vars,
+        fence,
+    })
+}
 
-    let pid = child.process_id();
-    let killer = child.clone_killer();
+/// What the PTY's session leader runs.
+struct LaunchCommand {
+    program: std::path::PathBuf,
+    args: Vec<OsString>,
+    /// The environment variables that carry the command to its shim.
+    carriers: Vec<(String, OsString)>,
+    /// The shim's report that it started the command, for a contained launch.
+    report: Option<crate::containment::PendingStart>,
+}
 
-    let leader = LeaderIdentity::observe(pid, &service_id);
-    let mut child_guard = SpawnedChildGuard::new(child.clone_killer(), pid, leader);
+/// The command that starts `program` with `args`: under containment the shim, which starts the
+/// command itself, else the command as it is.
+fn launch_command(
+    service: &Service,
+    program: &std::path::Path,
+    args: &[String],
+    fence_path: Option<&std::path::Path>,
+) -> Result<LaunchCommand, Error> {
+    let contained = crate::containment::wrap(
+        program,
+        args,
+        stop_policy(service),
+        service.spec.cleanup.as_ref(),
+        fence_path,
+    )
+    .map_err(|err| Error::operation("failed to spawn in pty", err))?;
+    Ok(match contained {
+        Some(crate::containment::Contained { shim, start }) => LaunchCommand {
+            program: shim.program,
+            args: shim.args,
+            carriers: shim.env,
+            report: Some(start),
+        },
+        None => LaunchCommand {
+            program: program.to_path_buf(),
+            args: args.iter().map(OsString::from).collect(),
+            carriers: Vec::new(),
+            report: None,
+        },
+    })
+}
 
-    // A contained run has started once its shim started the command, which it reports right
-    // after; a shim that could not start it exits, and is reaped here.
-    let shim = match pending_start
-        .map(crate::containment::PendingStart::wait)
-        .transpose()
-    {
-        Ok(shim) => shim,
-        Err(err) => {
-            drop(child_guard);
-            // On macOS an exiting session leader waits until its terminal's output drained,
-            // which nothing reads yet, so the terminal goes before the shim is reaped.
-            drop(pair);
-            if let Err(err) = child.wait() {
-                tracing::debug!(
-                    ?err,
-                    ?pid,
-                    service_id,
-                    "failed to reap the containment shim"
-                );
-            }
-            return Err(Error::operation("failed to spawn in pty", err));
+/// Launches that a test holds up in their blocking part, as a slow working directory, fence or
+/// exec would.
+#[cfg(all(test, unix))]
+pub(super) mod stalls {
+    use parking_lot::{Condvar, Mutex};
+
+    static STALLED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    static RELEASED: Condvar = Condvar::new();
+
+    /// Holds up every launch of `service_id` until the returned stall is dropped.
+    pub(in crate::scheduler) fn stall(service_id: &str) -> Stall {
+        STALLED.lock().push(service_id.to_string());
+        Stall {
+            service_id: service_id.to_string(),
         }
-    };
+    }
 
-    let process_job = platform::attach_job(child.as_ref())?;
+    /// Held-up launches of one service, which go on once it is dropped.
+    pub(in crate::scheduler) struct Stall {
+        service_id: String,
+    }
 
-    let (reader, log_reader) = PtyOutputReader::new(pair.master.as_ref())?;
+    impl Drop for Stall {
+        fn drop(&mut self) {
+            STALLED.lock().retain(|stalled| *stalled != self.service_id);
+            RELEASED.notify_all();
+        }
+    }
 
-    let writer = open_pty_writer(pair.master.as_ref())?;
+    /// Blocks while the launches of `service_id` are held up.
+    pub(super) fn wait(service_id: &str) {
+        let mut stalled = STALLED.lock();
+        while stalled.iter().any(|stalled| stalled == service_id) {
+            RELEASED.wait(&mut stalled);
+        }
+    }
+}
 
+/// What [`connect_terminal`] connects.
+struct ConnectTerminal<'a> {
+    master: Box<dyn portable_pty::MasterPty + Send>,
+    service_id: &'a ServiceID,
+    run_id: RunId,
+    sink: &'a RunSink,
+    events_tx: &'a mpsc::Sender<ProcessEvent>,
+    pty_size: portable_pty::PtySize,
+}
+
+impl Terminal {
+    /// Disconnects every endpoint of the terminal, the capture's that never started included.
+    fn close(self) {
+        let Self { shutdown, .. } = self;
+        shutdown.close();
+    }
+}
+
+/// Starts the thread that writes the run's input to its terminal, and prepares the capture of
+/// its output.
+fn connect_terminal(params: ConnectTerminal<'_>) -> Result<Terminal, Error> {
+    let ConnectTerminal {
+        master,
+        service_id,
+        run_id,
+        sink,
+        events_tx,
+        pty_size,
+    } = params;
+    let (reader, log_reader) = PtyOutputReader::new(master.as_ref())?;
+    let writer = open_pty_writer(master.as_ref())?;
     let size = Arc::new(AtomicU32::new(
         (u32::from(pty_size.rows) << 16) | u32::from(pty_size.cols),
     ));
-    let (handles, pty_shutdown) = PtyHandles::new(
+    let (handles, shutdown) = PtyHandles::new(
         service_id.clone(),
         run_id,
         events_tx.clone(),
-        pair.master,
+        master,
         writer,
         size.clone(),
         &log_reader,
     )?;
-
-    spawn_log_reader_thread(LogReaderArgs {
+    let capture = LogReaderArgs {
         service_id: service_id.clone(),
         run_id,
         sink: sink.clone(),
@@ -1736,82 +2086,64 @@ pub(super) fn start_service_with_pty_size(
         events_tx: events_tx.clone(),
         pty_rows: pty_size.rows,
         pty_cols: pty_size.cols,
-        pty_size: size.clone(),
-    });
-
-    let cleanup = service
-        .spec
-        .cleanup
-        .clone()
-        .map(|spec| crate::cleanup::CleanupTask {
-            spec,
-            run_generation: run_id.get(),
-            stop_signal: service.spec.stop_signal,
-            environment: env_vars.clone(),
-            working_dir: working_dir.clone(),
-            sink: sink.clone(),
-            fence: fence_lock.take(),
-        });
-
-    let health_task = service.spec.healthcheck.clone().map(|health_check| {
-        let service_id = service_id.clone();
-        let working_dir = working_dir.clone();
-        let environment: std::collections::HashMap<String, String> = service
-            .spec
-            .environment
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        let events_tx = events_tx.clone();
-        let shutdown = shutdown.clone();
-        let terminate = terminate.clone();
-        tokio::spawn(async move {
-            health_check::run_loop(
-                health_check,
-                health_check::RunLoopParams {
-                    service_id,
-                    run_id,
-                    sink,
-                    working_dir: Some(working_dir),
-                    environment,
-                    events_tx,
-                    shutdown,
-                    terminate,
-                    stop,
-                },
-            )
-            .await;
-        })
-    });
-
-    spawn_termination_task(
-        TerminationTaskArgs {
-            service_id: service_id.clone(),
-            run_id,
-            events_tx: events_tx.clone(),
-            shutdown: shutdown.clone(),
-            terminate: terminate.clone(),
-            killer,
-            pid,
-            leader,
-            stop_signal: service.spec.stop_signal,
-            shim,
-            pty_shutdown,
-            child,
-            health_task,
-            cleanup,
-            fence: fence_lock,
-            process_job,
-        },
-        service.spec.stop_grace_period,
-    );
-    child_guard.disarm();
-
-    Ok(StartedPty {
-        pid,
+        pty_size: size,
+    };
+    Ok(Terminal {
         handles,
         log_reader,
+        capture,
+        shutdown,
     })
+}
+
+/// Ends a run whose launch failed: kills what the launch spawned, if anything, waits until it is
+/// gone, and then reports the run's end with the exit code -1 of a failed start.
+///
+/// The run keeps its slot and the resource it needs until then, so nothing replaces it while its
+/// process lives.
+async fn abandon(
+    spawned: Option<Spawned>,
+    events_tx: &mpsc::Sender<ProcessEvent>,
+    service_id: &ServiceID,
+    run_id: RunId,
+) {
+    let mut target = None;
+    if let Some(spawned) = spawned {
+        // What else the launch holds, the shim's channel and the fence among it, goes with
+        // `spawned` only once the process is gone.
+        let Spawned {
+            child,
+            pid,
+            leader,
+            terminal,
+            ..
+        } = spawned;
+        let mut process = ProcessTarget::new(child.killer(), pid, leader);
+        process.escalate().await;
+        // On macOS an exiting session leader waits until its terminal's output drained, so the
+        // terminal goes before the process is reaped.
+        terminal.close();
+        if let Err(err) = child.wait().await {
+            tracing::debug!(
+                ?err,
+                ?pid,
+                %service_id,
+                "failed to reap the process of a failed launch"
+            );
+        }
+        target = Some(process);
+    }
+    let _ = events_tx
+        .send(ProcessEvent::Exited {
+            service_id: service_id.clone(),
+            run_id,
+            exit_code: -1,
+            cleanup: None,
+        })
+        .await;
+    if let Some(mut target) = target {
+        target.verify_kills(service_id, run_id).await;
+    }
 }
 
 #[cfg(test)]

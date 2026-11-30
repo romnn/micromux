@@ -975,6 +975,8 @@ impl SchedulerRuntime {
         if self.shutdown.is_cancelled() {
             return false;
         }
+        // This pass lets the dependents of every run that started meanwhile start.
+        self.unscheduled_start = false;
         let needs_grant = super::schedule::schedule_ready(&mut super::schedule::ScheduleContext {
             services,
             runtimes: &mut self.services,

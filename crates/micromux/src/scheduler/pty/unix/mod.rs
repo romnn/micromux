@@ -5,7 +5,7 @@ use std::ffi::{OsStr, OsString};
 use std::io::{self, Read, Write};
 use std::num::NonZeroUsize;
 use std::os::fd::AsRawFd;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -365,20 +365,40 @@ fn configure_nonblocking_pty(
     Ok(descriptor)
 }
 
+/// The slave side of a run's PTY, which the spawn opens by its device path.
+pub(super) struct PtySlave {
+    path: PathBuf,
+    #[expect(
+        dead_code,
+        reason = "held for RAII: the open slave keeps the master from reading an end of file \
+                  before the process opened the slave itself"
+    )]
+    device: Box<dyn portable_pty::SlavePty + Send>,
+}
+
+impl PtySlave {
+    pub(super) fn new(
+        device: Box<dyn portable_pty::SlavePty + Send>,
+        master: &(dyn portable_pty::MasterPty + Send),
+    ) -> Result<Self, Error> {
+        let path = master.tty_name().ok_or_else(|| {
+            Error::operation("failed to spawn in pty", "the pty has no slave device path")
+        })?;
+        Ok(Self { path, device })
+    }
+}
+
 /// Starts `program` as the session leader of the PTY, see [`spawn::spawn`].
 pub(super) fn spawn_child<'a>(
-    pair: &portable_pty::PtyPair,
+    slave: &PtySlave,
     program: &OsStr,
     args: Vec<OsString>,
     working_dir: &Path,
     env: impl IntoIterator<Item = (&'a OsStr, &'a OsStr)>,
     pending_start: Option<&crate::containment::PendingStart>,
-) -> Result<Box<dyn portable_pty::Child + Send + Sync>, Error> {
-    let slave = pair.master.tty_name().ok_or_else(|| {
-        Error::operation("failed to spawn in pty", "the pty has no slave device path")
-    })?;
+) -> Result<SpawnedChild, Error> {
     let child = spawn::spawn(
-        &slave,
+        &slave.path,
         program,
         args,
         working_dir,
@@ -386,7 +406,49 @@ pub(super) fn spawn_child<'a>(
         pending_start.map(crate::containment::PendingStart::shim_fd),
     )
     .map_err(|err| Error::operation("failed to spawn in pty", err))?;
-    Ok(Box::new(child))
+    Ok(SpawnedChild(child))
+}
+
+/// A run's spawned process, whose exit the run awaits without a blocking thread.
+pub(super) struct SpawnedChild(tokio::process::Child);
+
+impl SpawnedChild {
+    pub(super) fn pid(&self) -> Option<u32> {
+        self.0.id()
+    }
+
+    /// The killer the stop falls back to when it cannot signal the process itself.
+    pub(super) fn killer(&self) -> Box<dyn portable_pty::ChildKiller + Send + Sync> {
+        Box::new(Hangup { pid: self.pid() })
+    }
+
+    pub(super) fn wait(self) -> super::ExitWait {
+        let Self(mut child) = self;
+        Box::pin(async move { child.wait().await.map(portable_pty::ExitStatus::from) })
+    }
+}
+
+/// Sends the spawned process `SIGHUP` by pid, as portable-pty's own killer does.
+#[derive(Clone, Copy, Debug)]
+struct Hangup {
+    pid: Option<u32>,
+}
+
+impl portable_pty::ChildKiller for Hangup {
+    fn kill(&mut self) -> io::Result<()> {
+        let Some(pid) = self.pid.and_then(|pid| i32::try_from(pid).ok()) else {
+            return Ok(());
+        };
+        nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(pid),
+            nix::sys::signal::Signal::SIGHUP,
+        )
+        .map_err(io::Error::from)
+    }
+
+    fn clone_killer(&self) -> Box<dyn portable_pty::ChildKiller + Send + Sync> {
+        Box::new(*self)
+    }
 }
 
 /// Unix has no job objects: the stop sweeps the service's process tree itself.
@@ -396,9 +458,7 @@ pub(super) struct ProcessJob;
     clippy::unnecessary_wraps,
     reason = "attaching the Windows job is fallible; one constructor keeps the caller portable"
 )]
-pub(super) fn attach_job(
-    _child: &(dyn portable_pty::Child + Send + Sync),
-) -> Result<ProcessJob, Error> {
+pub(super) fn attach_job(_child: &SpawnedChild) -> Result<ProcessJob, Error> {
     Ok(ProcessJob)
 }
 

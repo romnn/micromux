@@ -39,11 +39,11 @@ impl PendingStart {
         match *self {}
     }
 
-    pub(crate) fn wait(self) -> io::Result<StopHandle> {
-        match self {}
+    pub(crate) fn stop_handle(&self) -> io::Result<StopHandle> {
+        match *self {}
     }
 
-    pub(crate) fn wait_async(self) -> std::future::Ready<io::Result<StopHandle>> {
+    pub(crate) fn wait(self) -> std::future::Ready<io::Result<()>> {
         match self {}
     }
 }

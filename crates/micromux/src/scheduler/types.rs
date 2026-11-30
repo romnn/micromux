@@ -45,8 +45,17 @@ pub(crate) enum State {
     Killed,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) enum ProcessEvent {
+    /// The run's launch ended: its process started, or the launch failed.
+    ///
+    /// The run of a failed launch stays open until `Exited` reports that nothing the launch
+    /// started is left.
+    Launched {
+        service_id: ServiceID,
+        run_id: RunId,
+        result: Result<Box<super::pty::StartedPty>, super::pty::Error>,
+    },
     Killed {
         service_id: ServiceID,
         run_id: RunId,
@@ -87,7 +96,8 @@ pub(crate) enum ProcessEvent {
 impl ProcessEvent {
     pub(crate) fn service_id(&self) -> &ServiceID {
         match self {
-            Self::Killed { service_id, .. }
+            Self::Launched { service_id, .. }
+            | Self::Killed { service_id, .. }
             | Self::CleanupStarted { service_id, .. }
             | Self::Exited { service_id, .. }
             | Self::LogReaderFinished { service_id, .. }
@@ -99,7 +109,8 @@ impl ProcessEvent {
 
     pub(crate) fn run_id(&self) -> RunId {
         match self {
-            Self::Killed { run_id, .. }
+            Self::Launched { run_id, .. }
+            | Self::Killed { run_id, .. }
             | Self::CleanupStarted { run_id, .. }
             | Self::Exited { run_id, .. }
             | Self::LogReaderFinished { run_id, .. }
@@ -109,9 +120,14 @@ impl ProcessEvent {
         }
     }
 
+    /// The test event that a handled process event forwards.
+    ///
+    /// A launch has none here: its handler forwards [`Event::Started`] once the launch made the
+    /// run running.
     #[cfg(test)]
-    pub(crate) fn to_test_event(&self) -> Event {
-        match self {
+    pub(crate) fn to_test_event(&self) -> Option<Event> {
+        let event = match self {
+            Self::Launched { .. } => return None,
             Self::Killed { service_id, .. } => Event::Killed(service_id.clone()),
             Self::CleanupStarted { service_id, .. } => Event::CleanupStarted(service_id.clone()),
             Self::Exited {
@@ -125,7 +141,8 @@ impl ProcessEvent {
             Self::Healthy { service_id, .. } => Event::Healthy(service_id.clone()),
             Self::Unhealthy { service_id, .. } => Event::Unhealthy(service_id.clone()),
             Self::InputDropped { service_id, .. } => Event::InputDropped(service_id.clone()),
-        }
+        };
+        Some(event)
     }
 }
 

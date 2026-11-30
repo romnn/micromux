@@ -962,8 +962,13 @@ async fn run(
     // after; a shim that could not start it fails the attempt as a failed spawn would.
     // The wait for that report ends at the deadline or the cancellation, as the probe does.
     if let Some(pending_start) = pending_start {
+        let started = async {
+            let shim = pending_start.stop_handle()?;
+            pending_start.wait().await?;
+            Ok(shim)
+        };
         match until_interrupted(
-            pending_start.wait_async(),
+            started,
             deadline.as_mut(),
             &params.shutdown,
             &params.terminate,

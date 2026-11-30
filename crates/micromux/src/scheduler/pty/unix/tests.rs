@@ -170,7 +170,7 @@ async fn failed_sigterm_uses_backend_without_skipping_escalation() {
     assert!(!started.escalated);
     assert!(started.kill_deadline.is_some());
     assert_eq!(calls.load(Ordering::Relaxed), 1);
-    target.process.force_kill();
+    target.process.escalate().await;
     assert_eq!(calls.load(Ordering::Relaxed), 2);
     assert_matches!(
         events_rx.recv().await,
@@ -445,78 +445,6 @@ async fn descendants_are_reaped_when_the_leader_exits_first() -> eyre::Result<()
     eyre::ensure!(
         all_gone,
         "descendant that ignored SIGTERM survived after the leader exited"
-    );
-    Ok(())
-}
-
-/// Dropping the spawn guard without disarming — the failed-startup path — must
-/// sweep the descendants the child managed to fork before setup failed,
-/// including ones that already escaped the process group: the child has been
-/// executing since spawn, so "it had no chance to fork" does not hold.
-#[tokio::test]
-async fn dropping_spawn_guard_sweeps_escaped_descendants() -> eyre::Result<()> {
-    use std::os::unix::process::CommandExt as _;
-
-    let fixture_dir = crate::test_util::unique_tmp_dir("guard-drop-sweep");
-    fs::create_dir_all(&fixture_dir)?;
-    let ready = fixture_dir.join("ready");
-    let escapee_pid_file = fixture_dir.join("escapee-pid");
-    // The escapee moves to its own group (`set -m`), out of the killpg's reach;
-    // only the guard's walk can find it. Everything blocks on bounded sleeps.
-    let script = "set -m; \
-         bash -c 'echo $$ > \"$MICROMUX_ESCAPEE_PID\"; sleep 120 & \
-                  : > \"$MICROMUX_READY\"; wait' & \
-         wait";
-    let mut child = std::process::Command::new("bash")
-        .args(["-c", script])
-        .env("MICROMUX_READY", &ready)
-        .env("MICROMUX_ESCAPEE_PID", &escapee_pid_file)
-        .process_group(0)
-        .spawn()?;
-    let root = child.id();
-    let root_stamp = crate::process_tree::stamp(root)
-        .ok_or_else(|| eyre::eyre!("expected a stamp for the live shell"))?;
-
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while !ready.exists() && std::time::Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    let escapee_pid: i32 = fs::read_to_string(&escapee_pid_file)?.trim().parse()?;
-
-    let guard = SpawnedChildGuard::new(
-        Box::new(CountingKiller {
-            calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-        }),
-        Some(root),
-        LeaderIdentity {
-            process_group_leader_id: Some(i32::try_from(root)?),
-            stamp: Some(root_stamp),
-        },
-    );
-    // No disarm: this is the startup-error path.
-    drop(guard);
-
-    // The kills are synchronous but the deaths are not; `ESRCH` proves the
-    // escapee is fully retired.
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    let escapee_gone = loop {
-        let gone = nix::sys::signal::kill(Pid::from_raw(escapee_pid), None)
-            == Err(nix::errno::Errno::ESRCH);
-        if gone || std::time::Instant::now() >= deadline {
-            break gone;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    };
-
-    // Best-effort cleanup so a regression does not leak the fixture.
-    let _ = nix::sys::signal::kill(Pid::from_raw(escapee_pid), Signal::SIGKILL);
-    let _ = child.kill();
-    let _ = child.wait();
-    let _ = fs::remove_dir_all(&fixture_dir);
-
-    eyre::ensure!(
-        escapee_gone,
-        "escapee {escapee_pid} survived the spawn guard's failed-startup sweep"
     );
     Ok(())
 }
@@ -1363,14 +1291,14 @@ async fn escalation_closes_the_pty_before_reporting_exit() -> eyre::Result<()> {
     let _slave = pair.slave;
 
     let kill_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let child = WaitingChild {
+    let mut child = WaitingChild {
         exited: Mutex::new(child_exited_rx),
         kill_calls: kill_calls.clone(),
     };
     let (events_tx, mut events_rx) = mpsc::channel(4);
     let shutdown = CancellationToken::new();
     let terminate = CancellationToken::new();
-    spawn_termination_task_with_timing(
+    tokio::spawn(supervise(
         TerminationTaskArgs {
             service_id: "svc".to_string(),
             run_id: RunId::new(7),
@@ -1388,7 +1316,11 @@ async fn escalation_closes_the_pty_before_reporting_exit() -> eyre::Result<()> {
             stop_signal: crate::spec::StopSignal::default(),
             shim: None,
             pty_shutdown,
-            child: Box::new(child),
+            exit: Box::pin(async move {
+                tokio::task::spawn_blocking(move || portable_pty::Child::wait(&mut child))
+                    .await
+                    .map_err(io::Error::other)?
+            }),
             health_task: None,
             cleanup: None,
             fence: None,
@@ -1398,7 +1330,7 @@ async fn escalation_closes_the_pty_before_reporting_exit() -> eyre::Result<()> {
             force_kill_after: Duration::from_millis(10),
             pty_hangup_after: Duration::from_millis(10),
         },
-    );
+    ));
 
     terminate.cancel();
     let killed = tokio::time::timeout(Duration::from_secs(1), events_rx.recv())

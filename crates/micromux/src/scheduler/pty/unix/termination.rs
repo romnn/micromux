@@ -126,37 +126,6 @@ impl ProcessTarget {
         Some(now.checked_add(force_kill_after).unwrap_or(now))
     }
 
-    /// Force-kills the leader, its group, and every descendant a synchronous sweep can reach.
-    ///
-    /// Used by [`SpawnedChildGuard`](super::super::SpawnedChildGuard), whose `Drop` may run
-    /// outside a runtime and therefore cannot await: the walk and expansion run inline on the
-    /// caller's thread.
-    /// A child that fails setup has been executing since spawn and may already have forked or
-    /// escaped the group, so a non-sweeping shortcut here would leak those descendants past the
-    /// startup error.
-    /// Startup failure is rare enough that blocking the caller for the scans is acceptable; no
-    /// verification tail exists on this path.
-    pub(in crate::scheduler::pty) fn force_kill(&mut self) {
-        // Walk before the kill: the walk needs the leader alive to be trustworthy.
-        let retained = self
-            .leader_stamp
-            .map(crate::process_tree::descendants)
-            .unwrap_or_default();
-        if self.signal_leader(Signal::SIGKILL) == LeaderSignal::Missed {
-            self.kill_with_backend();
-        }
-        let mut groups: HashSet<u32> = retained
-            .iter()
-            .filter_map(|descendant| descendant.process_group)
-            .collect();
-        groups.extend(self.leader_group());
-        let stamps: Vec<ProcessStamp> =
-            retained.iter().map(|descendant| descendant.stamp).collect();
-        for survivor in crate::process_tree::expand_survivors(&stamps, &groups) {
-            let _ = crate::process_tree::send_signal(survivor.stamp, Signal::SIGKILL);
-        }
-    }
-
     /// Escalates a stop past its grace period: targets the process group plus any descendants
     /// that escaped it, so they cannot survive the leader and keep its PTY open.
     pub(in crate::scheduler::pty) async fn escalate(&mut self) {

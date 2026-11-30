@@ -4,6 +4,8 @@
 
 - **An attached TUI no longer mixes a restarted session's old log lines with the new session's
   lines.**
+- **A service that is slow to start no longer freezes the rest of the session.** A start that
+  takes over 10 seconds fails and backs off like a failed spawn.
 - **A PTY service's child no longer allocates between fork and exec, where mimalloc could hang
   it.** A program that fails to exec now fails the start instead of reading as started.
 - **A service the containment shim cannot exec now fails to start, as it does without

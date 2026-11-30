@@ -104,35 +104,77 @@ pub(super) fn open_pty_writer(
         .map_err(|err| Error::operation("failed to take pty writer", err))
 }
 
+/// The slave side of a run's PTY, which portable-pty spawns on.
+pub(super) struct PtySlave(Box<dyn portable_pty::SlavePty + Send>);
+
+impl PtySlave {
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "the Unix slave needs the device path, which can be missing; one constructor \
+                  keeps the caller portable"
+    )]
+    pub(super) fn new(
+        device: Box<dyn portable_pty::SlavePty + Send>,
+        _master: &(dyn portable_pty::MasterPty + Send),
+    ) -> Result<Self, Error> {
+        Ok(Self(device))
+    }
+}
+
 /// Starts `program` on the PTY through portable-pty.
 ///
 /// No launch is contained on Windows, so `pending_start` is always `None`.
 pub(super) fn spawn_child<'a>(
-    pair: &portable_pty::PtyPair,
+    slave: &PtySlave,
     program: &OsStr,
     args: Vec<OsString>,
     working_dir: &Path,
     env: impl IntoIterator<Item = (&'a OsStr, &'a OsStr)>,
     _pending_start: Option<&crate::containment::PendingStart>,
-) -> Result<Box<dyn portable_pty::Child + Send + Sync>, Error> {
+) -> Result<SpawnedChild, Error> {
     let mut cmd = portable_pty::CommandBuilder::new(program);
     cmd.args(args);
     cmd.cwd(working_dir);
     for (name, value) in env {
         cmd.env(name, value);
     }
-    pair.slave
+    let PtySlave(slave) = slave;
+    slave
         .spawn_command(cmd)
+        .map(SpawnedChild)
         .map_err(|err| Error::operation("failed to spawn in pty", err))
+}
+
+/// A run's spawned process, which portable-pty waits for only by blocking a thread.
+pub(super) struct SpawnedChild(Box<dyn portable_pty::Child + Send + Sync>);
+
+impl SpawnedChild {
+    pub(super) fn pid(&self) -> Option<u32> {
+        self.0.process_id()
+    }
+
+    /// The killer that terminates the process through the backend.
+    pub(super) fn killer(&self) -> Box<dyn portable_pty::ChildKiller + Send + Sync> {
+        self.0.clone_killer()
+    }
+
+    /// Waits on the blocking pool, whose thread stays occupied until the process exited.
+    pub(super) fn wait(self) -> super::ExitWait {
+        let Self(mut child) = self;
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || child.wait())
+                .await
+                .map_err(io::Error::other)?
+        })
+    }
 }
 
 pub(super) use win32job::Job as ProcessJob;
 
 /// Puts the service's process tree in a kill-on-close job, which terminates what remains of it
 /// once the run ended.
-pub(super) fn attach_job(
-    child: &(dyn portable_pty::Child + Send + Sync),
-) -> Result<ProcessJob, Error> {
+pub(super) fn attach_job(child: &SpawnedChild) -> Result<ProcessJob, Error> {
+    let SpawnedChild(child) = child;
     let handle = child.as_raw_handle().ok_or_else(|| {
         Error::operation(
             "failed to contain service process",
@@ -190,12 +232,8 @@ impl ProcessTarget {
         std::future::ready(None)
     }
 
-    pub(super) fn force_kill(&mut self) {
-        self.kill_with_backend();
-    }
-
     pub(super) fn escalate(&mut self) -> Ready<()> {
-        self.force_kill();
+        self.kill_with_backend();
         std::future::ready(())
     }
 
