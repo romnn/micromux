@@ -6174,7 +6174,7 @@ async fn slow_cleanups_do_not_make_crash_loops_look_stable() -> eyre::Result<()>
     for _ in 0..2 {
         start_dummy_run(&mut crashing);
         let started = age(&mut crashing, slow)?;
-        crashing.mark_cleanup_started(1);
+        crashing.mark_process_exited(1);
         let now = tokio::time::Instant::now();
         crashing.finish_current_run(
             &spec_for(&policy),
@@ -6200,7 +6200,7 @@ async fn slow_cleanups_do_not_make_crash_loops_look_stable() -> eyre::Result<()>
     for _ in 0..2 {
         start_dummy_run(&mut stable);
         age(&mut stable, slow)?;
-        stable.mark_cleanup_started(1);
+        stable.mark_process_exited(1);
         finish_run(&mut stable, &spec_for(&policy), 1);
         stable.restart.decrement_failure_restart(&policy);
     }
@@ -9227,35 +9227,160 @@ mod launches {
         Ok(())
     }
 
+    /// A cleanup log that is a FIFO, which holds up whoever opens it for writing until the test
+    /// opens it too, as a hung filesystem would.
+    struct BlockedLog {
+        files: crate::spec::CleanupFiles,
+    }
+
+    impl BlockedLog {
+        fn new(dir: &Path, service_id: &str) -> eyre::Result<Self> {
+            let files = crate::cleanup::files_in(dir, service_id);
+            let made = std::process::Command::new("mkfifo")
+                .arg(&files.log)
+                .status()?;
+            eyre::ensure!(made.success(), "cannot make the log a FIFO");
+            Ok(Self { files })
+        }
+
+        /// Opens the log for reading and writing without waiting, which lets every open of it
+        /// through, and returns the end that reads what the cleanup writes.
+        fn open(&self) -> eyre::Result<fs::File> {
+            use std::os::unix::fs::OpenOptionsExt as _;
+
+            Ok(fs::File::options()
+                .read(true)
+                .write(true)
+                .custom_flags(nix::libc::O_NONBLOCK)
+                .open(&self.files.log)?)
+        }
+    }
+
+    /// Reads `log`, opened by [`BlockedLog::open`], until it holds `wanted`, for up to ten
+    /// seconds, and returns all it read.
+    fn read_until(log: &mut fs::File, wanted: &str) -> eyre::Result<String> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut read = Vec::new();
+        loop {
+            // What is written stays queued until read, and the test's own end keeps the log from
+            // ever reading as ended.
+            if let Err(err) = std::io::Read::read_to_end(log, &mut read)
+                && err.kind() != std::io::ErrorKind::WouldBlock
+            {
+                return Err(err.into());
+            }
+            let text = String::from_utf8_lossy(&read);
+            if text.contains(wanted) {
+                return Ok(text.into_owned());
+            }
+            eyre::ensure!(
+                std::time::Instant::now() < deadline,
+                "the log never got `{wanted}`: {text}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Waits up to ten seconds for `pid` to be reaped, which a zombie is not.
+    async fn reaped(pid: i32) -> bool {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None)
+            != Err(nix::errno::Errno::ESRCH)
+        {
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        true
+    }
+
+    /// A dependency whose process exited is no longer ready, though its teardown, here the open
+    /// of its cleanup's log on a hung filesystem, holds up its run's end: a dependent enabled
+    /// meanwhile does not start.
+    #[tokio::test]
+    async fn an_exited_dependency_starts_no_dependent_during_its_teardown() -> eyre::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let pid_file = dir.path().join("dep");
+        let mut dep = recorded("dep", &pid_file)?;
+        let log = BlockedLog::new(dir.path(), "dep")?;
+        dep.spec.cleanup = Some(crate::spec::CleanupSpec {
+            command: vec!["true".to_string()],
+            timeout: Duration::from_secs(5),
+            files: Some(log.files.clone()),
+        });
+        let mut app = service_config("app", ("sh", &["-c", "sleep 60"]));
+        app.depends_on = vec![depends_on("dep", config::DependencyCondition::Started)];
+        app.startup_mode = StartupMode::Disabled;
+        let services = roster([dep, Service::new("app", Path::new("."), app)?]);
+        let (mut runtime, mut events_rx) = scheduler(&services);
+        runtime.start_ready(&services, &mut events_rx).await;
+        handle_until(&mut runtime, &services, &mut events_rx, "dep", |event| {
+            matches!(event, ProcessEvent::Started { .. })
+        })
+        .await?;
+
+        // The process exits on its own, after which its cleanup waits to open its log.
+        // The run's task reaps it and reports the exit in one step, which this runtime's one
+        // thread cannot see apart.
+        let pid = pid_in(&pid_file).await?;
+        nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(pid),
+            nix::sys::signal::Signal::SIGKILL,
+        )?;
+        eyre::ensure!(reaped(pid).await, "the process was never reaped");
+        while let Ok(event) = events_rx.try_recv() {
+            runtime.handle_event(&services, event);
+        }
+        accepted(Ok(runtime
+            .apply_enable(
+                &mut services.clone(),
+                &mut events_rx,
+                &Caller::Local,
+                &"app".into(),
+            )
+            .await))?;
+        runtime.start_ready(&services, &mut events_rx).await;
+        let app_started = runtime
+            .services
+            .get("app")
+            .is_some_and(|app| app.running.is_some());
+
+        // The filesystem recovers, and the dependency's run ends.
+        let opened = log.open()?;
+        handle_until(&mut runtime, &services, &mut events_rx, "dep", |event| {
+            matches!(event, ProcessEvent::Exited { .. })
+        })
+        .await?;
+        drop(opened);
+
+        assert!(
+            !app_started,
+            "app started against a dependency that had exited"
+        );
+        runtime.cancel_all_running();
+        runtime.drain_on_shutdown(&services, &mut events_rx).await;
+        Ok(())
+    }
+
     /// A run whose teardown blocks, here on opening its cleanup's log as on a hung filesystem,
-    /// holds up neither the runtime's thread nor the abandon of its run once a drain ran out.
+    /// holds up no abandon of its run once a drain ran out, and its cleanup still runs once the
+    /// filesystem recovers, exactly once, though its run's task is gone.
     #[tokio::test]
     async fn a_blocked_teardown_holds_up_no_abandon() -> eyre::Result<()> {
         let dir = tempfile::tempdir()?;
         let pid_file = dir.path().join("svc");
+        let cleaned = dir.path().join("cleaned");
         let mut service = recorded("svc", &pid_file)?;
-        let files = crate::cleanup::files_in(dir.path(), "svc");
-        // Nobody reads the log, a FIFO, so whoever opens it for writing waits.
-        let made = std::process::Command::new("mkfifo")
-            .arg(&files.log)
-            .status()?;
-        eyre::ensure!(made.success(), "cannot make the log a FIFO");
-        // A reader comes after a while and stays, so a teardown that holds up the runtime's
-        // thread fails the test instead of hanging it.
-        std::thread::spawn({
-            let log = files.log.clone();
-            move || {
-                std::thread::sleep(Duration::from_secs(10));
-                // Opened for writing too, the FIFO never blocks this open.
-                let reader = fs::File::options().read(true).write(true).open(log);
-                std::thread::sleep(Duration::from_secs(60));
-                drop(reader);
-            }
-        });
+        let log = BlockedLog::new(dir.path(), "svc")?;
         service.spec.cleanup = Some(crate::spec::CleanupSpec {
-            command: vec!["true".to_string()],
-            timeout: Duration::from_secs(1),
-            files: Some(files),
+            command: vec![
+                "sh".to_string(),
+                "-c".to_string(),
+                format!("echo cleaned >> {}", cleaned.display()),
+            ],
+            timeout: Duration::from_secs(5),
+            files: Some(log.files.clone()),
         });
         let services = roster([service]);
         let (mut runtime, mut events_rx) = scheduler(&services);
@@ -9269,8 +9394,7 @@ mod launches {
         // The stop ends the process, after which the run's cleanup waits to open its log.
         let stopped_at = tokio::time::Instant::now();
         runtime.cancel_all_running();
-        let gone = wait_until_gone(pid).await;
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        let gone = reaped(pid).await;
         runtime.abandon_runs().await;
         let elapsed = stopped_at.elapsed();
         let task_ended = runtime
@@ -9279,12 +9403,159 @@ mod launches {
             .and_then(|svc| svc.running.as_ref())
             .is_some_and(|running| running.task.is_finished());
 
+        // The filesystem recovers, and the cleanup runs, which nothing waits for any more.
+        let footer = crate::cleanup::footer(&crate::cleanup::Ending::Exited(0));
+        let written = read_until(&mut log.open()?, &footer)?;
+
         assert!(gone, "the process outlived its stop");
         assert!(
             elapsed < Duration::from_secs(5),
-            "the teardown held the runtime for {elapsed:?}"
+            "the teardown held up the abandon for {elapsed:?}"
         );
         assert!(task_ended, "the run's task outlived the abandon");
+        // The cleanup ran once, to its end.
+        assert_eq!(fs::read_to_string(&cleaned)?, "cleaned\n");
+        assert_eq!(written.matches(&footer).count(), 1);
+        Ok(())
+    }
+
+    /// A cleanup that blocks, here on writing its log's footer to a FIFO that nobody reads, as
+    /// on a hung filesystem, holds up no thread of the session's runtime: on a runtime with a
+    /// single thread, its timers keep firing meanwhile.
+    #[tokio::test]
+    async fn a_blocked_cleanup_holds_up_no_runtime() -> eyre::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let pid_file = dir.path().join("svc");
+        let mut service = recorded("svc", &pid_file)?;
+        let log = BlockedLog::new(dir.path(), "svc")?;
+        // The cleanup fills its log, which nobody reads yet, and then waits, so it runs past its
+        // timeout however late the log is let go, after which the footer waits for room.
+        // It writes plainly, since a pipe takes far more than its size of spliced zero pages.
+        let timeout = Duration::from_millis(200);
+        service.spec.cleanup = Some(crate::spec::CleanupSpec {
+            command: [
+                "sh",
+                "-c",
+                "dd if=/dev/zero bs=4096 count=256; exec sleep 60",
+            ]
+            .map(String::from)
+            .to_vec(),
+            timeout,
+            files: Some(log.files.clone()),
+        });
+        let services = roster([service]);
+        let footer = crate::cleanup::footer(&crate::cleanup::Ending::TimedOut(timeout));
+        // A runtime that the cleanup held up could not let the log go, so a thread drains it once
+        // the test dropped its end of `release`, or after a bound in place of a held-up test.
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let mut opened = log.open()?;
+        let drain = std::thread::spawn(move || {
+            let waited = released.recv_timeout(Duration::from_secs(10));
+            let written = read_until(&mut opened, &footer)?;
+            eyre::ensure!(
+                waited == Err(std::sync::mpsc::RecvTimeoutError::Disconnected),
+                "the test never let the log go"
+            );
+            Ok(written)
+        });
+        let (mut runtime, mut events_rx) = scheduler(&services);
+        runtime.start_ready(&services, &mut events_rx).await;
+        handle_until(&mut runtime, &services, &mut events_rx, "svc", |event| {
+            matches!(event, ProcessEvent::Started { .. })
+        })
+        .await?;
+
+        // The stop ends the process, after which its cleanup fills the log and times out.
+        runtime.cancel_all_running();
+        let held = tokio::time::Instant::now();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let elapsed = held.elapsed();
+        drop(release);
+        handle_until(&mut runtime, &services, &mut events_rx, "svc", |event| {
+            matches!(event, ProcessEvent::Exited { .. })
+        })
+        .await?;
+        let drained = drain
+            .join()
+            .map_err(|_panic| eyre::eyre!("the drain panicked"))?;
+        let cleanup = runtime
+            .services
+            .get("svc")
+            .and_then(|svc| svc.last_cleanup.as_ref())
+            .map(|cleanup| cleanup.timed_out);
+
+        assert!(
+            elapsed < Duration::from_secs(4),
+            "the cleanup held the runtime for {elapsed:?}"
+        );
+        drained?;
+        assert_eq!(cleanup, Some(true));
+        Ok(())
+    }
+
+    /// The environment variable that has [`abandoning_session`] run a session, which the test
+    /// sets only for its process of its own.
+    const ABANDONING_SESSION: &str = "MICROMUX_TEST_ABANDONING_SESSION";
+
+    /// A session that starts a direct service, which ignores its stop and its terminal's hangup,
+    /// abandons its run, and exits right away, as a host that exits once its session stopped
+    /// does.
+    ///
+    /// It runs only in the process of [`an_abandoned_direct_process_dies_with_its_session`],
+    /// which names the file the service writes its pid to.
+    #[tokio::test]
+    async fn abandoning_session() -> eyre::Result<()> {
+        let Some(pid_file) = std::env::var_os(ABANDONING_SESSION) else {
+            return Ok(());
+        };
+        let script = format!(
+            "trap '' TERM HUP; echo $$ > {}; exec sleep 60",
+            Path::new(&pid_file).display()
+        );
+        let service = Service::new(
+            "svc",
+            Path::new("."),
+            service_config("svc", ("sh", &["-c", &script])),
+        )?;
+        let services = roster([service]);
+        let (mut runtime, mut events_rx) = scheduler(&services);
+        runtime.start_ready(&services, &mut events_rx).await;
+        handle_until(&mut runtime, &services, &mut events_rx, "svc", |event| {
+            matches!(event, ProcessEvent::Started { .. })
+        })
+        .await?;
+        pid_in(Path::new(&pid_file)).await?;
+        runtime.abandon_runs().await;
+        std::process::exit(0);
+    }
+
+    /// A direct process whose run its session abandoned is killed before the abandon returns, so a
+    /// host that exits right after leaves nothing behind, though the process ignores its stop and
+    /// its terminal's hangup.
+    #[test]
+    fn an_abandoned_direct_process_dies_with_its_session() -> eyre::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let pid_file = dir.path().join("svc");
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "scheduler::tests::launches::abandoning_session",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(ABANDONING_SESSION, &pid_file)
+            .status()?;
+        let pid = fs::read_to_string(&pid_file)?.trim().parse::<i32>()?;
+        let gone = wait_reaped(pid);
+        if !gone {
+            nix::sys::signal::kill(
+                nix::unistd::Pid::from_raw(pid),
+                nix::sys::signal::Signal::SIGKILL,
+            )?;
+        }
+
+        assert!(status.success(), "the session failed: {status}");
+        assert!(gone, "the abandoned process {pid} outlived its session");
         Ok(())
     }
 

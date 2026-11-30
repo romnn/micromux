@@ -22,6 +22,8 @@ use crate::test_util::{service_config, spanned_string};
 /// as `$SHIM_REPORT` says (`started`, `failed`, or `none`).
 /// It exits right after a `failed` report, and after a `started` one for `started-exit`, as a shim
 /// whose command exits at once does.
+/// For `failed-stay` it stays after its `failed` report, ignoring its channel, as a suspended shim
+/// would.
 /// Otherwise it waits for its channel's end of file, which it records as `closed` before it
 /// exits.
 /// It ignores its terminal's hangup, which a closed terminal sends the session leader.
@@ -37,6 +39,7 @@ const SHIM: &str = indoc::indoc! {r#"
         started) printf '\001\000\000\000\000' >&"$fd" ;;
         started-exit) printf '\001\000\000\000\000' >&"$fd"; exit 0 ;;
         failed) printf '\002\002\000\000\000' >&"$fd"; exit 127 ;;
+        failed-stay) printf '\002\002\000\000\000' >&"$fd"; exec sleep 60 ;;
     esac
     cat <&"$fd" > /dev/null
     echo closed >> "$SHIM_LOG"
@@ -120,6 +123,16 @@ struct Run {
 
 /// Spawns the run of `service`, under the stand-in shim when `contained`.
 fn run(service: Service, contained: bool) -> Run {
+    run_by(
+        service,
+        contained,
+        tokio::time::Instant::now() + super::LAUNCH_TIMEOUT,
+    )
+}
+
+/// Spawns the run of `service` as [`run`] does, whose process must start its command by
+/// `launch_deadline`.
+fn run_by(service: Service, contained: bool, launch_deadline: tokio::time::Instant) -> Run {
     let (events_tx, events_rx) = mpsc::unbounded_channel();
     let (_reader, writer) = crate::model::new([crate::test_util::initial_model_entry(&service.id)]);
     let terminate = CancellationToken::new();
@@ -131,6 +144,7 @@ fn run(service: Service, contained: bool) -> Run {
         shutdown: CancellationToken::new(),
         terminate: terminate.clone(),
         pty_size: tokio::sync::watch::Sender::new(portable_pty::PtySize::default()).subscribe(),
+        launch_deadline,
         fence: None,
         shim: contained.then_some(Path::new(SHIM_PROGRAM)),
     });
@@ -307,14 +321,42 @@ async fn a_shim_killed_without_a_report_runs_no_cleanup() -> eyre::Result<()> {
     Ok(())
 }
 
-/// A start the run reads only once its shim was reaped, as a shim whose command exits at once
-/// can leave it, is still reported ahead of the run's end, for a dependent that waits for it.
-#[tokio::test]
-async fn a_start_read_after_the_reap_is_reported_before_the_end() -> eyre::Result<()> {
+/// Holds up the runtime's one thread until one of its tasks was woken from elsewhere, as a launch
+/// that hands its result over wakes its run's task, so the task takes that result late.
+fn wait_for_a_wake() -> eyre::Result<()> {
+    let metrics = tokio::runtime::Handle::current().metrics();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while metrics.global_queue_depth() == 0 {
+        eyre::ensure!(
+            std::time::Instant::now() < deadline,
+            "the launch never handed its result over"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    Ok(())
+}
+
+/// Runs a contained launch whose shim reports its start and exits before the run's task takes the
+/// launch's result, so the task reads the start only after the reap, and returns the run's
+/// notices and end.
+///
+/// The run's launch deadline passes before the task takes the result when `late`.
+async fn start_read_after_the_reap(late: bool) -> eyre::Result<(Vec<ProcessEvent>, RunEnd)> {
     let fixture = Fixture::new()?;
     fixture.hold()?;
-    let stall = stalls::stall("quick", Stage::Spawned);
-    let mut run = run(fixture.service("quick", "exit 0", "started-exit")?, true);
+    let id = format!("quick-{late}");
+    let stall = stalls::stall(&id, Stage::Spawned);
+    let deadline = std::time::Instant::now()
+        + if late {
+            Duration::from_millis(500)
+        } else {
+            super::LAUNCH_TIMEOUT
+        };
+    let mut run = run_by(
+        fixture.service(&id, "exit 0", "started-exit")?,
+        true,
+        deadline.into(),
+    );
     let shim = pid_in(&fixture.path("shim-pid")).await?;
 
     // The runtime's one thread stays here until the launch handed its result over, so the
@@ -327,17 +369,19 @@ async fn a_start_read_after_the_reap_is_reported_before_the_end() -> eyre::Resul
         ),
         rustix::process::WaitIdOptions::EXITED | rustix::process::WaitIdOptions::NOWAIT,
     )?;
-    drop(stall);
-    let metrics = tokio::runtime::Handle::current().metrics();
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while metrics.global_queue_depth() == 0 {
-        eyre::ensure!(
-            std::time::Instant::now() < deadline,
-            "the launch never handed its result over"
-        );
-        std::thread::sleep(Duration::from_millis(1));
+    if late {
+        std::thread::sleep(deadline.saturating_duration_since(std::time::Instant::now()));
     }
-    let (events, end) = until_end(&mut run).await?;
+    drop(stall);
+    wait_for_a_wake()?;
+    until_end(&mut run).await
+}
+
+/// A start the run reads only once its shim was reaped, as a shim whose command exits at once
+/// can leave it, is still reported ahead of the run's end, for a dependent that waits for it.
+#[tokio::test]
+async fn a_start_read_after_the_reap_is_reported_before_the_end() -> eyre::Result<()> {
+    let (events, end) = start_read_after_the_reap(false).await?;
 
     assert_eq!(events.iter().filter(|event| is_started(event)).count(), 1);
     assert!(!end.launch_failed);
@@ -345,6 +389,143 @@ async fn a_start_read_after_the_reap_is_reported_before_the_end() -> eyre::Resul
         end.cleanup.is_some(),
         "a command that ran was not cleaned up"
     );
+    Ok(())
+}
+
+/// A start the run reads only once its shim was reaped, and only past its launch deadline, fails
+/// the launch rather than reporting a start, while the command it started is still cleaned up
+/// after.
+#[tokio::test]
+async fn a_start_read_after_the_reap_past_the_deadline_fails_the_launch() -> eyre::Result<()> {
+    let (events, end) = start_read_after_the_reap(true).await?;
+
+    assert!(!events.iter().any(is_started), "a late start was reported");
+    assert!(end.launch_failed);
+    assert!(
+        end.cleanup.is_some(),
+        "a command that ran was not cleaned up"
+    );
+    Ok(())
+}
+
+/// A direct launch whose result the run takes only past its launch deadline, together with the
+/// due deadline, as a runtime that polls the run late sees them, fails the launch rather than
+/// reporting a start, while the command it started is still cleaned up after.
+#[tokio::test]
+async fn a_launch_taken_past_its_deadline_reports_no_start() -> eyre::Result<()> {
+    let fixture = Fixture::new()?;
+    let pid_file = fixture.path("pid");
+    let script = format!("echo $$ > {}; exec sleep 60", pid_file.display());
+    let stall = stalls::stall("late", Stage::Spawned);
+    let deadline = std::time::Instant::now() + Duration::from_secs(1);
+    let mut run = run_by(
+        fixture.service("late", &script, "none")?,
+        false,
+        deadline.into(),
+    );
+    pid_in(&pid_file).await?;
+
+    // The runtime's one thread stays here past the deadline, until the launch handed its result
+    // over, so the run's task finds both ready at once.
+    std::thread::sleep(deadline.saturating_duration_since(std::time::Instant::now()));
+    drop(stall);
+    wait_for_a_wake()?;
+    let (events, end) = until_end(&mut run).await?;
+
+    assert!(!events.iter().any(is_started), "a late start was reported");
+    assert!(end.launch_failed);
+    assert!(
+        end.cleanup.is_some(),
+        "a command that ran was not cleaned up"
+    );
+    Ok(())
+}
+
+/// A shim that reports its failure and then stays, as a suspended one would, is stopped and
+/// force-killed past its grace, so its run ends, without a cleanup.
+#[tokio::test]
+async fn a_shim_that_stays_after_its_failure_is_stopped() -> eyre::Result<()> {
+    let fixture = Fixture::new()?;
+    let mut run = run(fixture.service("stays", "sleep 60", "failed-stay")?, true);
+    let shim = pid_in(&fixture.path("shim-pid")).await?;
+
+    let (events, end) = until_end(&mut run).await?;
+
+    assert!(!events.iter().any(is_started), "a failed run started");
+    assert!(end.launch_failed);
+    assert!(
+        end.cleanup.is_none(),
+        "a command that never ran was cleaned up"
+    );
+    assert!(reaped(shim), "the shim was not reaped");
+    Ok(())
+}
+
+/// A direct run whose task is lost during its stop leaves no descendant that the stop retained,
+/// whether its process still ignores the stop or was reaped already.
+///
+/// The descendant left the process group and outlived its parent, so neither the group nor a
+/// walk from the process reaches it any more, and only what the stop retained still names it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lost_direct_run_kills_what_its_stop_retained() -> eyre::Result<()> {
+    for reaped_first in [false, true] {
+        let fixture = Fixture::new()?;
+        std::fs::write(
+            fixture.path("parent.sh"),
+            "set -m; sh helper.sh & echo $$ > parent-pid; wait",
+        )?;
+        std::fs::write(
+            fixture.path("helper.sh"),
+            "trap '' TERM; echo $$ > helper-pid; exec sleep 60",
+        )?;
+        // The process ignores its stop, or exits on it, while its helper's parent always exits.
+        let script = if reaped_first {
+            "bash parent.sh & wait"
+        } else {
+            "bash parent.sh & trap '' TERM; while :; do sleep 0.1; done"
+        };
+        let id = format!("lost-{reaped_first}");
+        let mut service = fixture.service(&id, script, "none")?;
+        // The stop's grace outlasts the loss of a process that ignores it, and ends soon for the
+        // escapee of one that exited.
+        service.spec.stop_grace_period = if reaped_first {
+            Duration::from_secs(1)
+        } else {
+            Duration::from_secs(60)
+        };
+        let mut run = run(service, false);
+        let helper = pid_in(&fixture.path("helper-pid")).await?;
+        let parent = pid_in(&fixture.path("parent-pid")).await?;
+
+        // The stop retains the helper, which ignores it, while its parent dies of it.
+        run.terminate.cancel();
+        eyre::ensure!(reaped(parent), "the helper's parent outlived the stop");
+        if reaped_first {
+            loop {
+                let event = tokio::time::timeout(Duration::from_secs(10), run.events_rx.recv())
+                    .await?
+                    .ok_or_eyre("the run ended early")?;
+                if matches!(event, ProcessEvent::ProcessExited { .. }) {
+                    break;
+                }
+            }
+        }
+        run.task.abort();
+        let aborted = (&mut run.task).await;
+        let gone = reaped(helper);
+        if !gone {
+            nix::sys::signal::kill(
+                nix::unistd::Pid::from_raw(helper),
+                nix::sys::signal::Signal::SIGKILL,
+            )?;
+        }
+
+        assert!(aborted.is_err_and(|err| err.is_cancelled()));
+        assert!(
+            gone,
+            "reaped first: {reaped_first}: the retained helper outlived its lost run"
+        );
+    }
     Ok(())
 }
 

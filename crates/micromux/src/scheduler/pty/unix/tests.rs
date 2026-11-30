@@ -80,8 +80,8 @@ fn test_pty_handles(
 /// Regression: descendants that move into their own process group (as turborepo
 /// task runners do) must not survive the forced sweep, which previously reached
 /// only the leader's own group.
-#[tokio::test]
-async fn force_kill_reaps_descendants_that_left_the_process_group() -> eyre::Result<()> {
+#[test]
+fn force_kill_reaps_descendants_that_left_the_process_group() -> eyre::Result<()> {
     use std::os::unix::process::CommandExt as _;
 
     // `set -m` enables job control, so the background sleep runs in its own
@@ -129,7 +129,7 @@ async fn force_kill_reaps_descendants_that_left_the_process_group() -> eyre::Res
             stamp: Some(root_stamp),
         },
     );
-    target.force_kill_swept().await;
+    target.kill_tree();
     // Reap the shell so the leader cannot linger as a zombie during polling.
     // Kill first: if the sweep regressed, `wait` would otherwise block on
     // `sleep 30 & wait` and turn a clean failure into a near-timeout.
@@ -161,7 +161,7 @@ async fn force_kill_reaps_descendants_that_left_the_process_group() -> eyre::Res
     );
     eyre::ensure!(
         all_gone,
-        "escaped descendants survived force_kill: {escapees:?}"
+        "escaped descendants survived the forced kill: {escapees:?}"
     );
     Ok(())
 }

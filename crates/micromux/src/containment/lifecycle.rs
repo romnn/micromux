@@ -450,12 +450,41 @@ mod tests {
         Ok(())
     }
 
+    /// The environment variable that has [`stop_request_without_a_free_fd`] run, which
+    /// [`a_stop_request_needs_no_free_fd`] sets only for its process of its own.
+    const WITHOUT_A_FREE_FD: &str = "MICROMUX_TEST_STOP_REQUEST_WITHOUT_A_FREE_FD";
+
     /// A stop request takes no new fd, so it reaches the shim of a process that has none left,
     /// whose shim would otherwise run on until the supervisor's watchdog kills it.
+    ///
+    /// The process that runs out of descriptors is one of its own, so no other test runs short.
+    #[test]
+    fn a_stop_request_needs_no_free_fd() -> eyre::Result<()> {
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "containment::lifecycle::tests::stop_request_without_a_free_fd",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(WITHOUT_A_FREE_FD, "1")
+            .status()?;
+
+        assert!(status.success(), "the stop request failed: {status}");
+        Ok(())
+    }
+
+    /// Requests a stop in a process that has no descriptor left, and checks that the shim read
+    /// it.
+    ///
+    /// It runs only in the process of [`a_stop_request_needs_no_free_fd`].
     #[tokio::test]
-    async fn a_stop_request_needs_no_free_fd() -> eyre::Result<()> {
+    async fn stop_request_without_a_free_fd() -> eyre::Result<()> {
         use rustix::process::{Resource, getrlimit, setrlimit};
 
+        if std::env::var_os(WITHOUT_A_FREE_FD).is_none() {
+            return Ok(());
+        }
         let (start, shim) = channel()?;
         let lifecycle = start.into_lifecycle();
 
@@ -474,7 +503,6 @@ mod tests {
         )?;
         let exhausted = std::fs::File::open("/dev/null").is_err();
         lifecycle.request_stop();
-        setrlimit(Resource::Nofile, limit)?;
 
         assert!(exhausted, "a descriptor was still free");
         assert!(shim.stop_requested(), "the stop request was not read");

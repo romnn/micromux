@@ -13,9 +13,9 @@ use tokio::sync::mpsc;
 
 mod run;
 
-pub(super) use run::{FenceSource, RunParams, spawn_run};
 #[cfg(all(test, unix))]
-pub(super) use run::{LAUNCH_TIMEOUT, stalls};
+pub(super) use run::stalls;
+pub(super) use run::{FenceSource, LAUNCH_TIMEOUT, RunParams, spawn_run};
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Error {
@@ -57,6 +57,7 @@ cfg_select! {
     }
 }
 
+pub(super) use platform::orphans_killed;
 use platform::{
     MasterCloser, PtyCancellation, PtyOutputReader, Registrations, WriterEndpoint, open_pty_writer,
 };

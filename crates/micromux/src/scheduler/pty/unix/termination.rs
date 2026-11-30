@@ -63,7 +63,7 @@ impl LeaderIdentity {
 ///
 /// Its default targets nothing, which is what a run's child keeps once it handed its target to
 /// the reaper.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(super) struct ProcessTarget {
     pub(super) pid: Option<u32>,
     pub(super) process_group_leader_id: Option<i32>,
@@ -119,62 +119,39 @@ impl ProcessTarget {
         Some(now.checked_add(force_kill_after).unwrap_or(now))
     }
 
-    /// Force-kills the leader, its group, and every descendant a synchronous sweep can reach.
+    /// Force-kills the leader, its group, and every descendant the sweep reaches: those an
+    /// earlier stop retained, those a last walk still finds through the leader, and those an
+    /// expansion of both finds since.
     ///
-    /// The reaper calls it for a direct child whose run lost its owner, on its own thread, since
-    /// the walk and expansion block on the process table.
-    /// The child has been executing since spawn and may already have forked or escaped the group,
-    /// so a non-sweeping shortcut here would leak those descendants.
-    /// No verification tail exists on this path.
-    pub(super) fn force_kill(&mut self) {
-        // Walk before the kill: the walk needs the leader alive to be trustworthy.
-        let retained = self
-            .leader_stamp
-            .map(crate::process_tree::descendants)
-            .unwrap_or_default();
-        self.signal_leader(Signal::SIGKILL);
-        let mut groups: HashSet<u32> = retained
-            .iter()
-            .filter_map(|descendant| descendant.process_group)
-            .collect();
-        groups.extend(self.leader_group());
-        let stamps: Vec<ProcessStamp> =
-            retained.iter().map(|descendant| descendant.stamp).collect();
-        for survivor in crate::process_tree::expand_survivors(&stamps, &groups) {
-            let _ = crate::process_tree::send_signal(survivor.stamp, Signal::SIGKILL);
+    /// It escalates a stop past its grace period, and it kills a direct child whose run lost its
+    /// owner, which may have forked or escaped the group since its spawn, so neither leaves an
+    /// escapee that keeps the PTY open or outlives the run.
+    /// The reaper runs it in both cases, since the walk and the expansion block on the process
+    /// table, and since it reaps a lost child only after every kill asked of it before, so the
+    /// leader's pid still names the leader here.
+    ///
+    /// Converges with [`reap_retained`] on the same final operation: expand the retained stamps
+    /// and recorded groups, then SIGKILL the expanded set.
+    /// The expansion is what recovers workers forked since the snapshot whose forker has already
+    /// died: the fresh walk from the still-live leader cannot see them, because they reparented
+    /// away; only their recorded group still names them.
+    ///
+    /// Consumes the retained set, and records the stamps it signalled, so [`verify_reaped`] can
+    /// retry failed deliveries and report leaks.
+    pub(super) fn kill_tree(&mut self) {
+        // A last walk while the leader may still be alive picks up anything forked since the
+        // graceful pass that is still reachable through it.
+        if let Some(leader) = self.leader_stamp {
+            self.merge_walk(crate::process_tree::descendants(leader));
         }
-    }
-
-    /// Escalates a stop past its grace period: targets the process group plus any descendants
-    /// that escaped it, so they cannot survive the leader and keep its PTY open.
-    pub(super) async fn escalate(&mut self) {
-        self.unverified = self.force_kill_swept().await;
-    }
-
-    /// Force-kills the leader, its group, and every descendant the expansion reaches.
-    ///
-    /// Converges with [`reap_retained`] on the same final operation: expand the
-    /// retained stamps and recorded groups, then SIGKILL the expanded set. The
-    /// expansion is what recovers workers forked since the snapshot whose forker has
-    /// already died — the fresh walk from the still-live leader cannot see them,
-    /// because they reparented away; only their recorded group still names them.
-    ///
-    /// Consumes the retained set, returning the stamps that were signaled so
-    /// [`verify_reaped`] can retry failed deliveries and report leaks.
-    pub(super) async fn force_kill_swept(&mut self) -> Vec<ProcessStamp> {
-        // A last walk while the leader may still be alive picks up anything forked
-        // since the graceful pass that is still reachable through it.
-        self.refresh_retained().await;
         // Kill the escapees before the leader's group: under containment the leader is the shim,
-        // which cleans everything up itself should the supervisor die during this escalation.
+        // which cleans everything up itself should the supervisor die during this kill.
         let leader_group = self.leader_group();
-        let escapees = self
-            .retained
-            .iter()
-            .filter(|descendant| leader_group.is_none() || descendant.process_group != leader_group)
-            .map(|descendant| descendant.stamp)
-            .collect::<Vec<_>>();
-        signal_stamps(escapees, Signal::SIGKILL).await;
+        for descendant in &self.retained {
+            if leader_group.is_none() || descendant.process_group != leader_group {
+                let _ = crate::process_tree::send_signal(descendant.stamp, Signal::SIGKILL);
+            }
+        }
         self.signal_leader(Signal::SIGKILL);
         let retained = std::mem::take(&mut self.retained);
         let mut groups: HashSet<u32> = retained
@@ -183,14 +160,16 @@ impl ProcessTarget {
             .collect();
         // The leader's group joins unconditionally, closing the narrow window where a
         // member forked between the walk above and the killpg's delivery.
-        groups.extend(self.leader_group());
-        let stamps = retained.iter().map(|descendant| descendant.stamp).collect();
+        groups.extend(leader_group);
+        let stamps: Vec<ProcessStamp> =
+            retained.iter().map(|descendant| descendant.stamp).collect();
         // Members of the leader's own group need no individual delivery — the killpg
         // above already reached them and SIGKILL cannot be blocked — but re-signaling
         // them by stamp is harmless, so the expanded set is killed uniformly.
-        let survivors = expand_survivors(stamps, groups).await;
-        signal_stamps(survivors.clone(), Signal::SIGKILL).await;
-        survivors
+        for survivor in crate::process_tree::expand_survivors(&stamps, &groups) {
+            let _ = crate::process_tree::send_signal(survivor.stamp, Signal::SIGKILL);
+            self.unverified.push(survivor.stamp);
+        }
     }
 
     /// Kills the retained descendants that outlived the leader, once the leader exited.
@@ -244,6 +223,11 @@ impl ProcessTarget {
             tokio::task::spawn_blocking(move || crate::process_tree::descendants(leader))
                 .await
                 .unwrap_or_default();
+        self.merge_walk(observed);
+    }
+
+    /// Merges the descendants a walk `observed` into the retained set.
+    fn merge_walk(&mut self, observed: Vec<Descendant>) {
         for descendant in observed {
             // Dedup by identity, not by the whole record: a process that changed its
             // group between walks must not appear twice, or the sweep would deliver the

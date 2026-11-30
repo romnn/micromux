@@ -37,6 +37,7 @@ cfg_select! {
 }
 
 pub(super) use child::{Registrations, RunChild};
+pub(in crate::scheduler) use reaper::orphans_killed;
 
 const POLL_EVENTS: i16 = POLLIN | POLLHUP | POLLERR;
 

@@ -72,11 +72,13 @@ pub(crate) enum ProcessEvent {
         service_id: ServiceID,
         run_id: RunId,
     },
-    /// The run's process exited and its cleanup started; `Exited` follows once it ends.
-    CleanupStarted {
+    /// The run's process exited, which ends the run's readiness at once; `Exited` follows once
+    /// its teardown ended, and with it the cleanup that `cleanup` says the run started.
+    ProcessExited {
         service_id: ServiceID,
         run_id: RunId,
         exit_code: i32,
+        cleanup: bool,
     },
     Exited {
         service_id: ServiceID,
@@ -129,7 +131,7 @@ impl ProcessEvent {
             Self::Started { service_id, .. }
             | Self::LaunchFailed { service_id, .. }
             | Self::Killed { service_id, .. }
-            | Self::CleanupStarted { service_id, .. }
+            | Self::ProcessExited { service_id, .. }
             | Self::Exited { service_id, .. }
             | Self::LogReaderFinished { service_id, .. }
             | Self::Health { service_id, .. }
@@ -142,7 +144,7 @@ impl ProcessEvent {
             Self::Started { run_id, .. }
             | Self::LaunchFailed { run_id, .. }
             | Self::Killed { run_id, .. }
-            | Self::CleanupStarted { run_id, .. }
+            | Self::ProcessExited { run_id, .. }
             | Self::Exited { run_id, .. }
             | Self::LogReaderFinished { run_id, .. }
             | Self::Health { run_id, .. }
@@ -151,13 +153,19 @@ impl ProcessEvent {
     }
 
     /// The test event that handling this event forwards, if any: a start and a failed launch
-    /// forward theirs only once they changed the run.
+    /// forward theirs only once they changed the run, and an exit only when a cleanup started.
     #[cfg(test)]
     pub(crate) fn to_test_event(&self) -> Option<Event> {
         Some(match self {
-            Self::Started { .. } | Self::LaunchFailed { .. } => return None,
+            Self::Started { .. }
+            | Self::LaunchFailed { .. }
+            | Self::ProcessExited { cleanup: false, .. } => return None,
             Self::Killed { service_id, .. } => Event::Killed(service_id.clone()),
-            Self::CleanupStarted { service_id, .. } => Event::CleanupStarted(service_id.clone()),
+            Self::ProcessExited {
+                service_id,
+                cleanup: true,
+                ..
+            } => Event::CleanupStarted(service_id.clone()),
             Self::Exited {
                 service_id, end, ..
             } => Event::Exited(

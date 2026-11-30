@@ -439,6 +439,7 @@ fn start_service_if_ready(
         shutdown: ctx.shutdown.clone(),
         terminate: terminate.clone(),
         pty_size: ctx.pty_size.subscribe(),
+        launch_deadline: tokio::time::Instant::now() + pty::LAUNCH_TIMEOUT,
         fence,
         shim: crate::containment::executable(),
     });

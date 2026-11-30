@@ -196,9 +196,15 @@ impl RunChild {
     }
 
     /// Kills the child's process tree once its stop overstayed the grace period.
+    ///
+    /// The reaper sweeps a copy of the target, so an owner lost meanwhile still hands over all
+    /// that its stop retained.
     pub(in crate::scheduler::pty) async fn escalate(&mut self) {
-        if self.child.is_some() {
-            self.process.escalate().await;
+        if self.child.is_none() {
+            return;
+        }
+        if let Some(swept) = self.reaper.kill(self.process.clone()).await {
+            self.process = swept;
         }
     }
 
@@ -236,7 +242,7 @@ impl RunChild {
 impl Drop for RunChild {
     /// Hands an unreaped child to the reaper, since nothing else would reap it.
     ///
-    /// The reaper kills a direct child first.
+    /// The reaper kills a direct child first, with every descendant its stop retained.
     /// A contained one is never signalled: dropping its channel closes it, which the shim reads
     /// as the supervisor's death, so it stops the service and runs the cleanup itself.
     fn drop(&mut self) {

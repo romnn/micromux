@@ -1,7 +1,8 @@
 //! Running a service's `cleanup` command after each of its processes exits.
 //!
-//! The supervisor runs a run's cleanup from the run's task, after the process exited and before
-//! the run is reported as exited, so a restart or a shutdown waits for it.
+//! The supervisor runs a run's cleanup from the run's teardown, on a thread of its own, after the
+//! process exited and before the run is reported as exited, so a restart or a shutdown waits for
+//! it.
 //! Under containment it hands the command to a cleanup-only shim, which keeps running when the
 //! supervisor dies; without containment it runs the command itself.
 //! A service shim whose supervisor died runs the cleanup on its own (see [`crate::containment`]).
@@ -450,7 +451,8 @@ impl CleanupOutcome {
     }
 }
 
-/// Everything the run's task needs to run the run's cleanup, captured once its process exited.
+/// Everything the run's teardown needs to run the run's cleanup, captured once its process
+/// exited.
 pub(crate) struct CleanupTask {
     pub(crate) spec: CleanupSpec,
     pub(crate) run_generation: u64,
