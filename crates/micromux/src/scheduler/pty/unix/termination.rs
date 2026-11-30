@@ -59,7 +59,6 @@ impl LeaderIdentity {
 /// The spawned process tree the supervisor stops: the leader, its process group, and the
 /// descendants that escaped the group.
 pub(in crate::scheduler::pty) struct ProcessTarget {
-    pub(super) killer: Box<dyn portable_pty::ChildKiller + Send + Sync>,
     pub(super) pid: Option<u32>,
     pub(super) process_group_leader_id: Option<i32>,
     /// Identity of the direct child at spawn time, anchoring pid-reuse-safe descendant
@@ -76,13 +75,8 @@ pub(in crate::scheduler::pty) struct ProcessTarget {
 }
 
 impl ProcessTarget {
-    pub(in crate::scheduler::pty) fn new(
-        killer: Box<dyn portable_pty::ChildKiller + Send + Sync>,
-        pid: Option<u32>,
-        leader: LeaderIdentity,
-    ) -> Self {
+    pub(in crate::scheduler::pty) fn new(pid: Option<u32>, leader: LeaderIdentity) -> Self {
         Self {
-            killer,
             pid,
             process_group_leader_id: leader.process_group_leader_id,
             leader_stamp: leader.stamp,
@@ -112,9 +106,6 @@ impl ProcessTarget {
         self.refresh_retained().await;
         let signal = stop_signal.to_nix();
         let delivery = self.signal_leader(signal);
-        if delivery == LeaderSignal::Missed {
-            self.kill_with_backend();
-        }
         signal_descendants(
             self.retained.clone(),
             self.leader_group(),
@@ -156,10 +147,7 @@ impl ProcessTarget {
             .map(|descendant| descendant.stamp)
             .collect::<Vec<_>>();
         signal_stamps(escapees, Signal::SIGKILL).await;
-        let delivery = self.signal_leader(Signal::SIGKILL);
-        if delivery == LeaderSignal::Missed {
-            self.kill_with_backend();
-        }
+        self.signal_leader(Signal::SIGKILL);
         let retained = std::mem::take(&mut self.retained);
         let mut groups: HashSet<u32> = retained
             .iter()
@@ -217,22 +205,6 @@ impl ProcessTarget {
     fn leader_group(&self) -> Option<u32> {
         self.process_group_leader_id
             .and_then(|pgid| u32::try_from(pgid).ok())
-    }
-
-    /// Falls back to portable-pty's killer when direct signalling failed.
-    ///
-    /// The backend delivers `SIGHUP` — portable-pty's `ProcessSignaller` — not
-    /// `SIGKILL`, so despite its force-kill callsites this is the weakest rung: a
-    /// process that ignores hangups survives it, and only the PTY-teardown ladder
-    /// remains.
-    fn kill_with_backend(&mut self) {
-        if let Err(err) = self.killer.kill() {
-            if err.raw_os_error() == Some(Errno::ESRCH as i32) {
-                tracing::debug!(pid = self.pid, "process exited before backend kill");
-                return;
-            }
-            tracing::warn!(?err, pid = self.pid, "failed to kill process");
-        }
     }
 
     /// Walks the descendant tree and merges the result into the retained set.

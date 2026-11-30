@@ -11,22 +11,6 @@ use super::*;
 use crate::scheduler::input::{InputBudget, PtyInputKind, PtyInputPrepareError};
 use crate::{MAX_PTY_INPUT_BATCH_BYTES, MAX_PTY_PASTE_BYTES};
 
-#[derive(Clone, Debug)]
-struct CountingKiller {
-    calls: Arc<std::sync::atomic::AtomicUsize>,
-}
-
-impl portable_pty::ChildKiller for CountingKiller {
-    fn kill(&mut self) -> io::Result<()> {
-        self.calls.fetch_add(1, Ordering::Relaxed);
-        Ok(())
-    }
-
-    fn clone_killer(&self) -> Box<dyn portable_pty::ChildKiller + Send + Sync> {
-        Box::new(self.clone())
-    }
-}
-
 struct ExitOnDropWriter {
     writer: Option<Box<dyn Write + Send>>,
     exited: Option<std::sync::mpsc::Sender<()>>,
@@ -70,65 +54,17 @@ impl Drop for ExitOnDropWriter {
     }
 }
 
-struct WaitingChild {
-    exited: Mutex<std::sync::mpsc::Receiver<()>>,
-    kill_calls: Arc<std::sync::atomic::AtomicUsize>,
-}
-
-impl std::fmt::Debug for WaitingChild {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("WaitingChild")
-            .finish_non_exhaustive()
+fn target_with_invalid_os_ids() -> TerminationTarget {
+    TerminationTarget {
+        process: ProcessTarget::new(
+            Some(u32::MAX),
+            LeaderIdentity {
+                process_group_leader_id: Some(i32::MAX),
+                stamp: None,
+            },
+        ),
+        shim: None,
     }
-}
-
-impl portable_pty::ChildKiller for WaitingChild {
-    fn kill(&mut self) -> io::Result<()> {
-        self.kill_calls.fetch_add(1, Ordering::Relaxed);
-        Ok(())
-    }
-
-    fn clone_killer(&self) -> Box<dyn portable_pty::ChildKiller + Send + Sync> {
-        Box::new(CountingKiller {
-            calls: self.kill_calls.clone(),
-        })
-    }
-}
-
-impl portable_pty::Child for WaitingChild {
-    fn try_wait(&mut self) -> io::Result<Option<portable_pty::ExitStatus>> {
-        match self.exited.lock().try_recv() {
-            Ok(()) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                Ok(Some(portable_pty::ExitStatus::with_exit_code(0)))
-            }
-            Err(std::sync::mpsc::TryRecvError::Empty) => Ok(None),
-        }
-    }
-
-    fn wait(&mut self) -> io::Result<portable_pty::ExitStatus> {
-        self.exited
-            .lock()
-            .recv()
-            .map_err(|err| io::Error::other(err.to_string()))?;
-        Ok(portable_pty::ExitStatus::with_exit_code(0))
-    }
-
-    fn process_id(&self) -> Option<u32> {
-        None
-    }
-}
-
-fn target_with_invalid_os_ids(calls: Arc<std::sync::atomic::AtomicUsize>) -> TerminationTarget {
-    TerminationTarget::new(
-        Box::new(CountingKiller { calls }),
-        Some(u32::MAX),
-        LeaderIdentity {
-            process_group_leader_id: Some(i32::MAX),
-            stamp: None,
-        },
-        None,
-    )
 }
 
 fn test_pty_handles(
@@ -149,10 +85,10 @@ fn test_pty_handles(
     )
 }
 
+/// A stop signal that reaches no process still leaves the escalation to come.
 #[tokio::test]
-async fn failed_sigterm_uses_backend_without_skipping_escalation() {
-    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let mut target = target_with_invalid_os_ids(calls.clone());
+async fn a_missed_stop_signal_does_not_skip_escalation() {
+    let mut target = target_with_invalid_os_ids();
     let (events_tx, mut events_rx) = mpsc::channel(1);
     let service_id = "svc".to_string();
     let run_id = RunId::new(7);
@@ -169,9 +105,7 @@ async fn failed_sigterm_uses_backend_without_skipping_escalation() {
 
     assert!(!started.escalated);
     assert!(started.kill_deadline.is_some());
-    assert_eq!(calls.load(Ordering::Relaxed), 1);
     target.process.escalate().await;
-    assert_eq!(calls.load(Ordering::Relaxed), 2);
     assert_matches!(
         events_rx.recv().await,
         Some(ProcessEvent::Killed {
@@ -226,17 +160,16 @@ async fn force_kill_reaps_descendants_that_left_the_process_group() -> eyre::Res
         .filter(|descendant| descendant.process_group != Some(root))
         .count();
 
-    let mut target = TerminationTarget::new(
-        Box::new(CountingKiller {
-            calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-        }),
-        Some(root),
-        LeaderIdentity {
-            process_group_leader_id: Some(i32::try_from(root)?),
-            stamp: Some(root_stamp),
-        },
-        None,
-    );
+    let mut target = TerminationTarget {
+        process: ProcessTarget::new(
+            Some(root),
+            LeaderIdentity {
+                process_group_leader_id: Some(i32::try_from(root)?),
+                stamp: Some(root_stamp),
+            },
+        ),
+        shim: None,
+    };
     target.process.force_kill_swept().await;
     // Reap the shell so the leader cannot linger as a zombie during polling.
     // Kill first: if the sweep regressed, `wait` would otherwise block on
@@ -307,17 +240,16 @@ async fn request_delivers_configured_stop_signal() -> eyre::Result<()> {
     }
     let trap_installed = ready.exists();
 
-    let mut target = TerminationTarget::new(
-        Box::new(CountingKiller {
-            calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-        }),
-        Some(root),
-        LeaderIdentity {
-            process_group_leader_id: Some(i32::try_from(root)?),
-            stamp: crate::process_tree::stamp(root),
-        },
-        None,
-    );
+    let mut target = TerminationTarget {
+        process: ProcessTarget::new(
+            Some(root),
+            LeaderIdentity {
+                process_group_leader_id: Some(i32::try_from(root)?),
+                stamp: crate::process_tree::stamp(root),
+            },
+        ),
+        shim: None,
+    };
     let (events_tx, _events_rx) = mpsc::channel(1);
     target
         .request(
@@ -385,17 +317,16 @@ async fn descendants_are_reaped_when_the_leader_exits_first() -> eyre::Result<()
         std::thread::sleep(Duration::from_millis(5));
     }
 
-    let mut target = TerminationTarget::new(
-        Box::new(CountingKiller {
-            calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-        }),
-        Some(root),
-        LeaderIdentity {
-            process_group_leader_id: Some(i32::try_from(root)?),
-            stamp: Some(root_stamp),
-        },
-        None,
-    );
+    let mut target = TerminationTarget {
+        process: ProcessTarget::new(
+            Some(root),
+            LeaderIdentity {
+                process_group_leader_id: Some(i32::try_from(root)?),
+                stamp: Some(root_stamp),
+            },
+        ),
+        shim: None,
+    };
     let (events_tx, _events_rx) = mpsc::channel(1);
     target
         .request(
@@ -562,8 +493,7 @@ async fn kill_verification_reaps_surviving_descendants() -> eyre::Result<()> {
 
 #[tokio::test]
 async fn saturated_event_channel_does_not_delay_or_drop_termination_signal() {
-    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let mut target = target_with_invalid_os_ids(calls.clone());
+    let mut target = target_with_invalid_os_ids();
     let (events_tx, mut events_rx) = mpsc::channel(1);
     events_tx
         .send(ProcessEvent::Killed {
@@ -584,7 +514,6 @@ async fn saturated_event_channel_does_not_delay_or_drop_termination_signal() {
         .await;
 
     assert!(started.kill_deadline.is_some());
-    assert_eq!(calls.load(Ordering::Relaxed), 1);
     assert!(started.pending_notification.is_some());
     assert_matches!(
         events_rx.recv().await,
@@ -1290,11 +1219,6 @@ async fn escalation_closes_the_pty_before_reporting_exit() -> eyre::Result<()> {
     )?;
     let _slave = pair.slave;
 
-    let kill_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let mut child = WaitingChild {
-        exited: Mutex::new(child_exited_rx),
-        kill_calls: kill_calls.clone(),
-    };
     let (events_tx, mut events_rx) = mpsc::channel(4);
     let shutdown = CancellationToken::new();
     let terminate = CancellationToken::new();
@@ -1305,21 +1229,24 @@ async fn escalation_closes_the_pty_before_reporting_exit() -> eyre::Result<()> {
             events_tx,
             shutdown,
             terminate: terminate.clone(),
-            killer: Box::new(CountingKiller {
-                calls: kill_calls.clone(),
-            }),
+            process: ProcessTarget::new(
+                None,
+                LeaderIdentity {
+                    process_group_leader_id: None,
+                    stamp: None,
+                },
+            ),
             pid: None,
-            leader: LeaderIdentity {
-                process_group_leader_id: None,
-                stamp: None,
-            },
             stop_signal: crate::spec::StopSignal::default(),
             shim: None,
             pty_shutdown,
+            // The child is gone once the PTY shutdown dropped its writer.
             exit: Box::pin(async move {
-                tokio::task::spawn_blocking(move || portable_pty::Child::wait(&mut child))
+                tokio::task::spawn_blocking(move || child_exited_rx.recv())
                     .await
                     .map_err(io::Error::other)?
+                    .map_err(io::Error::other)?;
+                Ok(portable_pty::ExitStatus::with_exit_code(0))
             }),
             health_task: None,
             cleanup: None,
@@ -1338,15 +1265,14 @@ async fn escalation_closes_the_pty_before_reporting_exit() -> eyre::Result<()> {
         .ok_or_eyre("termination task ended without a killed event")?;
     assert_matches!(killed, ProcessEvent::Killed { .. });
 
-    // The fake child ignores both kill requests and finishes only when PTY shutdown drops
-    // its writer.
+    // The fake child has no process to signal, and finishes only when PTY shutdown drops its
+    // writer.
     //
     // Receiving `Exited` therefore exercises the escalation deadline and close path.
     let exited = tokio::time::timeout(Duration::from_secs(1), events_rx.recv())
         .await?
         .ok_or_eyre("termination task ended without an exit event")?;
     assert_matches!(exited, ProcessEvent::Exited { exit_code: 0, .. });
-    assert_eq!(kill_calls.load(Ordering::Relaxed), 2);
     assert!(handles.write_queue.lock().is_none());
     assert!(handles.master.lock().is_none());
     Ok(())

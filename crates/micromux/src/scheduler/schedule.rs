@@ -34,8 +34,8 @@ enum Start {
     /// The service's run was admitted, and its task launches it.
     Admitted,
     NotStarted,
-    /// The service is ready, but the session must first take this resource for it.
-    NeedsGrant(String),
+    /// The service is ready, but the session must first take its resource for it.
+    NeedsGrant,
 }
 
 /// One dependency that is holding a service back, kept with its condition so the wait can be
@@ -69,6 +69,8 @@ fn describe_blockers(blocked: &[BlockedDependency]) -> String {
 ///
 /// A target that is disabled, or whose start was requested, meets nothing until it runs again.
 /// A job meets `started` while it runs and after it completed.
+/// A target that started since the last scan for services to start meets `started` in that scan
+/// even if its run ended already.
 pub(super) fn condition_met(
     condition: DependencyCondition,
     target: &crate::service::Service,
@@ -82,6 +84,7 @@ pub(super) fn condition_met(
     match condition {
         DependencyCondition::Started => {
             matches!(runtime.state, State::Running { .. })
+                || runtime.unscheduled_start
                 || (target.spec.kind == ServiceKind::Job && completed)
         }
         DependencyCondition::Healthy => matches!(
@@ -345,6 +348,31 @@ fn record_dependency_block(
     }
 }
 
+/// Records that the dependencies that held `service` back are ready.
+fn record_dependencies_ready(
+    ctx: &mut ScheduleContext<'_>,
+    service_id: &ServiceID,
+    service: &crate::service::Service,
+) {
+    let Some(runtime) = ctx.runtimes.get_mut(service_id) else {
+        return;
+    };
+    if runtime.blocked_on.is_empty() {
+        return;
+    }
+    runtime.blocked_on.clear();
+    runtime.dependency_failure = None;
+    sync_model(ctx.writer, service, runtime);
+    ctx.writer.append_event(
+        service_id,
+        service_event(
+            runtime.run_generation(),
+            ServiceEventKind::DependencyReady,
+            "dependencies are ready",
+        ),
+    );
+}
+
 /// Forget a recorded dependency block once the service stops being a start candidate — it was
 /// disabled, retired, or parked in a restart backoff. Without this the snapshot would keep
 /// reporting `Blocked` for a service nothing is waiting to start.
@@ -373,23 +401,8 @@ fn start_service_if_ready(
     if !blocking_dependencies(ctx, service).is_empty() {
         return Start::NotStarted;
     }
-    let Some(runtime) = ctx.runtimes.get_mut(service_id) else {
-        return Start::NotStarted;
-    };
     // The dependencies are ready, also for a start that still waits for its resource.
-    if !runtime.blocked_on.is_empty() {
-        runtime.blocked_on.clear();
-        runtime.dependency_failure = None;
-        sync_model(ctx.writer, service, runtime);
-        ctx.writer.append_event(
-            service_id,
-            service_event(
-                runtime.run_generation(),
-                ServiceEventKind::DependencyReady,
-                "dependencies are ready",
-            ),
-        );
-    }
+    record_dependencies_ready(ctx, service_id, service);
     // A service that needs a resource starts only while the session holds it, and waits while the
     // session's request is queued.
     let resources = match &service.spec.resource {
@@ -397,7 +410,7 @@ fn start_service_if_ready(
         Some(resource) => match (ctx.claims.get(resource), ctx.resources) {
             (Some(Standing::Waiting), _) => return Start::NotStarted,
             (Some(standing), Some(store)) if standing.may_start() => Some(store.clone()),
-            _ => return Start::NeedsGrant(resource.clone()),
+            _ => return Start::NeedsGrant,
         },
     };
 
@@ -433,7 +446,6 @@ fn start_service_if_ready(
         terminate: terminate.clone(),
         launch: Launch::Pending,
         log_reader: None,
-        exited_at: None,
         stop_requested: false,
         resource: service.spec.resource.clone(),
     });
@@ -453,41 +465,42 @@ fn start_service_if_ready(
     Start::Admitted
 }
 
-/// Records only blockers that remain after every startable dependency has been admitted.
+/// Records the blockers of every start candidate once every admission of the pass is done.
 ///
-/// Recording during an intermediate fixed-point pass would expose declaration order as a
-/// short-lived `Blocked` state even when all dependencies start in the same scheduling operation.
-/// For the same reason a dependency whose launch is in flight creates no block of its own on a
-/// `started` condition, which it meets once its process started; a block recorded before still
-/// follows it, so a failure the admission resolved clears at once.
-fn record_stable_dependency_blocks(ctx: &mut ScheduleContext<'_>) {
+/// Recording during the scan would expose the order in which it visits services as a short-lived
+/// `Blocked` state, since an admission can block a candidate visited before.
+/// For the same reason a dependency about to start blocks nothing visibly, so a candidate left
+/// with no other blocker has its dependencies ready.
+fn record_dependency_blocks(ctx: &mut ScheduleContext<'_>) {
     for (service_id, service) in ctx.services {
         let StartCheck::Consider { .. } = should_consider_start(ctx, service_id, service) else {
             continue;
         };
-        let blocked = blocking_dependencies(ctx, service);
-        let recorded = ctx
-            .runtimes
-            .get(service_id)
-            .is_some_and(|runtime| !runtime.blocked_on.is_empty());
-        let lasting = blocked
-            .iter()
-            .any(|dependency| !about_to_start(ctx, dependency));
-        if recorded || lasting {
+        let blocked = blocking_dependencies(ctx, service)
+            .into_iter()
+            .filter(|dependency| !about_to_start(ctx, dependency))
+            .collect::<Vec<_>>();
+        if blocked.is_empty() {
+            record_dependencies_ready(ctx, service_id, service);
+        } else {
             record_dependency_block(ctx, service_id, service, &blocked);
         }
     }
 }
 
 /// Whether `dependency` waits only for a `started` condition of a service whose launch is in
-/// flight.
+/// flight and that nothing asked to stop, which meets it once its process started.
 fn about_to_start(ctx: &ScheduleContext<'_>, dependency: &BlockedDependency) -> bool {
     dependency.condition == DependencyCondition::Started
         && ctx
             .runtimes
             .get(&dependency.service)
-            .and_then(|runtime| runtime.running.as_ref())
-            .is_some_and(|running| matches!(running.launch, Launch::Pending))
+            .is_some_and(|runtime| {
+                runtime.desired == DesiredState::Enabled
+                    && runtime.running.as_ref().is_some_and(|running| {
+                        matches!(running.launch, Launch::Pending) && !running.stop_requested
+                    })
+            })
 }
 
 /// Records whether `service`, a start candidate when `candidate` holds, waits for the session's
@@ -520,50 +533,50 @@ fn record_resource_wait(
 ///
 /// It visits every service before returning, so the state the caller replies with is current for
 /// all of them, though taking that resource is left to the caller.
+///
+/// One scan admits every service that is ready: an admitted run meets no condition before its
+/// start arrives as an event, so an admission never unblocks another candidate.
 pub(super) fn schedule_ready(ctx: &mut ScheduleContext<'_>) -> Option<(ServiceID, String)> {
-    loop {
-        let mut admitted = false;
-        // The last scan, in which nothing was admitted, decides: an admission can block a
-        // candidate again.
-        let mut needs_grant = None;
-        for (service_id, service) in ctx.services {
-            // A session that stops admits nothing more, even within one pass.
-            if ctx.shutdown.is_cancelled() {
-                return None;
-            }
-            let exited_code = match should_consider_start(ctx, service_id, service) {
-                StartCheck::Skip => {
-                    clear_dependency_block(ctx, service_id, service);
-                    record_resource_wait(ctx, service_id, service, false);
-                    continue;
-                }
-                StartCheck::Consider { exited_code } => exited_code,
-            };
-            record_resource_wait(ctx, service_id, service, true);
-
-            tracing::debug!(
-                service_id,
-                state = ?ctx.runtimes.get(service_id).map(|runtime| &runtime.state),
-                "evaluating service"
-            );
-
-            match start_service_if_ready(ctx, service_id, service, exited_code) {
-                Start::Admitted => admitted = true,
-                Start::NotStarted => {}
-                Start::NeedsGrant(resource) => {
-                    needs_grant.get_or_insert_with(|| (service_id.clone(), resource));
-                }
-            }
+    let mut grant_candidates = Vec::new();
+    for (service_id, service) in ctx.services {
+        // A session that stops admits nothing more, even within one pass.
+        if ctx.shutdown.is_cancelled() {
+            return None;
         }
-        // An admission is the only synchronous transition here, and each service is admitted at
-        // most once, so this fixed-point pass is bounded.
-        // It unblocks no candidate, since a launching service meets no condition before its
-        // start arrives as an event, which the next pass acts on.
-        if !admitted {
-            record_stable_dependency_blocks(ctx);
-            return needs_grant;
+        let exited_code = match should_consider_start(ctx, service_id, service) {
+            StartCheck::Skip => {
+                clear_dependency_block(ctx, service_id, service);
+                record_resource_wait(ctx, service_id, service, false);
+                continue;
+            }
+            StartCheck::Consider { exited_code } => exited_code,
+        };
+        record_resource_wait(ctx, service_id, service, true);
+
+        tracing::debug!(
+            service_id,
+            state = ?ctx.runtimes.get(service_id).map(|runtime| &runtime.state),
+            "evaluating service"
+        );
+
+        if let Start::NeedsGrant = start_service_if_ready(ctx, service_id, service, exited_code) {
+            grant_candidates.push(service);
         }
     }
+
+    // An admission can block a candidate again, such as the next run of a completed job that a
+    // candidate visited before waits for, so the blockers and the resource to take are read once
+    // the scan is done.
+    record_dependency_blocks(ctx);
+    let needs_grant = grant_candidates
+        .into_iter()
+        .find(|service| blocking_dependencies(ctx, service).is_empty())
+        .and_then(|service| Some((service.id.clone(), service.spec.resource.clone()?)));
+    // The scan let the dependents of every service that started before it start.
+    for runtime in ctx.runtimes.values_mut() {
+        runtime.unscheduled_start = false;
+    }
+    needs_grant
 }
 
 #[cfg(test)]

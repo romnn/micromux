@@ -121,6 +121,9 @@ impl PendingStart {
     /// Waits for the spawned shim's report, without blocking a thread and without a timeout of
     /// its own, which the caller bounds by dropping the future.
     ///
+    /// A report that arrived already is read at the future's first poll, so a caller that also
+    /// waits for something else, such as a cancellation, sees it first if it polls the wait first.
+    ///
     /// # Errors
     ///
     /// Returns the error with which the shim could not start the command, such as
@@ -132,12 +135,15 @@ impl PendingStart {
 
         let supervisor = self.into_supervisor();
         supervisor.set_nonblocking(true)?;
-        let mut supervisor = tokio::net::UnixStream::from_std(supervisor)?;
         let mut record = [0; RECORD_LEN];
-        supervisor
-            .read_exact(&mut record)
-            .await
-            .map_err(no_report)?;
+        // Tokio learns that a fresh socket is readable only from its next poll of the system, so
+        // a report that is already there is read without it.
+        // An end of file or an error here comes again from the read below.
+        let read = (&supervisor).read(&mut record).unwrap_or(0);
+        if let Some(rest @ [_, ..]) = record.get_mut(read..) {
+            let mut supervisor = tokio::net::UnixStream::from_std(supervisor)?;
+            supervisor.read_exact(rest).await.map_err(no_report)?;
+        }
         started(record)
     }
 
@@ -293,6 +299,17 @@ impl ShimEnd {
                     | io::ErrorKind::NotConnected
             )
         })
+    }
+}
+
+#[cfg(test)]
+impl PendingStart {
+    /// A launch whose shim reported already that it could not start the command, with `errno`.
+    pub(crate) fn failed(errno: i32) -> io::Result<Self> {
+        let start = Self::new()?;
+        ShimEnd::new(UnixStream::from(start.shim.try_clone()?))?
+            .report_failure(Some(&io::Error::from_raw_os_error(errno)));
+        Ok(start)
     }
 }
 

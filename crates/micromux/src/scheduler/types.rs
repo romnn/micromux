@@ -70,6 +70,9 @@ pub(crate) enum ProcessEvent {
         service_id: ServiceID,
         run_id: RunId,
         exit_code: i32,
+        /// When the run's task saw the process exit, before any cleanup, so the run's uptime
+        /// does not depend on when the scheduler handles the event.
+        exited_at: tokio::time::Instant,
         /// How the run's cleanup ended, for a service with one.
         cleanup: Option<CleanupOutcome>,
     },

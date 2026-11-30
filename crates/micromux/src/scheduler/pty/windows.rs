@@ -146,6 +146,9 @@ pub(super) fn spawn_child<'a>(
 }
 
 /// A run's spawned process, which portable-pty waits for only by blocking a thread.
+///
+/// It is terminated should the run drop it before it waited for it, so a run that loses its
+/// task, such as to a runtime shutdown, leaves no process behind.
 pub(super) struct SpawnedChild(Box<dyn portable_pty::Child + Send + Sync>);
 
 impl SpawnedChild {
@@ -153,19 +156,35 @@ impl SpawnedChild {
         self.0.process_id()
     }
 
-    /// The killer that terminates the process through the backend.
-    pub(super) fn killer(&self) -> Box<dyn portable_pty::ChildKiller + Send + Sync> {
-        self.0.clone_killer()
+    /// The process that the run's stop terminates through the backend.
+    pub(super) fn target(&self, _leader: LeaderIdentity) -> ProcessTarget {
+        ProcessTarget {
+            killer: self.0.clone_killer(),
+            pid: self.pid(),
+        }
     }
 
     /// Waits on the blocking pool, whose thread stays occupied until the process exited.
-    pub(super) fn wait(self) -> super::ExitWait {
-        let Self(mut child) = self;
-        Box::pin(async move {
-            tokio::task::spawn_blocking(move || child.wait())
-                .await
-                .map_err(io::Error::other)?
-        })
+    ///
+    /// The wait owns the process, so a wait that never runs drops it, which terminates it.
+    pub(super) fn wait(mut self) -> super::ExitWait {
+        let waiting = tokio::task::spawn_blocking(move || self.0.wait());
+        Box::pin(async move { waiting.await.map_err(io::Error::other)? })
+    }
+}
+
+impl Drop for SpawnedChild {
+    fn drop(&mut self) {
+        // A process that exited needs no reap on Windows: closing its handle is enough.
+        if matches!(self.0.try_wait(), Ok(None))
+            && let Err(err) = self.0.kill()
+        {
+            tracing::debug!(
+                ?err,
+                pid = self.pid(),
+                "failed to terminate a dropped process"
+            );
+        }
     }
 }
 
@@ -204,14 +223,6 @@ pub(super) struct ProcessTarget {
 }
 
 impl ProcessTarget {
-    pub(super) fn new(
-        killer: Box<dyn portable_pty::ChildKiller + Send + Sync>,
-        pid: Option<u32>,
-        _leader: LeaderIdentity,
-    ) -> Self {
-        Self { killer, pid }
-    }
-
     pub(super) fn log_stop(&self, service_id: &ServiceID, _stop_signal: crate::spec::StopSignal) {
         // Windows terminates through the backend, so naming a signal here would report
         // one that is never delivered.

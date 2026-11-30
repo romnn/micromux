@@ -406,48 +406,57 @@ pub(super) fn spawn_child<'a>(
         pending_start.map(crate::containment::PendingStart::shim_fd),
     )
     .map_err(|err| Error::operation("failed to spawn in pty", err))?;
-    Ok(SpawnedChild(child))
+    Ok(SpawnedChild(Some(child)))
 }
 
-/// A run's spawned process, whose exit the run awaits without a blocking thread.
-pub(super) struct SpawnedChild(tokio::process::Child);
+/// A run's spawned process, which is killed and reaped should the run drop it before it waited
+/// for it, so a run that loses its task, such as to a runtime shutdown, leaves no process behind.
+pub(super) struct SpawnedChild(Option<std::process::Child>);
 
 impl SpawnedChild {
     pub(super) fn pid(&self) -> Option<u32> {
-        self.0.id()
+        self.0.as_ref().map(std::process::Child::id)
     }
 
-    /// The killer the stop falls back to when it cannot signal the process itself.
-    pub(super) fn killer(&self) -> Box<dyn portable_pty::ChildKiller + Send + Sync> {
-        Box::new(Hangup { pid: self.pid() })
+    /// The process tree that the run's stop targets.
+    pub(super) fn target(&self, leader: LeaderIdentity) -> ProcessTarget {
+        ProcessTarget::new(self.pid(), leader)
     }
 
-    pub(super) fn wait(self) -> super::ExitWait {
-        let Self(mut child) = self;
-        Box::pin(async move { child.wait().await.map(portable_pty::ExitStatus::from) })
+    /// Waits on the blocking pool, whose thread stays occupied until the process exited.
+    ///
+    /// The wait owns the process, so a wait that never runs drops it, which kills it.
+    pub(super) fn wait(mut self) -> super::ExitWait {
+        let waiting = tokio::task::spawn_blocking(move || match self.0.as_mut() {
+            Some(child) => child.wait().map(portable_pty::ExitStatus::from),
+            None => Err(io::Error::other("the process was waited for already")),
+        });
+        Box::pin(async move { waiting.await.map_err(io::Error::other)? })
     }
 }
 
-/// Sends the spawned process `SIGHUP` by pid, as portable-pty's own killer does.
-#[derive(Clone, Copy, Debug)]
-struct Hangup {
-    pid: Option<u32>,
-}
-
-impl portable_pty::ChildKiller for Hangup {
-    fn kill(&mut self) -> io::Result<()> {
-        let Some(pid) = self.pid.and_then(|pid| i32::try_from(pid).ok()) else {
-            return Ok(());
+impl Drop for SpawnedChild {
+    fn drop(&mut self) {
+        let Some(mut child) = self.0.take() else {
+            return;
         };
-        nix::sys::signal::kill(
-            nix::unistd::Pid::from_raw(pid),
-            nix::sys::signal::Signal::SIGHUP,
-        )
-        .map_err(io::Error::from)
-    }
-
-    fn clone_killer(&self) -> Box<dyn portable_pty::ChildKiller + Send + Sync> {
-        Box::new(*self)
+        // A process that exited was reaped by the wait or right here.
+        if !matches!(child.try_wait(), Ok(None)) {
+            return;
+        }
+        // The process leads its own group, so the group's kill takes its children along.
+        if let Ok(pid) = i32::try_from(child.id()) {
+            let _ = nix::sys::signal::killpg(
+                nix::unistd::Pid::from_raw(pid),
+                nix::sys::signal::Signal::SIGKILL,
+            );
+        }
+        if let Err(err) = child.kill() {
+            tracing::debug!(?err, pid = child.id(), "failed to kill a dropped process");
+        }
+        // On macOS an exiting session leader waits until its terminal's output drained, and its
+        // terminal may still be open here, so the reap waits on a thread of its own.
+        std::thread::spawn(move || child.wait());
     }
 }
 
