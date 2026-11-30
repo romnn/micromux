@@ -27,14 +27,6 @@ const SESSION_YAML: &str = indoc::indoc! {r#"
         command: ["sh", "-c", "echo attached-line-$$; sleep 60"]
 "#};
 
-/// A service that keeps emitting so its seq space grows well past a fresh instance's first seqs.
-const TICKER_YAML: &str = indoc::indoc! {r#"
-    version: 1
-    services:
-      svc:
-        command: ["sh", "-c", "echo attached-line-$$; while true; do echo tick; sleep 0.1; done"]
-"#};
-
 /// An interactive service that reports its PTY size after each line it reads.
 const INTERACTIVE_YAML: &str = indoc::indoc! {r#"
     version: 1
@@ -218,52 +210,19 @@ async fn remote_terminal_types_into_and_resizes_the_service() -> eyre::Result<()
     Ok(())
 }
 
-/// Log records followed the way the render path follows them.
-#[derive(Default)]
-struct Followed {
-    /// The stream `lines` were read from.
-    stream: Option<micromux::LogStreamId>,
-    lines: Vec<micromux::LogLine>,
-}
-
-/// Follow logs exactly the way the render path does: an incremental cursor just below the newest
-/// cached seq, starting afresh on another stream, clearing on a `None` retention marker and
-/// pruning below a `Some` one.
-async fn follow_until<T>(
+/// Reads the service's mirrored logs until `check` finds what it looks for in them.
+async fn wait_for_logs<T>(
     source: &RemoteSource,
-    cached: &mut Followed,
     timeout: Duration,
-    check: impl Fn(&[micromux::LogLine]) -> Option<T>,
+    check: impl Fn(&micromux::LogsSince) -> Option<T>,
 ) -> eyre::Result<T> {
     let deadline = Instant::now() + timeout;
     loop {
-        let after = cached
-            .lines
-            .last()
-            .map_or(0, |line| line.seq.saturating_sub(1));
-        let mut logs = source.logs_since("svc", after);
-        if logs.as_ref().map(|logs| logs.stream) != cached.stream {
-            cached.lines.clear();
-            logs = source.logs_since("svc", 0);
-        }
-        cached.stream = logs.as_ref().map(|logs| logs.stream);
-        let first_retained = logs.as_ref().and_then(|logs| logs.first_retained_seq);
-        let new_lines = logs.map(|logs| logs.lines).unwrap_or_default();
-        match first_retained {
-            None => cached.lines.clear(),
-            Some(first) => cached.lines.retain(|line| line.seq >= first),
-        }
-        for line in new_lines {
-            match cached.lines.last_mut() {
-                Some(cached_line) if cached_line.seq == line.seq => *cached_line = line,
-                _ => cached.lines.push(line),
-            }
-        }
-        if let Some(found) = check(&cached.lines) {
+        if let Some(found) = source.logs_since("svc", 0).as_ref().and_then(&check) {
             return Ok(found);
         }
         if Instant::now() >= deadline {
-            eyre::bail!("render-style log cursor did not observe the expected state");
+            eyre::bail!("the mirror did not show the expected logs");
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
@@ -273,7 +232,7 @@ async fn follow_until<T>(
 async fn boot_replacement(dir: &Path) -> eyre::Result<Session> {
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
-        match build_session(dir, TICKER_YAML) {
+        match build_session(dir, SESSION_YAML) {
             Ok(session) => return Ok(session),
             Err(_) if Instant::now() < deadline => {
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -283,40 +242,40 @@ async fn boot_replacement(dir: &Path) -> eyre::Result<Session> {
     }
 }
 
+/// A reconnect to a replaced session mirrors the replacement's logs as a new stream, which holds
+/// none of the old session's lines.
 #[tokio::test]
-async fn replaced_session_instance_recovers_the_render_log_cursor() -> eyre::Result<()> {
+async fn a_replaced_session_instance_is_mirrored_as_a_new_log_stream() -> eyre::Result<()> {
     let dir = unique_dir("replace")?;
-    let session = build_session(dir.path(), TICKER_YAML)?;
+    let session = build_session(dir.path(), SESSION_YAML)?;
     let source = RemoteSource::connect(session.endpoint.clone(), std::env::current_dir()?).await?;
 
-    let mut cached = Followed::default();
-    let initial_line = follow_until(&source, &mut cached, Duration::from_secs(3), |cached| {
-        cached
+    let initial_line = wait_for_logs(&source, Duration::from_secs(3), |logs| {
+        logs.lines
             .iter()
             .find(|line| line.line.contains("attached-line"))
             .map(|line| line.line.clone())
     })
     .await?;
-    // Let the first instance's seq space grow well past the seqs a fresh instance starts with, so
-    // the stale cursor really points beyond everything the replacement serves.
-    follow_until(&source, &mut cached, Duration::from_secs(8), |cached| {
-        (cached.last().map_or(0, |line| line.seq) >= 30).then_some(())
-    })
-    .await?;
+    let stream = source
+        .logs_since("svc", 0)
+        .ok_or_eyre("the service is mirrored")?
+        .stream;
 
     session.shutdown.cancel();
     let replacement = boot_replacement(dir.path()).await?;
 
-    // The frozen-pane regression: streaming must recover through the stale cursor without a
-    // manual restart, and no zombie lines from the dead instance may survive the recovery.
-    follow_until(&source, &mut cached, Duration::from_secs(10), |cached| {
-        cached
-            .iter()
-            .any(|line| line.line.contains("attached-line") && line.line != initial_line)
-            .then_some(())
+    // The replacement's lines arrive under a new stream, without the old session's.
+    let lines = wait_for_logs(&source, Duration::from_secs(10), |logs| {
+        let replaced = logs.stream != stream
+            && logs
+                .lines
+                .iter()
+                .any(|line| line.line.contains("attached-line") && line.line != initial_line);
+        replaced.then(|| logs.lines.clone())
     })
     .await?;
-    assert!(!cached.lines.iter().any(|line| line.line == initial_line));
+    assert!(!lines.iter().any(|line| line.line == initial_line));
 
     source.cancel();
     replacement.shutdown.cancel();

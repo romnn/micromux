@@ -4,11 +4,12 @@
 //! A selected service's pane and the pane of every service's logs both draw a [`LogText`], so
 //! scrolling, search and mouse selection work the same in either.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use ansi_to_tui::IntoText as _;
+use micromux::LogStreamId;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span, Text};
 
@@ -43,6 +44,33 @@ impl RecordKey {
             id: RecordId { service: 0, seq },
             timestamp_unix_ms: 0,
         }
+    }
+}
+
+/// The stream each service's records in a text were read from, by service ID.
+///
+/// A record's sequence names it only within its stream, so what points at records of the text,
+/// such as a selection or the current search match, holds only while the services it shows keep
+/// their streams.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct LogStreams(BTreeMap<String, LogStreamId>);
+
+impl LogStreams {
+    /// Whether every service shown both in the text these streams were read for and in the text
+    /// `now`'s were read for keeps its stream, so a record named in one is the same in the
+    /// other.
+    ///
+    /// Services that come or go leave the records of the others as they are.
+    pub(crate) fn continue_in(&self, now: &Self) -> bool {
+        self.0
+            .iter()
+            .all(|(service, stream)| now.0.get(service).is_none_or(|now| now == stream))
+    }
+}
+
+impl FromIterator<(String, LogStreamId)> for LogStreams {
+    fn from_iter<T: IntoIterator<Item = (String, LogStreamId)>>(streams: T) -> Self {
+        Self(streams.into_iter().collect())
     }
 }
 
@@ -107,6 +135,8 @@ pub(crate) struct LogText {
     record_starts: Vec<RecordStart>,
     /// The ordinal of each record.
     ordinals: HashMap<RecordId, u64>,
+    /// The streams the records were read from, which give their sequences meaning.
+    streams: LogStreams,
     next_ordinal: u64,
     pub line_index: RenderedLineIndex,
     /// The layout `line_index` describes, or `None` before the first build.
@@ -121,16 +151,20 @@ pub(crate) struct LogText {
 }
 
 impl LogText {
-    /// Replaces the text with `records`, each given as its parsed lines, laid out for `wrap` at
-    /// `width` columns.
+    /// Replaces the text with `records`, each given as its parsed lines and read from `streams`,
+    /// laid out for `wrap` at `width` columns.
+    ///
+    /// Only a rebuild takes records of new streams, since their sequences start over.
     pub(crate) fn rebuild_lines(
         &mut self,
         records: impl IntoIterator<Item = (RecordKey, Vec<Line<'static>>)>,
+        streams: LogStreams,
         wrap: bool,
         width: u16,
     ) {
         self.text = Text::default();
         self.clear_records();
+        self.streams = streams;
         self.append_lines(records);
         self.lay_out(wrap, width);
     }
@@ -187,6 +221,11 @@ impl LogText {
         });
     }
 
+    /// The streams the text's records were read from.
+    pub(crate) fn streams(&self) -> &LogStreams {
+        &self.streams
+    }
+
     /// Whether the text was laid out, as building it does.
     pub(crate) fn is_laid_out(&self) -> bool {
         self.layout.is_some()
@@ -214,18 +253,19 @@ impl LogText {
             .find(|key| matches(*key))
     }
 
-    /// Replaces the text with `records`, each line led by its record's tag, laid out for `wrap`
-    /// at `width` columns.
+    /// Replaces the text with `records`, each line led by its record's tag and read from
+    /// `streams`, laid out for `wrap` at `width` columns.
     ///
     /// Each record is parsed on its own, so a color one record leaves set never bleeds into the
     /// next, which may come from another service.
     pub(crate) fn rebuild_tagged<'a>(
         &mut self,
         records: impl IntoIterator<Item = TaggedRecord<'a>>,
+        streams: LogStreams,
         wrap: bool,
         width: u16,
     ) {
-        self.rebuild_lines(records.into_iter().map(tagged_lines), wrap, width);
+        self.rebuild_lines(records.into_iter().map(tagged_lines), streams, wrap, width);
     }
 
     /// Cuts out the records `keep` rejects and appends `records`, each line led by its record's
@@ -591,6 +631,7 @@ mod tests {
                 (RecordKey::of_seq(1), vec![Line::from("one line")]),
                 (RecordKey::of_seq(2), vec![Line::from("next record")]),
             ],
+            super::LogStreams::default(),
             false,
             80,
         );

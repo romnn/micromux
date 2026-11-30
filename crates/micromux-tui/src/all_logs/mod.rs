@@ -189,8 +189,14 @@ impl AllLogs {
         });
         self.last = records.last().map(|record| record.key);
         let tags = &self.tags;
+        let streams = self
+            .logs
+            .iter()
+            .filter_map(|(id, log)| log.stream().map(|stream| (id.clone(), stream)))
+            .collect();
         self.log.rebuild_tagged(
             records.iter().filter_map(|record| tagged(tags, record)),
+            streams,
             wrap,
             wrap_width,
         );

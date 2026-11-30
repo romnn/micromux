@@ -201,6 +201,12 @@ impl ServiceLog {
         self.dirty = true;
     }
 
+    /// The stream the lines were read from, or `None` before the first read and while the source
+    /// does not know the service.
+    pub(crate) fn stream(&self) -> Option<LogStreamId> {
+        self.stream
+    }
+
     /// The sequence to read log records after.
     ///
     /// It re-reads the newest record seen, because the model replaces that record in place while
@@ -371,7 +377,13 @@ impl ServicePane {
             carry = left_set;
             (RecordKey::of_seq(cached.seq), lines)
         });
-        self.text.rebuild_lines(records, wrap, wrap_width);
+        let streams = self
+            .log
+            .stream()
+            .map(|stream| (self.id.clone(), stream))
+            .into_iter()
+            .collect();
+        self.text.rebuild_lines(records, streams, wrap, wrap_width);
         self.carry_end = carry;
         self.carry_before_last = carry_before_last;
     }
@@ -893,8 +905,8 @@ mod tests {
         log.changed_from = None;
         log.restarted = false;
 
-        // The replacement logs three lines, numbered from 1 again, before the next read.
-        remote.replace_session();
+        // The mirror makes the service's entry anew for the replacement, which logs three lines,
+        // numbered from 1 again, before the next read.
         remote.mirror_service(snapshot(), Vec::new());
         remote.mirror_logs(
             "svc",

@@ -79,6 +79,9 @@ pub(crate) struct TextContext {
     /// How each service's logs the pane shows are formatted, by service ID, which decides what
     /// their lines say.
     formats: std::collections::BTreeMap<String, crate::json_log::LineFormat>,
+    /// The stream each service's logs the pane shows were read from, which decides which records
+    /// their lines come from.
+    streams: crate::log_text::LogStreams,
     wrap: bool,
     width: u16,
     /// What a service name, a URL or an info popup shows: the service's ID and name, the URL, or
@@ -93,7 +96,7 @@ impl TextContext {
     /// Only wrapping makes rows depend on the width, so an unwrapped log keeps its selection
     /// through a resize.
     /// Services that come or go leave every service's logs as they are for the others, so only
-    /// a service in both must keep its format.
+    /// a service in both must keep its format and its stream.
     fn shows_same_text(&self, now: &Self) -> bool {
         let width_matters = self.wrap || matches!(self.pane, TextPane::Info(_));
         let same_formats = self.formats.iter().all(|(service, format)| {
@@ -104,6 +107,7 @@ impl TextContext {
         self.pane == now.pane
             && self.service == now.service
             && same_formats
+            && self.streams.continue_in(&now.streams)
             && self.wrap == now.wrap
             && (!width_matters || self.width == now.width)
             && self.identity == now.identity
@@ -339,10 +343,19 @@ impl App {
             | TextPane::Help
             | TextPane::Info(InfoView::Session) => (None, no_formats(), false),
         };
+        let streams = match pane {
+            TextPane::Logs => self
+                .state
+                .shown_log()
+                .map(|shown| shown.log.streams().clone())
+                .unwrap_or_default(),
+            _ => crate::log_text::LogStreams::default(),
+        };
         Some(TextContext {
             pane,
             service,
             formats,
+            streams,
             wrap,
             width: area.width,
             identity,

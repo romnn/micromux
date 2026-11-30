@@ -390,13 +390,6 @@ impl RemoteSource {
         }
     }
 
-    /// Mirrors another instance of the session, as a reconnect to a restarted session does.
-    pub(crate) fn replace_session(&self) {
-        let mut session = self.store.read().session.clone();
-        session.pid = session.pid.wrapping_add(1);
-        update_session(&self.store, session);
-    }
-
     /// Replaces the mirrored lifecycle events of service `id` with `events`, as a refresh after an
     /// events change would, and tells the TUI with that change alone.
     pub(crate) fn record_events(&self, id: &str, events: Vec<micromux::ServiceEvent>) {
@@ -1715,18 +1708,19 @@ mod tests {
     #[test]
     fn a_replaced_session_instance_starts_new_log_streams() -> eyre::Result<()> {
         let store = store_with(entry_with_log(3, "line"));
-        let stream = |store: &Arc<RwLock<MirrorStore>>| {
-            store
-                .read()
-                .services
-                .get("svc")
-                .map(|entry| entry.log_stream)
+        let source = source_for(Arc::clone(&store));
+        let stream = || {
+            source
+                .logs_since("svc", 0)
+                .map(|logs| logs.stream)
                 .ok_or_eyre("the service is mirrored")
         };
-        let before = stream(&store)?;
+        let before = stream()?;
 
+        // Reads and a description of the same instance keep the stream.
+        assert_eq!(stream()?, before);
         update_session(&store, session());
-        assert_eq!(stream(&store)?, before);
+        assert_eq!(stream()?, before);
 
         let replaced = SessionInfo {
             pid: 2,
@@ -1734,7 +1728,9 @@ mod tests {
         };
         update_session(&store, replaced);
         reconcile_services(&store, vec![snapshot("svc", 1)]);
-        assert_ne!(stream(&store)?, before);
+        let after = stream()?;
+        assert_ne!(after, before);
+        assert_eq!(stream()?, after);
         Ok(())
     }
 
