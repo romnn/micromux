@@ -1,0 +1,18 @@
+[package]
+name = "test-ports"
+publish = false
+
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description = "Internal TCP ports that micromux tests hand between proxies without a parallel test taking them (never published)"
+license.workspace = true
+readme.workspace = true
+homepage.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[target.'cfg(unix)'.dependencies]
+nix.workspace = true

@@ -26,6 +26,7 @@ workspace = true
 [dependencies]
 micromux.workspace = true
 micromux-control.workspace = true
+indoc.workspace = true
 
 rmcp = { version = "3.1.4", features = ["server", "transport-io", "macros"] }
 schemars.workspace = true

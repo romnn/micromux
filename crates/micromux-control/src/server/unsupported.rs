@@ -1,3 +1,5 @@
+//! The server on platforms without a control transport, which binds nothing.
+
 use std::sync::Arc;
 
 use tokio_util::sync::CancellationToken;
@@ -50,4 +52,26 @@ pub(super) async fn serve(
     _shutdown: CancellationToken,
 ) -> Result<(), ControlError> {
     Err(ControlError::Unsupported)
+}
+
+/// Platforms without a control transport must degrade to a typed `Unsupported` error — never
+/// panic, never bind. This is the contract the CLI's `control::spawn` and every client rely on.
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::super::{bind, endpoint_owner_lock_held};
+    use crate::ControlError;
+    use crate::endpoint::endpoint_from_hash;
+
+    #[test]
+    fn bind_and_owner_probe_report_unsupported_transport() {
+        let endpoint = endpoint_from_hash(Path::new("ignored"), "0011223344556677");
+
+        assert!(matches!(bind(&endpoint), Err(ControlError::Unsupported)));
+        assert!(matches!(
+            endpoint_owner_lock_held(&endpoint),
+            Err(ControlError::Unsupported)
+        ));
+    }
 }

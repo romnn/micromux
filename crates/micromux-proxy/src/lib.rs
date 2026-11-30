@@ -13,26 +13,11 @@
 
 pub mod protocol;
 
-#[cfg(unix)]
-mod client;
-#[cfg(unix)]
-mod forward;
-#[cfg(unix)]
-mod listen;
-#[cfg(unix)]
-mod pages;
-#[cfg(unix)]
-mod paths;
-#[cfg(unix)]
-mod server;
-#[cfg(all(test, unix))]
-mod test_ports;
+cfg_select! {
+    unix => {
+        mod unix;
 
-#[cfg(unix)]
-pub use client::{ClientError, ProxyLauncher, Registrar, RegistrationStatus, ensure_proxy};
-#[cfg(unix)]
-pub use listen::{BindError, PortPreference};
-#[cfg(unix)]
-pub use paths::ProxyPaths;
-#[cfg(unix)]
-pub use server::{ServeError, ServeOptions, serve};
+        pub use unix::*;
+    }
+    _ => {}
+}

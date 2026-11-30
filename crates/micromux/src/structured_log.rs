@@ -417,6 +417,11 @@ mod tests {
 
     #[test]
     fn sanitize_text_escapes_controls() {
-        assert_eq!(sanitize_text("a\n\u{1b}"), "a\\n\\u001b");
+        assert_eq!(
+            sanitize_text(indoc::indoc! {"
+            a
+            \u{1b}"}),
+            "a\\n\\u001b"
+        );
     }
 }

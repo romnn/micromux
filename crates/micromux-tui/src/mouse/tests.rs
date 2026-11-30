@@ -200,12 +200,15 @@ async fn clicks_select_services_and_focus_the_pane_under_them() -> eyre::Result<
 async fn service_clicks_follow_the_list_when_it_scrolls() -> eyre::Result<()> {
     let mut services = String::new();
     for index in 0..40 {
-        writeln!(
-            services,
-            "  svc{index:02}:\n    command: [\"sleep\", \"30\"]"
-        )?;
+        writeln!(services, "  svc{index:02}:")?;
+        writeln!(services, "    command: [\"sleep\", \"30\"]")?;
     }
-    let mut app = app(&format!("version: 1\nservices:\n{services}"))?;
+    let mut app = app(&indoc::formatdoc!(
+        r"
+        version: 1
+        services:
+        {services}"
+    ))?;
 
     // Selecting the last service scrolls the list so it shows.
     app.state.selected_service = 39;
@@ -273,7 +276,13 @@ async fn a_drag_selects_text_inside_one_pane_and_copies_it_on_release() -> eyre:
     );
     assert_eq!(
         yank(&mut app),
-        vec!["of the log\nline 3 of the log\nline 4".to_string()]
+        vec![
+            indoc::indoc! {r"
+            of the log
+            line 3 of the log
+            line 4"}
+            .to_string()
+        ]
     );
     assert_eq!(
         app.mouse.notice,
@@ -381,7 +390,14 @@ async fn a_drag_past_the_pane_scrolls_it_and_keeps_selecting() -> eyre::Result<(
     let text = copied.first().map(String::as_str).unwrap_or_default();
     assert_eq!(
         text,
-        format!("ne {} of the log\nline {} of the log\nl", top - 2, top - 1)
+        indoc::formatdoc!(
+            r"
+            ne {} of the log
+            line {} of the log
+            l",
+            top - 2,
+            top - 1
+        )
     );
     Ok(())
 }
@@ -582,7 +598,15 @@ async fn padding_after_the_text_is_neither_highlighted_nor_copied() -> eyre::Res
     let first = find(&frame, "first")?;
     let second = find(&frame, "second")?;
     drag(&mut app, first, &[Position::new(second.x + 70, second.y)]);
-    assert_eq!(yank(&mut app), vec!["first\nsecond".to_string()]);
+    assert_eq!(
+        yank(&mut app),
+        vec![
+            indoc::indoc! {r"
+        first
+        second"}
+            .to_string()
+        ]
+    );
 
     let frame = draw(&mut app);
     let reversed = |x: u16, y: u16| {
@@ -676,7 +700,14 @@ async fn an_unwrapped_line_is_copied_whole_past_the_panes_edge() -> eyre::Result
         Position::new(short.x + 2, short.y),
         &[Position::new(WIDTH - 1, row.y)],
     );
-    assert_eq!(yank(&mut app), vec![format!("ort\n{long}")]);
+    assert_eq!(
+        yank(&mut app),
+        vec![indoc::formatdoc!(
+            r"
+        ort
+        {long}"
+        )]
+    );
     Ok(())
 }
 
@@ -684,12 +715,15 @@ async fn an_unwrapped_line_is_copied_whole_past_the_panes_edge() -> eyre::Result
 async fn a_second_click_in_a_scrolled_list_picks_the_same_service() -> eyre::Result<()> {
     let mut services = String::new();
     for index in 0..40 {
-        writeln!(
-            services,
-            "  svc{index:02}:\n    command: [\"sleep\", \"30\"]"
-        )?;
+        writeln!(services, "  svc{index:02}:")?;
+        writeln!(services, "    command: [\"sleep\", \"30\"]")?;
     }
-    let mut app = app(&format!("version: 1\nservices:\n{services}"))?;
+    let mut app = app(&indoc::formatdoc!(
+        r"
+        version: 1
+        services:
+        {services}"
+    ))?;
     app.state.selected_service = 39;
     let frame = draw(&mut app);
     let target = find(&frame, "svc30")?;
@@ -786,12 +820,15 @@ async fn a_blank_last_line_keeps_the_selection_on_its_text() -> eyre::Result<()>
 async fn a_taller_pane_scrolls_the_services_list_back_up() -> eyre::Result<()> {
     let mut services = String::new();
     for index in 0..40 {
-        writeln!(
-            services,
-            "  svc{index:02}:\n    command: [\"sleep\", \"30\"]"
-        )?;
+        writeln!(services, "  svc{index:02}:")?;
+        writeln!(services, "    command: [\"sleep\", \"30\"]")?;
     }
-    let mut app = app(&format!("version: 1\nservices:\n{services}"))?;
+    let mut app = app(&indoc::formatdoc!(
+        r"
+        version: 1
+        services:
+        {services}"
+    ))?;
     app.state.selected_service = 39;
     draw(&mut app);
     assert!(app.first_service > 0);
@@ -835,9 +872,12 @@ async fn a_selection_stays_on_its_text_next_to_a_screen_snapshot_record() -> eyr
     // A live screen snapshot is one record holding every row of the screen.
     set_logs(
         &mut app,
-        ["snapshot row one\nsnapshot row two".to_string()]
-            .into_iter()
-            .chain(numbered(10)),
+        [indoc::indoc! {r"
+            snapshot row one
+            snapshot row two"}
+        .to_string()]
+        .into_iter()
+        .chain(numbered(10)),
     )?;
     let frame = draw(&mut app);
     let line = find(&frame, "line 5 of")?;
@@ -1066,12 +1106,15 @@ async fn a_wrapped_selection_is_dropped_when_a_resize_rewraps_it() -> eyre::Resu
 async fn one_notch_is_one_step_however_many_events_the_terminal_sends() -> eyre::Result<()> {
     let mut services = String::new();
     for index in 0..20 {
-        writeln!(
-            services,
-            "  svc{index:02}:\n    command: [\"sleep\", \"30\"]"
-        )?;
+        writeln!(services, "  svc{index:02}:")?;
+        writeln!(services, "    command: [\"sleep\", \"30\"]")?;
     }
-    let mut app = app(&format!("version: 1\nservices:\n{services}"))?;
+    let mut app = app(&indoc::formatdoc!(
+        r"
+        version: 1
+        services:
+        {services}"
+    ))?;
     let frame = draw(&mut app);
     let list = find(&frame, "svc05")?;
     let now = Instant::now();
@@ -1337,7 +1380,13 @@ async fn a_selection_started_below_the_text_never_takes_in_new_lines() -> eyre::
     let first = find(&frame, "line 0 of")?;
     let below = Position::new(first.x + 10, first.y + 10);
     drag(&mut app, below, &[first]);
-    let selected = vec!["line 0 of the log\nline 1 of the log\nline 2 of the log".to_string()];
+    let selected = vec![
+        indoc::indoc! {r"
+        line 0 of the log
+        line 1 of the log
+        line 2 of the log"}
+        .to_string(),
+    ];
     assert_eq!(yank(&mut app), selected);
 
     set_logs(&mut app, numbered(8))?;
@@ -2084,12 +2133,15 @@ fn share(app: &mut App, indexes: &[usize], read: crate::reservation::Reservation
 fn shared_app(count: usize) -> eyre::Result<App> {
     let mut services = String::new();
     for index in 0..count {
-        writeln!(
-            services,
-            "  svc{index:02}:\n    command: [\"sleep\", \"30\"]"
-        )?;
+        writeln!(services, "  svc{index:02}:")?;
+        writeln!(services, "    command: [\"sleep\", \"30\"]")?;
     }
-    let mut app = app(&format!("version: 1\nservices:\n{services}"))?;
+    let mut app = app(&indoc::formatdoc!(
+        r"
+        version: 1
+        services:
+        {services}"
+    ))?;
     let indexes = (0..count).collect::<Vec<_>>();
     let now = crate::render::now_unix_ms();
     share(

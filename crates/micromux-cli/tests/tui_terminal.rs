@@ -42,7 +42,12 @@ const HELLO_COPIED: &[u8] = b"\x1b]52;c;aGVsbG8=";
 /// The logs pane's border shows the command, so the command never spells the output out:
 /// otherwise the output would seem to be on screen, and be found on the border, before the
 /// service printed it, as on a slow machine. The pause makes every run that slow machine.
-const CONFIG: &str = "version: 1\nservices:\n  app:\n    command: [\"sh\", \"-c\", \"sleep 0.3; w=world; echo hello $$w; sleep 30\"]\n";
+const CONFIG: &str = indoc::indoc! {"
+    version: 1
+    services:
+      app:
+        command: [\"sh\", \"-c\", \"sleep 0.3; w=world; echo hello $$w; sleep 30\"]
+"};
 
 /// A program running in a pseudo-terminal, with the screen it drew and everything it wrote.
 struct Terminal {
@@ -153,8 +158,12 @@ impl Terminal {
             .written
             .get(self.written.len().saturating_sub(TAIL)..)
             .unwrap_or_default();
-        format!(
-            "{what} after {:?}; the program wrote {} bytes, ending in:\n{}\nthe screen shows:\n{}",
+        indoc::formatdoc!(
+            r"
+                {what} after {:?}; the program wrote {} bytes, ending in:
+                {}
+                the screen shows:
+                {}",
             self.started.elapsed(),
             self.written.len(),
             tail.escape_ascii(),
@@ -255,7 +264,13 @@ fn job_group(written: &[u8]) -> eyre::Result<i32> {
             let digits = rest.split(|c: char| !c.is_ascii_digit()).next()?;
             digits.parse().ok()
         })
-        .ok_or_else(|| eyre::eyre!("the wrapper printed no job:\n{text}"))
+        .ok_or_else(|| {
+            eyre::eyre!(indoc::formatdoc!(
+                r"
+                    the wrapper printed no job:
+                    {text}"
+            ))
+        })
 }
 
 /// Whether `needle` occurs in `haystack`.
@@ -335,12 +350,14 @@ impl Project {
         let tmux = bin.join("tmux");
         std::fs::write(
             &tmux,
-            format!(
-                "#!/bin/sh\n\
-                 case \"$*\" in *display-message*) ;; *) exit 1 ;; esac\n\
-                 tty=/dev/$(ps -o tty= -p $PPID | tr -d ' ')\n\
-                 [ {own_pane} = true ] || tty=/dev/pts/999999\n\
-                 printf '%s\\ton\\t{format}\\n' \"$tty\"\n"
+            indoc::formatdoc!(
+                "
+                    #!/bin/sh
+                    case \"$*\" in *display-message*) ;; *) exit 1 ;; esac
+                    tty=/dev/$(ps -o tty= -p $PPID | tr -d ' ')
+                    [ {own_pane} = true ] || tty=/dev/pts/999999
+                    printf '%s\\ton\\t{format}\\n' \"$tty\"
+                "
             ),
         )?;
         std::fs::set_permissions(&tmux, std::fs::Permissions::from_mode(0o755))?;
@@ -364,7 +381,12 @@ fn find(screen: &vt100::Screen, needle: &str) -> eyre::Result<(u16, u16)> {
             return Ok((u16::try_from(column)?, u16::try_from(row)?));
         }
     }
-    eyre::bail!("{needle:?} is not on screen:\n{}", screen.contents())
+    eyre::bail!(indoc::formatdoc!(
+        r"
+            {needle:?} is not on screen:
+            {}",
+        screen.contents()
+    ))
 }
 
 /// The SGR mouse report for button `code` at a zero-based cell, pressed or released.
@@ -667,14 +689,25 @@ fn the_mouse_setting_follows_the_flag_then_the_project_then_the_user() -> eyre::
 
     // The user config turns it off, and nothing overrides it.
     let user_off = Project::new(CONFIG)?;
-    user_off.write_user_config("ui:\n  mouse: false\n")?;
+    user_off.write_user_config(indoc::indoc! {r"
+        ui:
+          mouse: false
+    "})?;
     assert!(!run(&user_off, &[])?);
     // The flag turns it back on.
     assert!(run(&user_off, &["--mouse", "on"])?);
 
     // The project config overrides the user config, and the flag overrides the project.
-    let project_on = Project::new(&format!("ui:\n  mouse: true\n{CONFIG}"))?;
-    project_on.write_user_config("ui:\n  mouse: false\n")?;
+    let project_on = Project::new(&indoc::formatdoc!(
+        r"
+        ui:
+          mouse: true
+        {CONFIG}"
+    ))?;
+    project_on.write_user_config(indoc::indoc! {r"
+        ui:
+          mouse: false
+    "})?;
     assert!(run(&project_on, &[])?);
     assert!(!run(&project_on, &["--mouse", "off"])?);
 

@@ -28,6 +28,7 @@ serde.workspace = true
 tracing.workspace = true
 
 [target.'cfg(unix)'.dependencies]
+indoc.workspace = true
 micromux.workspace = true
 micromux-control.workspace = true
 serde_json.workspace = true
@@ -53,3 +54,4 @@ similar-asserts.workspace = true
 tempfile.workspace = true
 # Paused clocks for tests of the idle timeout.
 tokio = { workspace = true, features = ["test-util"] }
+test-ports.workspace = true

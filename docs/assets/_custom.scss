@@ -223,7 +223,7 @@ code, kbd, samp, pre, .chroma, .mm-term__body {
 }
 
 /* Hero: a centered intro over a full-width screenshot. The TUI is a wide,
-   truecolor frame, so it is a PNG (rendered by crates/micromux-screenshot with
+   truecolor frame, so it is a PNG (rendered by crates/screenshot with
    freeze) rather than an inline HTML terminal. */
 .mm-hero {
   margin: 0.25rem 0 2.5rem;

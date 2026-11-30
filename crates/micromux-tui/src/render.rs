@@ -311,7 +311,13 @@ mod tests {
 
     #[test]
     fn command_rows_give_each_script_line_its_own_row() {
-        let command_line = micromux::shell_join(["sh", "-c", "set -e\necho 'ok'"]);
+        let command_line = micromux::shell_join([
+            "sh",
+            "-c",
+            indoc::indoc! {r"
+            set -e
+            echo 'ok'"},
+        ]);
 
         // The quoted script spans two rows, and each row keeps its quotes.
         assert_eq!(
@@ -377,7 +383,10 @@ mod tests {
             vec![
                 "sh".to_string(),
                 "-c".to_string(),
-                "echo 'a'\necho b".to_string(),
+                indoc::indoc! {r"
+                    echo 'a'
+                    echo b"}
+                .to_string(),
             ],
             None,
         );
@@ -962,7 +971,11 @@ mod tests {
         };
         assert_eq!(
             build_healthcheck_text(true, std::slice::from_ref(&ok)),
-            "\x1b[32m[healthcheck ok exit_code=0]\x1b[0m curl -f localhost\n\nok\n[stderr] warn"
+            indoc::indoc! {"
+                \x1b[32m[healthcheck ok exit_code=0]\x1b[0m curl -f localhost
+
+                ok
+                [stderr] warn"}
         );
 
         let running = HealthAttempt {
@@ -974,7 +987,10 @@ mod tests {
         };
         assert_eq!(
             build_healthcheck_text(true, std::slice::from_ref(&running)),
-            "\x1b[33m[healthcheck running]\x1b[0m probe\n\n"
+            indoc::indoc! {"
+                \x1b[33m[healthcheck running]\x1b[0m probe
+
+            "}
         );
 
         let cancelled = HealthAttempt {
@@ -990,7 +1006,10 @@ mod tests {
         };
         assert_eq!(
             build_healthcheck_text(true, std::slice::from_ref(&cancelled)),
-            "\x1b[90m[healthcheck cancelled]\x1b[0m probe\n\n"
+            indoc::indoc! {"
+                \x1b[90m[healthcheck cancelled]\x1b[0m probe
+
+            "}
         );
     }
 }

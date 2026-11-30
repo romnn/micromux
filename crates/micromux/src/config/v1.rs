@@ -2138,30 +2138,59 @@ mod tests {
 
     #[test]
     fn jobs_reject_what_only_services_can_have() {
+        // Each case is a set of the service's keys, which the template indents below `app`.
         let cases = [
             (
-                "kind: job\n    healthcheck:\n      test: \"true\"",
+                indoc::indoc! {r#"
+                    kind: job
+                    healthcheck:
+                      test: "true"
+                "#},
                 "cannot have a healthcheck",
             ),
             (
-                "kind: job\n    restart: always",
+                indoc::indoc! {"
+                    kind: job
+                    restart: always
+                "},
                 "must be `no` or `on-failure`",
             ),
             (
-                "kind: job\n    restart: unless-stopped",
+                indoc::indoc! {"
+                    kind: job
+                    restart: unless-stopped
+                "},
                 "must be `no` or `on-failure`",
             ),
             ("run: manual", "applies only to jobs"),
             ("kind: cron", "invalid kind"),
-            ("kind: job\n    run: later", "invalid run"),
             (
-                "kind: job\n    run: manual\n    disabled: true",
+                indoc::indoc! {"
+                    kind: job
+                    run: later
+                "},
+                "invalid run",
+            ),
+            (
+                indoc::indoc! {"
+                    kind: job
+                    run: manual
+                    disabled: true
+                "},
                 "drop `disabled: true`",
             ),
         ];
         for (extra, expected) in cases {
-            let yaml =
-                format!("version: 1\nservices:\n  app:\n    command: \"true\"\n    {extra}\n");
+            let keys = extra
+                .lines()
+                .flat_map(|line| ["    ", line, "\n"])
+                .collect::<String>();
+            let yaml = indoc::formatdoc! {r#"
+                version: 1
+                services:
+                  app:
+                    command: "true"
+                {keys}"#};
             let mut diagnostics: Vec<Diagnostic<usize>> = Vec::new();
             let error = config::from_str(&yaml, Path::new("."), 0, None, &mut diagnostics)
                 .expect_err("a job setting that cannot apply should be rejected");
@@ -2198,11 +2227,28 @@ mod tests {
         for (field, yaml) in [
             (
                 "healthcheck interval",
-                "version: 1\nservices:\n  app:\n    command: \"true\"\n    healthcheck:\n      test: \"true\"\n      interval: 0s\n",
+                indoc::indoc! {"
+                    version: 1
+                    services:
+                      app:
+                        command: \"true\"
+                        healthcheck:
+                          test: \"true\"
+                          interval: 0s
+                "},
             ),
             (
                 "healthcheck timeout",
-                "version: 1\nhealthcheck:\n  timeout: 0s\nservices:\n  app:\n    command: \"true\"\n    healthcheck:\n      test: \"true\"\n",
+                indoc::indoc! {"
+                    version: 1
+                    healthcheck:
+                      timeout: 0s
+                    services:
+                      app:
+                        command: \"true\"
+                        healthcheck:
+                          test: \"true\"
+                "},
             ),
         ] {
             let mut diagnostics: Vec<Diagnostic<usize>> = Vec::new();
@@ -2216,8 +2262,13 @@ mod tests {
 
     #[test]
     fn stop_grace_period_must_be_positive() {
-        let yaml =
-            "version: 1\nservices:\n  app:\n    command: \"true\"\n    stop_grace_period: 0s\n";
+        let yaml = indoc::indoc! {"
+                version: 1
+                services:
+                  app:
+                    command: \"true\"
+                    stop_grace_period: 0s
+            "};
         let mut diagnostics: Vec<Diagnostic<usize>> = Vec::new();
         let error = config::from_str(yaml, Path::new("."), 0, None, &mut diagnostics)
             .expect_err("zero stop grace should be rejected");
@@ -2229,8 +2280,13 @@ mod tests {
 
     #[test]
     fn stop_grace_period_must_not_exceed_five_minutes() {
-        let yaml =
-            "version: 1\nservices:\n  app:\n    command: \"true\"\n    stop_grace_period: 301s\n";
+        let yaml = indoc::indoc! {"
+                version: 1
+                services:
+                  app:
+                    command: \"true\"
+                    stop_grace_period: 301s
+            "};
         let mut diagnostics: Vec<Diagnostic<usize>> = Vec::new();
         let error = config::from_str(yaml, Path::new("."), 0, None, &mut diagnostics)
             .expect_err("excessive stop grace should be rejected");
@@ -2301,8 +2357,14 @@ mod tests {
             "sighup",
             "\" SIGTERM \"",
         ] {
-            let yaml = format!(
-                "version: 1\nservices:\n  app:\n    command: \"true\"\n    stop_signal: {accepted}\n"
+            let yaml = indoc::formatdoc!(
+                "
+                    version: 1
+                    services:
+                      app:
+                        command: \"true\"
+                        stop_signal: {accepted}
+                "
             );
             let mut diagnostics: Vec<Diagnostic<usize>> = Vec::new();
             config::from_str(&yaml, Path::new("."), 0, None, &mut diagnostics)
@@ -2317,8 +2379,14 @@ mod tests {
 
         // Interior whitespace is not trimmed, so both validators must refuse it.
         for rejected in ["SIGSTOP", "SIGKILL", "KILL", "nonsense", "\"SIG TERM\""] {
-            let yaml = format!(
-                "version: 1\nservices:\n  app:\n    command: \"true\"\n    stop_signal: {rejected}\n"
+            let yaml = indoc::formatdoc!(
+                "
+                    version: 1
+                    services:
+                      app:
+                        command: \"true\"
+                        stop_signal: {rejected}
+                "
             );
             let mut diagnostics: Vec<Diagnostic<usize>> = Vec::new();
             eyre::ensure!(
@@ -2362,8 +2430,14 @@ mod tests {
             "\"on-failure : 3\"",
             "\" always \"",
         ] {
-            let yaml = format!(
-                "version: 1\nservices:\n  app:\n    command: \"true\"\n    restart: {accepted}\n"
+            let yaml = indoc::formatdoc!(
+                "
+                    version: 1
+                    services:
+                      app:
+                        command: \"true\"
+                        restart: {accepted}
+                "
             );
             let mut diagnostics: Vec<Diagnostic<usize>> = Vec::new();
             config::from_str(&yaml, Path::new("."), 0, None, &mut diagnostics)
@@ -2384,8 +2458,14 @@ mod tests {
             "on-failure:x",
             "sometimes",
         ] {
-            let yaml = format!(
-                "version: 1\nservices:\n  app:\n    command: \"true\"\n    restart: {rejected}\n"
+            let yaml = indoc::formatdoc!(
+                "
+                    version: 1
+                    services:
+                      app:
+                        command: \"true\"
+                        restart: {rejected}
+                "
             );
             let mut diagnostics: Vec<Diagnostic<usize>> = Vec::new();
             eyre::ensure!(
@@ -2406,8 +2486,13 @@ mod tests {
     /// config error instead of being silently coerced.
     #[test]
     fn stop_signal_rejects_unsupported_names() {
-        let yaml =
-            "version: 1\nservices:\n  app:\n    command: \"true\"\n    stop_signal: SIGSTOP\n";
+        let yaml = indoc::indoc! {"
+                version: 1
+                services:
+                  app:
+                    command: \"true\"
+                    stop_signal: SIGSTOP
+            "};
         let mut diagnostics: Vec<Diagnostic<usize>> = Vec::new();
         let error = config::from_str(yaml, Path::new("."), 0, None, &mut diagnostics)
             .expect_err("unsupported stop signal should be rejected");
@@ -2472,8 +2557,14 @@ mod tests {
             .with_draft(jsonschema::Draft::Draft7)
             .build(&schema)?;
         let parse = |env_file: &str| -> eyre::Result<Option<Vec<(String, bool)>>> {
-            let yaml = format!(
-                "version: 1\nenv_file: {env_file}\nservices:\n  app:\n    command: \"true\"\n"
+            let yaml = indoc::formatdoc!(
+                "
+                    version: 1
+                    env_file: {env_file}
+                    services:
+                      app:
+                        command: \"true\"
+                "
             );
             let mut diagnostics: Vec<Diagnostic<usize>> = Vec::new();
             let parsed = config::from_str(&yaml, Path::new("."), 0, None, &mut diagnostics);
@@ -2520,7 +2611,12 @@ mod tests {
         // Without the key, nothing is loaded.
         let mut diagnostics: Vec<Diagnostic<usize>> = Vec::new();
         let parsed = config::from_str(
-            "version: 1\nservices:\n  app:\n    command: \"true\"\n",
+            indoc::indoc! {"
+                version: 1
+                services:
+                  app:
+                    command: \"true\"
+            "},
             Path::new("."),
             0,
             None,
@@ -2596,25 +2692,17 @@ mod tests {
         let Some(hc) = svc.healthcheck.as_ref() else {
             return Err(eyre::eyre!("missing healthcheck"));
         };
-        #[cfg(unix)]
-        {
-            assert_eq!(hc.test.0.as_ref(), "sh");
-            assert_eq!(hc.test.1.first().map(|v| v.as_ref().as_str()), Some("-c"));
-            assert_eq!(
-                hc.test.1.get(1).map(|v| v.as_ref().as_str()),
-                Some("echo \"a b\"")
-            );
-        }
-        #[cfg(windows)]
-        {
-            assert_eq!(hc.test.0.as_ref(), "cmd.exe");
-            assert_eq!(hc.test.1.first().map(|v| v.as_ref().as_str()), Some("/S"));
-            assert_eq!(hc.test.1.get(1).map(|v| v.as_ref().as_str()), Some("/C"));
-            assert_eq!(
-                hc.test.1.get(2).map(|v| v.as_ref().as_str()),
-                Some("echo \"a b\"")
-            );
-        }
+        let (program, arguments) = &hc.test;
+        let argv = std::iter::once(program)
+            .chain(arguments)
+            .map(|value| value.as_ref().as_str())
+            .collect::<Vec<_>>();
+        let expected = if cfg!(windows) {
+            vec!["cmd.exe", "/S", "/C", "echo \"a b\""]
+        } else {
+            vec!["sh", "-c", "echo \"a b\""]
+        };
+        assert_eq!(argv, expected);
         Ok(())
     }
 
@@ -2670,8 +2758,14 @@ mod tests {
     #[test]
     fn malformed_cleanups_are_rejected() {
         let parse = |cleanup: &str| {
-            let yaml = format!(
-                "version: 1\nservices:\n  app:\n    command: \"true\"\n    cleanup: {cleanup}\n"
+            let yaml = indoc::formatdoc!(
+                "
+                    version: 1
+                    services:
+                      app:
+                        command: \"true\"
+                        cleanup: {cleanup}
+                "
             );
             let mut diagnostics: Vec<Diagnostic<usize>> = Vec::new();
             config::from_str(&yaml, Path::new("."), 0, None, &mut diagnostics).map(|_| ())
@@ -2706,7 +2800,15 @@ mod tests {
     /// An unknown `cleanup` key is a warning, or an error in strict mode.
     #[test]
     fn unknown_cleanup_keys_are_diagnosed() -> eyre::Result<()> {
-        let yaml = "version: 1\nservices:\n  app:\n    command: \"true\"\n    cleanup:\n      command: \"true\"\n      retries: 3\n";
+        let yaml = indoc::indoc! {"
+            version: 1
+            services:
+              app:
+                command: \"true\"
+                cleanup:
+                  command: \"true\"
+                  retries: 3
+        "};
         for strict in [false, true] {
             let mut diagnostics: Vec<Diagnostic<usize>> = Vec::new();
             let _ = config::from_str(yaml, Path::new("."), 0, Some(strict), &mut diagnostics)?;
@@ -2740,8 +2842,14 @@ mod tests {
             .with_draft(jsonschema::Draft::Draft7)
             .build(&schema)?;
         let check = |allocate_ports: &str, accepted: bool| -> eyre::Result<()> {
-            let yaml = format!(
-                "version: 1\nallocate_ports: {allocate_ports}\nservices:\n  app:\n    command: \"true\"\n"
+            let yaml = indoc::formatdoc!(
+                "
+                    version: 1
+                    allocate_ports: {allocate_ports}
+                    services:
+                      app:
+                        command: \"true\"
+                "
             );
             let mut diagnostics: Vec<Diagnostic<usize>> = Vec::new();
             let parsed = config::from_str(&yaml, Path::new("."), 0, None, &mut diagnostics);
@@ -2777,8 +2885,14 @@ mod tests {
             .with_draft(jsonschema::Draft::Draft7)
             .build(&schema)?;
         let check = |cleanup: &str, accepted: bool| -> eyre::Result<()> {
-            let yaml = format!(
-                "version: 1\nservices:\n  app:\n    command: \"true\"\n    cleanup: {cleanup}\n"
+            let yaml = indoc::formatdoc!(
+                "
+                    version: 1
+                    services:
+                      app:
+                        command: \"true\"
+                        cleanup: {cleanup}
+                "
             );
             let mut diagnostics: Vec<Diagnostic<usize>> = Vec::new();
             let parsed = config::from_str(&yaml, Path::new("."), 0, None, &mut diagnostics);
@@ -2808,7 +2922,13 @@ mod tests {
     fn resources_are_rejected_without_containment() {
         let mut diagnostics: Vec<Diagnostic<usize>> = Vec::new();
         let parsed = config::from_str(
-            "version: 1\nservices:\n  app:\n    command: \"true\"\n    resource: desktop-app\n",
+            indoc::indoc! {"
+                version: 1
+                services:
+                  app:
+                    command: \"true\"
+                    resource: desktop-app
+            "},
             Path::new("."),
             0,
             None,
@@ -2833,8 +2953,14 @@ mod tests {
             .with_draft(jsonschema::Draft::Draft7)
             .build(&schema)?;
         let check = |resource: &str, accepted: bool| -> eyre::Result<()> {
-            let yaml = format!(
-                "version: 1\nservices:\n  app:\n    command: \"true\"\n    resource: {resource}\n"
+            let yaml = indoc::formatdoc!(
+                "
+                    version: 1
+                    services:
+                      app:
+                        command: \"true\"
+                        resource: {resource}
+                "
             );
             let mut diagnostics: Vec<Diagnostic<usize>> = Vec::new();
             let parsed = config::from_str(&yaml, Path::new("."), 0, None, &mut diagnostics);
@@ -3269,25 +3395,17 @@ mod tests {
         let Some(hc) = svc.healthcheck.as_ref() else {
             return Err(eyre::eyre!("missing healthcheck"));
         };
-        #[cfg(unix)]
-        {
-            assert_eq!(hc.test.0.as_ref(), "sh");
-            assert_eq!(hc.test.1.first().map(|v| v.as_ref().as_str()), Some("-c"));
-            assert_eq!(
-                hc.test.1.get(1).map(|v| v.as_ref().as_str()),
-                Some("echo a b")
-            );
-        }
-        #[cfg(windows)]
-        {
-            assert_eq!(hc.test.0.as_ref(), "cmd.exe");
-            assert_eq!(hc.test.1.first().map(|v| v.as_ref().as_str()), Some("/S"));
-            assert_eq!(hc.test.1.get(1).map(|v| v.as_ref().as_str()), Some("/C"));
-            assert_eq!(
-                hc.test.1.get(2).map(|v| v.as_ref().as_str()),
-                Some("echo a b")
-            );
-        }
+        let (program, arguments) = &hc.test;
+        let argv = std::iter::once(program)
+            .chain(arguments)
+            .map(|value| value.as_ref().as_str())
+            .collect::<Vec<_>>();
+        let expected = if cfg!(windows) {
+            vec!["cmd.exe", "/S", "/C", "echo a b"]
+        } else {
+            vec!["sh", "-c", "echo a b"]
+        };
+        assert_eq!(argv, expected);
         Ok(())
     }
 
@@ -3330,7 +3448,12 @@ mod tests {
 
         let mut diagnostics = Vec::new();
         let defaults = config::from_str(
-            "version: 1\nservices:\n  app:\n    command: [true]\n",
+            indoc::indoc! {r"
+                version: 1
+                services:
+                  app:
+                    command: [true]
+            "},
             dir.path(),
             0,
             None,
@@ -3507,9 +3630,15 @@ mod tests {
     #[test]
     fn dynamic_working_roots_reject_unset_variables() {
         let variable = format!("MICROMUX_UNSET_DYNAMIC_ROOT_{}", std::process::id());
-        let yaml = format!(
-            "version: 1\ncontrol:\n  dynamic_services:\n    enabled: true\n    \
-             allowed_working_roots: [\"${{{variable}}}/sandbox\"]\nservices: {{}}\n"
+        let yaml = indoc::formatdoc!(
+            "
+                version: 1
+                control:
+                  dynamic_services:
+                    enabled: true
+                    allowed_working_roots: [\"${{{variable}}}/sandbox\"]
+                services: {{}}
+            "
         );
         let mut diagnostics = Vec::new();
 
@@ -3667,7 +3796,15 @@ mod tests {
             cases.push(("routes: [{host: app, port: 1}]", "not supported on Windows"));
         }
         for (yaml, expected) in cases {
-            let yaml = format!("version: 1\n{yaml}\nservices:\n  app:\n    command: [\"true\"]\n");
+            let yaml = indoc::formatdoc!(
+                "
+                version: 1
+                {yaml}
+                services:
+                  app:
+                    command: [\"true\"]
+            "
+            );
             let result = config::from_str(&yaml, Path::new("."), 0usize, None, &mut Vec::new());
             let message = result.err().map(|err| err.to_string()).unwrap_or_default();
             assert!(message.contains(expected), "{yaml}: {message}");
@@ -3724,8 +3861,9 @@ mod tests {
                 "`A` and `B` both prefer port 3000",
             ),
             (
-                "proxy: { port: 8081, fallback_port: 8080 }\n\
-                 allocate_ports: [{ name: A, prefer: 8080 }]",
+                indoc::indoc! {r"
+                    proxy: { port: 8081, fallback_port: 8080 }
+                    allocate_ports: [{ name: A, prefer: 8080 }]"},
                 "prefers port 8080, which the proxy listens on",
             ),
             (&long_name, "longer than 128 characters"),
@@ -3741,16 +3879,28 @@ mod tests {
             ("session: { port_range: 30000 }", "must be a mapping"),
             ("session: { port_range: { start: 30000, end: 70000 } }", ""),
             (
-                "session: { port_range: { start: 30000, end: 30001 } }\nallocate_ports: [A, B, C]",
+                indoc::indoc! {r"
+                    session: { port_range: { start: 30000, end: 30001 } }
+                    allocate_ports: [A, B, C]"},
                 "has room for 2 ports, but allocate_ports lists 3",
             ),
             (
-                "session: { port_range: { start: 30000, end: 30001 } }\nproxy: { port: 30000 }\n\
-                 allocate_ports: [A, B]",
+                indoc::indoc! {r"
+                    session: { port_range: { start: 30000, end: 30001 } }
+                    proxy: { port: 30000 }
+                    allocate_ports: [A, B]"},
                 "has room for 1 ports",
             ),
         ] {
-            let yaml = format!("version: 1\n{yaml}\nservices:\n  app:\n    command: [\"true\"]\n");
+            let yaml = indoc::formatdoc!(
+                "
+                version: 1
+                {yaml}
+                services:
+                  app:
+                    command: [\"true\"]
+            "
+            );
             let mut diagnostics = Vec::new();
             let result = config::from_str(&yaml, Path::new("."), 0usize, None, &mut diagnostics);
             let message = result.map(|_| String::new()).map_err(|err| err.to_string());

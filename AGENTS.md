@@ -73,5 +73,5 @@ See [ADR 1](adr/0001-version-releases-by-what-users-see.md) and
 Any visual change to the TUI regenerates the documentation screenshots with
 `task docs:screenshots` and checks every image in `docs/static/images`: the
 header and the footer must each stay on one row. When the footer wraps, raise
-`COLS` in `crates/micromux-screenshot/src/scenario.rs` to the narrowest width
+`COLS` in `crates/screenshot/src/scenario.rs` to the narrowest width
 that keeps it on one row, plus one column of margin.

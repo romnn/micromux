@@ -1576,7 +1576,6 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
- "unindent",
  "win32job",
  "yaml-spanned",
 ]
@@ -1622,6 +1621,7 @@ dependencies = [
  "directories",
  "fs2",
  "futures",
+ "indoc",
  "micromux",
  "nix 0.31.3",
  "schemars",
@@ -1642,6 +1642,7 @@ dependencies = [
  "chrono",
  "color-eyre",
  "fs2",
+ "indoc",
  "micromux",
  "micromux-control",
  "nix 0.31.3",
@@ -1669,6 +1670,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "indoc",
  "micromux",
  "micromux-control",
  "nix 0.31.3",
@@ -1678,19 +1680,11 @@ dependencies = [
  "similar-asserts",
  "socket2",
  "tempfile",
+ "test-ports",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
  "tracing",
-]
-
-[[package]]
-name = "micromux-screenshot"
-version = "0.5.2"
-dependencies = [
- "portable-pty",
- "thiserror 2.0.21",
- "vt100",
 ]
 
 [[package]]
@@ -2605,6 +2599,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
+name = "screenshot"
+version = "0.5.2"
+dependencies = [
+ "indoc",
+ "portable-pty",
+ "thiserror 2.0.21",
+ "vt100",
+]
+
+[[package]]
 name = "semver"
 version = "1.0.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3039,6 +3043,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "test-ports"
+version = "0.5.2"
+dependencies = [
+ "nix 0.31.3",
+]
+
+[[package]]
 name = "thiserror"
 version = "1.0.69"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3310,12 +3321,6 @@ name = "unicode-width"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557"
-
-[[package]]
-name = "unindent"
-version = "0.2.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7264e107f553ccae879d21fbea1d6724ac785e8c3bfc762137959b5802826ef3"
 
 [[package]]
 name = "unsafe-libyaml"

@@ -637,16 +637,16 @@ pub(crate) fn normalize_command(command: &[String]) -> Result<Vec<String>, SpecE
                 return Err(SpecError::EmptyCommand);
             };
             let command = rest.join(" ");
-            #[cfg(unix)]
-            let argv = vec!["sh".to_string(), "-c".to_string(), command];
-            #[cfg(windows)]
-            let argv = vec![
-                "cmd.exe".to_string(),
-                "/S".to_string(),
-                "/C".to_string(),
-                command,
-            ];
-            Ok(argv)
+            let shell: &[&str] = if cfg!(windows) {
+                &["cmd.exe", "/S", "/C"]
+            } else {
+                &["sh", "-c"]
+            };
+            Ok(shell
+                .iter()
+                .map(ToString::to_string)
+                .chain([command])
+                .collect())
         }
         _ => Ok(command.to_vec()),
     }
@@ -739,10 +739,12 @@ mod tests {
             ..ServiceSpec::default()
         };
         spec.normalize()?;
-        #[cfg(unix)]
-        assert_eq!(spec.command, vec!["sh", "-c", "echo hello"]);
-        #[cfg(windows)]
-        assert_eq!(spec.command, vec!["cmd.exe", "/S", "/C", "echo hello"]);
+        let expected = if cfg!(windows) {
+            vec!["cmd.exe", "/S", "/C", "echo hello"]
+        } else {
+            vec!["sh", "-c", "echo hello"]
+        };
+        assert_eq!(spec.command, expected);
         Ok(())
     }
 

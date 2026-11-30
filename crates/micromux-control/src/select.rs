@@ -729,7 +729,12 @@ mod tests {
         working_dir: &Path,
         config_path: &CanonicalConfigPath,
     ) -> eyre::Result<Running> {
-        let yaml = "version: 1\nservices:\n  svc:\n    command: [\"sh\", \"-c\", \"sleep 60\"]\n";
+        let yaml = indoc::indoc! {"
+            version: 1
+            services:
+              svc:
+                command: [\"sh\", \"-c\", \"sleep 60\"]
+        "};
         let mut diagnostics = Vec::new();
         let config = micromux::from_str(yaml, working_dir, 0usize, None, &mut diagnostics)
             .map_err(|error| eyre::eyre!("parse: {error}"))?;
@@ -770,7 +775,10 @@ mod tests {
         std::fs::create_dir_all(&project)?;
         std::fs::write(
             root.path().join("micromux.yaml"),
-            "version: 1\nservices: {}\n",
+            indoc::indoc! {r"
+                version: 1
+                services: {}
+            "},
         )?;
 
         let found = find_config_upward_with_home(&project, Some(&home)).await;
@@ -787,7 +795,13 @@ mod tests {
         let project = root.path().join("tmp/project");
         std::fs::create_dir_all(&project)?;
         let config = root.path().join("micromux.yaml");
-        std::fs::write(&config, "version: 1\nservices: {}\n")?;
+        std::fs::write(
+            &config,
+            indoc::indoc! {r"
+            version: 1
+            services: {}
+        "},
+        )?;
 
         let found = find_config_upward_with_home(&project, Some(Path::new("/home/me"))).await;
 
@@ -864,7 +878,6 @@ mod tests {
 
     /// A `hash:` selector that is not an endpoint hash names no session, so it is never turned
     /// into a socket path, not even one of another live socket in the runtime directory.
-    #[cfg(unix)]
     #[tokio::test]
     async fn a_hash_selector_that_is_not_an_endpoint_hash_probes_nothing() -> eyre::Result<()> {
         let runtime_dir = tempfile::tempdir()?;
@@ -902,7 +915,12 @@ mod tests {
         let config_path = project.path().join("micromux.yaml");
         std::fs::write(
             &config_path,
-            "version: 1\nservices:\n  svc:\n    command: [\"sh\", \"-c\", \"sleep 60\"]\n",
+            indoc::indoc! {"
+                version: 1
+                services:
+                  svc:
+                    command: [\"sh\", \"-c\", \"sleep 60\"]
+            "},
         )?;
         let config_path = CanonicalConfigPath::new(config_path)?;
         let running = boot(runtime_dir.path(), project.path(), &config_path)?;
@@ -942,7 +960,12 @@ mod tests {
         let config_path = project.join("micromux.yaml");
         std::fs::write(
             &config_path,
-            "version: 1\nservices:\n  svc:\n    command: [\"sh\", \"-c\", \"sleep 60\"]\n",
+            indoc::indoc! {"
+                version: 1
+                services:
+                  svc:
+                    command: [\"sh\", \"-c\", \"sleep 60\"]
+            "},
         )?;
         // Mirror production startup: the endpoint is derived from the canonical config path.
         let canonical = CanonicalConfigPath::new(&config_path)?;

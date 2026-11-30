@@ -12,6 +12,17 @@ mod reservations;
 mod routes;
 mod status;
 
+cfg_select! {
+    unix => {
+        mod unix;
+        use unix as platform;
+    }
+    windows => {
+        mod windows;
+        use windows as platform;
+    }
+}
+
 use std::path::{Path, PathBuf};
 
 use indexmap::IndexMap;
@@ -19,9 +30,8 @@ use indexmap::IndexMap;
 use crate::config::{ConfigFile, SessionConfig};
 
 pub use git::{GitContext, GitOverview, PullRequest};
-pub(crate) use registry::{
-    DEFAULT_PORT_RANGE, Lease, PortRequest, create_private_dir, user_state_directory,
-};
+pub(crate) use platform::create_private_dir;
+pub(crate) use registry::{DEFAULT_PORT_RANGE, Lease, PortRequest, user_state_directory};
 pub use registry::{PortRegistry, STATE_DIR_VARIABLE, state_directory_override};
 pub use reservations::{Claim, Owner, ReservationReply, ReservationState, ResourceView};
 pub(crate) use reservations::{Fence, Holder, Request, ReservationError, ResourceStore};
@@ -676,25 +686,13 @@ pub fn allocation_name_problem(name: &str) -> Option<&'static str> {
 pub fn config_path_key(path: &Path) -> String {
     use sha2::{Digest as _, Sha256};
 
-    let digest = Sha256::digest(path_bytes(path).as_ref());
+    let digest = Sha256::digest(platform::path_bytes(path).as_ref());
     let mut out = String::with_capacity(16);
     for byte in digest.iter().take(8) {
         use std::fmt::Write as _;
         let _ = write!(out, "{byte:02x}");
     }
     out
-}
-
-#[cfg(unix)]
-fn path_bytes(path: &Path) -> std::borrow::Cow<'_, [u8]> {
-    use std::os::unix::ffi::OsStrExt as _;
-
-    std::borrow::Cow::Borrowed(path.as_os_str().as_bytes())
-}
-
-#[cfg(not(unix))]
-fn path_bytes(path: &Path) -> std::borrow::Cow<'_, [u8]> {
-    std::borrow::Cow::Owned(path.to_string_lossy().into_owned().into_bytes())
 }
 
 #[cfg(test)]
@@ -737,7 +735,15 @@ mod tests {
     }
 
     fn session_config(yaml: &str) -> color_eyre::eyre::Result<ConfigFile<usize>> {
-        let yaml = format!("version: 1\n{yaml}\nservices:\n  app:\n    command: [\"true\"]\n");
+        let yaml = indoc::formatdoc!(
+            "
+            version: 1
+            {yaml}
+            services:
+              app:
+                command: [\"true\"]
+        "
+        );
         let mut config = crate::config::from_str(
             &yaml,
             Path::new("/projects/one"),
@@ -753,9 +759,9 @@ mod tests {
     fn proxy_override_is_excluded_from_allocations_and_keeps_source_settings() -> eyre::Result<()> {
         let directory = tempfile::tempdir()?;
         let registry = PortRegistry::at(directory.path());
-        let config = session_config(
-            "session: { port_range: { start: 40000, end: 40999 } }\nallocate_ports: [WEB]",
-        )?;
+        let config = session_config(indoc::indoc! {r"
+                session: { port_range: { start: 40000, end: 40999 } }
+                allocate_ports: [WEB]"})?;
         let mut session = Session::establish_with_proxy_port(
             &config,
             &registry,
@@ -786,7 +792,13 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let registry = PortRegistry::at(directory.path());
         let mut config = crate::config::from_str(
-            "version: 1\nservices:\n  app:\n    command: [\"true\"]\n    resource: desk\n",
+            indoc::indoc! {"
+                version: 1
+                services:
+                  app:
+                    command: [\"true\"]
+                    resource: desk
+            "},
             Path::new("/projects/one"),
             0usize,
             None,
@@ -811,9 +823,9 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let registry = PortRegistry::at(directory.path());
         let default = session_config("allocate_ports: [A]")?;
-        let ranged = session_config(
-            "session: { port_range: { start: 40000, end: 40999 } }\nallocate_ports: [A]",
-        )?;
+        let ranged = session_config(indoc::indoc! {r"
+                session: { port_range: { start: 40000, end: 40999 } }
+                allocate_ports: [A]"})?;
 
         drop(Session::establish(&default, &registry)?);
         let preview = Session::preview(&ranged, &registry);
@@ -841,10 +853,9 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let registry = PortRegistry::at(directory.path());
         // WEB prefers the first port of the range, which API would otherwise get.
-        let config = session_config(
-            "session: { port_range: { start: 40000, end: 40999 } }\n\
-             allocate_ports: [API, { name: WEB, prefer: 40000 }]",
-        )?;
+        let config = session_config(indoc::indoc! {r"
+                session: { port_range: { start: 40000, end: 40999 } }
+                allocate_ports: [API, { name: WEB, prefer: 40000 }]"})?;
 
         let preview = Session::preview(&config, &registry);
 

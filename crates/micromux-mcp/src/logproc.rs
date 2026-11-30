@@ -661,7 +661,16 @@ mod tests {
 
     #[test]
     fn keeps_a_snapshot_record_together_and_trims_blank_bottom() {
-        let records = vec![record(7, "row a   \nrow b\t\nrow c     \n\n\n")];
+        let records = vec![record(
+            7,
+            indoc::indoc! {"
+            row a   
+            row b\t
+            row c     
+
+
+        "},
+        )];
         let out = shape(&records, &Shape::default());
         assert_eq!(lines(&out), vec!["row a row b row c"]);
         assert_eq!(out[0].seq, 7);
@@ -669,7 +678,14 @@ mod tests {
 
     #[test]
     fn raw_preserves_snapshot_rows() {
-        let records = vec![record(7, "\x1b[31mrow a\x1b[0m   \nrow b     \n\n")];
+        let records = vec![record(
+            7,
+            indoc::indoc! {"
+            \x1b[31mrow a\x1b[0m   
+            row b     
+
+        "},
+        )];
         let out = shape(
             &records,
             &Shape {
@@ -677,7 +693,12 @@ mod tests {
                 ..Shape::default()
             },
         );
-        assert_eq!(lines(&out), vec!["\x1b[31mrow a\x1b[0m\nrow b"]);
+        assert_eq!(
+            lines(&out),
+            vec![indoc::indoc! {"
+            \x1b[31mrow a\x1b[0m
+            row b"}]
+        );
     }
 
     #[test]
@@ -689,7 +710,17 @@ mod tests {
 
     #[test]
     fn tail_limit_counts_records_not_visual_lines() {
-        let records = vec![record(1, "a\nb\nc\nd"), record(2, "next")];
+        let records = vec![
+            record(
+                1,
+                indoc::indoc! {r"
+            a
+            b
+            c
+            d"},
+            ),
+            record(2, "next"),
+        ];
         let out = shape(
             &records,
             &Shape {
@@ -790,7 +821,9 @@ mod tests {
     fn grep_matches_across_wrapped_record_boundaries() {
         let records = vec![record(
             45,
-            "chat completion request provider=ollama num_messages   \n=2 body_bytes=1465512    ",
+            indoc::indoc! {r"
+                chat completion request provider=ollama num_messages   
+                =2 body_bytes=1465512    "},
         )];
 
         let broad = Regex::new("chat completion request.*body_bytes").unwrap();

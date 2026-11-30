@@ -64,22 +64,6 @@ mod tests {
     use super::shell_join;
     use similar_asserts::assert_eq;
 
-    /// Splits `line` the way `sh` does, by running it and printing each argument NUL-terminated.
-    #[cfg(unix)]
-    fn sh_split(line: &str) -> Vec<String> {
-        let output = std::process::Command::new("sh")
-            .arg("-c")
-            .arg(format!("printf '%s\\0' {line}"))
-            .output()
-            .expect("run sh");
-        assert!(output.status.success(), "sh rejected {line:?}: {output:?}");
-        let stdout = String::from_utf8(output.stdout).expect("utf-8 output");
-        let mut words = stdout.split('\0').map(str::to_string).collect::<Vec<_>>();
-        // `printf` terminates the last argument too, which leaves an empty tail.
-        assert_eq!(words.pop().as_deref(), Some(""));
-        words
-    }
-
     /// Arguments covering every quoting case: shell metacharacters, both quote kinds, `$`,
     /// backslashes, globs, empty and whitespace-only arguments, control characters, and a
     /// multi-line script.
@@ -99,7 +83,9 @@ mod tests {
         "",
         " ",
         "\t",
-        "line one\nline two",
+        indoc::indoc! {r"
+            line one
+            line two"},
         "bell\u{7}",
         "~user",
         "KEY=value",
@@ -165,6 +151,22 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn shell_join_round_trips_through_sh() {
+        /// Splits `line` the way `sh` does, by running it and printing each argument
+        /// NUL-terminated.
+        fn sh_split(line: &str) -> Vec<String> {
+            let output = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(format!("printf '%s\\0' {line}"))
+                .output()
+                .expect("run sh");
+            assert!(output.status.success(), "sh rejected {line:?}: {output:?}");
+            let stdout = String::from_utf8(output.stdout).expect("utf-8 output");
+            let mut words = stdout.split('\0').map(str::to_string).collect::<Vec<_>>();
+            // `printf` terminates the last argument too, which leaves an empty tail.
+            assert_eq!(words.pop().as_deref(), Some(""));
+            words
+        }
+
         // A real POSIX shell splits the joined line back into exactly the original argv.
         let expected = TRICKY.iter().map(ToString::to_string).collect::<Vec<_>>();
         assert_eq!(sh_split(&shell_join(TRICKY)), expected);

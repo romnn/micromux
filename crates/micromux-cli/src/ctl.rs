@@ -507,12 +507,14 @@ fn diagnostic_context(
     config_path: &Path,
     working_dir: &Path,
 ) -> String {
-    format!(
-        "executable: {} (version {}, protocol {})\n\
-         cwd: {}\n\
-         config_path: {}\n\
-         XDG_RUNTIME_DIR: {}\n\
-         runtime_dirs:\n  {}",
+    indoc::formatdoc!(
+        r"
+            executable: {} (version {}, protocol {})
+            cwd: {}
+            config_path: {}
+            XDG_RUNTIME_DIR: {}
+            runtime_dirs:
+              {}",
         current_exe_label(),
         env!("CARGO_PKG_VERSION"),
         micromux_control::PROTOCOL_VERSION,
@@ -551,10 +553,12 @@ fn no_session_message(
             .collect::<Vec<_>>()
             .join("\n  ")
     };
-    format!(
-        "{summary}\n\
-         {}\n\
-         socket_probes:\n  {}",
+    indoc::formatdoc!(
+        r"
+            {summary}
+            {}
+            socket_probes:
+              {}",
         diagnostic_context(dir_statuses, config_path, working_dir),
         probe_lines,
     )
@@ -571,10 +575,12 @@ fn ambiguous_session_message(
         .map(|(endpoint, info)| format_session(endpoint, info))
         .collect::<Vec<_>>()
         .join("\n  ");
-    format!(
-        "multiple micromux sessions answer for {}; refusing to choose one\n\
-         {}\n\
-         matching_sessions:\n  {}",
+    indoc::formatdoc!(
+        r"
+            multiple micromux sessions answer for {}; refusing to choose one
+            {}
+            matching_sessions:
+              {}",
         config_path.display(),
         diagnostic_context(dir_statuses, config_path, working_dir),
         session_lines,

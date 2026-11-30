@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 
-use super::{SessionError, config_path_key};
+use super::{SessionError, config_path_key, create_private_dir, platform};
 
 /// Ports handed out to sessions that configure no `session.port_range`.
 ///
@@ -497,18 +497,10 @@ fn port_is_free(port: u16) -> bool {
 /// Whether binding failed because the host has no usable IPv6, rather than because the port is
 /// taken.
 fn ipv6_unavailable(err: &std::io::Error) -> bool {
-    #[cfg(unix)]
-    let unsupported = [
-        nix::errno::Errno::EAFNOSUPPORT as i32,
-        nix::errno::Errno::EPROTONOSUPPORT as i32,
-    ];
-    // WSAEAFNOSUPPORT and WSAEPROTONOSUPPORT
-    #[cfg(not(unix))]
-    let unsupported = [10047, 10043];
     err.kind() == std::io::ErrorKind::AddrNotAvailable
         || err
             .raw_os_error()
-            .is_some_and(|code| unsupported.contains(&code))
+            .is_some_and(|code| platform::IPV6_UNSUPPORTED_ERRORS.contains(&code))
 }
 
 /// The held registry lock, which records the holder's pid in the lock file while held.
@@ -646,9 +638,7 @@ fn write_record(directory: &Path, path: &Path, record: &Record) -> std::io::Resu
     temporary.write_all(&bytes)?;
     temporary.as_file().sync_all()?;
     temporary.persist(path).map_err(|err| err.error)?;
-    #[cfg(unix)]
-    File::open(directory)?.sync_all()?;
-    Ok(())
+    platform::sync_directory(directory)
 }
 
 /// The current user's registry directory.
@@ -673,13 +663,7 @@ pub fn state_directory_override() -> Option<PathBuf> {
 /// It is named after the user, like the coordination directory, so test runs of different
 /// users on one host do not share it.
 fn test_state_directory() -> Option<PathBuf> {
-    cfg!(test).then(|| {
-        #[cfg(unix)]
-        let name = format!("micromux-test-state-{}", nix::unistd::Uid::current());
-        #[cfg(not(unix))]
-        let name = "micromux-test-state".to_string();
-        std::env::temp_dir().join(name)
-    })
+    cfg!(test).then(|| std::env::temp_dir().join(platform::test_state_directory_name()))
 }
 
 fn resolve_override(value: Option<std::ffi::OsString>) -> Option<PathBuf> {
@@ -694,41 +678,7 @@ fn resolve_override(value: Option<std::ffi::OsString>) -> Option<PathBuf> {
 /// rather than `$HOME` or `$XDG_STATE_HOME`, so sessions started from differently configured
 /// shells, agents, or services still share one registry and find each other's cleanup locks.
 pub(crate) fn user_state_directory() -> Option<PathBuf> {
-    state_directory_override().or_else(default_state_directory)
-}
-
-#[cfg(unix)]
-fn default_state_directory() -> Option<PathBuf> {
-    let user = nix::unistd::User::from_uid(nix::unistd::Uid::current())
-        .ok()
-        .flatten()?;
-    Some(if cfg!(target_os = "macos") {
-        user.dir
-            .join("Library/Application Support/com.romnn.micromux")
-    } else {
-        user.dir.join(".local/state/micromux")
-    })
-}
-
-#[cfg(not(unix))]
-fn default_state_directory() -> Option<PathBuf> {
-    crate::project_dir().map(|directories| directories.data_local_dir().to_path_buf())
-}
-
-/// Creates `directory` and its missing parents, readable by the current user only.
-#[cfg(unix)]
-pub(crate) fn create_private_dir(directory: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::DirBuilderExt as _;
-
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(directory)
-}
-
-#[cfg(not(unix))]
-pub(crate) fn create_private_dir(directory: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(directory)
+    state_directory_override().or_else(platform::default_state_directory)
 }
 
 #[cfg(test)]

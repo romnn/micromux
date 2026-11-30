@@ -38,12 +38,9 @@ pub struct UserConfig {
 /// Returns `None` when there is no home directory to put it in.
 #[must_use]
 pub fn user_config_path() -> Option<PathBuf> {
-    #[cfg(windows)]
-    {
+    if cfg!(windows) {
         crate::project_dir().map(|directories| directories.config_dir().join(USER_CONFIG_FILE_NAME))
-    }
-    #[cfg(not(windows))]
-    {
+    } else {
         xdg_user_config_path(
             std::env::var_os("XDG_CONFIG_HOME"),
             directories::BaseDirs::new().map(|dirs| dirs.home_dir().to_path_buf()),
@@ -53,7 +50,6 @@ pub fn user_config_path() -> Option<PathBuf> {
 
 /// The user config's path under `xdg_config_home`, or under `home`'s `.config` when that is
 /// unset, empty or relative, as the XDG base directory specification says.
-#[cfg(not(windows))]
 fn xdg_user_config_path(
     xdg_config_home: Option<std::ffi::OsString>,
     home: Option<PathBuf>,
@@ -176,7 +172,11 @@ mod tests {
     fn reads_the_mouse_settings() -> eyre::Result<()> {
         let mut diagnostics = Vec::new();
         let config = parse_user_config(
-            "ui:\n  mouse: false\n  copy_on_select: true\n",
+            indoc::indoc! {r"
+                ui:
+                  mouse: false
+                  copy_on_select: true
+            "},
             0usize,
             &mut diagnostics,
         )?;
@@ -271,9 +271,28 @@ mod tests {
     #[test]
     fn a_mouse_setting_that_is_not_a_bool_is_an_error() {
         let mut diagnostics = Vec::new();
-        assert!(parse_user_config("ui:\n  mouse: sometimes\n", 0usize, &mut diagnostics).is_err());
         assert!(
-            parse_user_config("ui:\n  mouse:\n    scroll: 1\n", 0usize, &mut diagnostics).is_err()
+            parse_user_config(
+                indoc::indoc! {r"
+                    ui:
+                      mouse: sometimes
+                "},
+                0usize,
+                &mut diagnostics
+            )
+            .is_err()
+        );
+        assert!(
+            parse_user_config(
+                indoc::indoc! {r"
+                    ui:
+                      mouse:
+                        scroll: 1
+                "},
+                0usize,
+                &mut diagnostics
+            )
+            .is_err()
         );
         assert!(parse_user_config("- ui\n", 0usize, &mut diagnostics).is_err());
     }

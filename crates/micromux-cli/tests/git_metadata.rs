@@ -53,7 +53,14 @@ fn fake_commands(directory: &Path) -> eyre::Result<()> {
 
 fn setting(enabled: Option<bool>) -> String {
     enabled
-        .map(|enabled| format!("git:\n  metadata: {enabled}\n"))
+        .map(|enabled| {
+            indoc::formatdoc!(
+                r"
+            git:
+              metadata: {enabled}
+        "
+            )
+        })
         .unwrap_or_default()
 }
 
@@ -97,7 +104,13 @@ async fn project_metadata_policy_overrides_the_user_default() -> eyre::Result<()
             std::fs::write(path.join("user/micromux/config.yaml"), setting(user))?;
             std::fs::write(
                 path.join("micromux.yaml"),
-                format!("version: 1\n{}services: {{}}\n", setting(project)),
+                indoc::formatdoc!(
+                    r"
+                    version: 1
+                    {}services: {{}}
+                ",
+                    setting(project)
+                ),
             )?;
             let child = common::micromux(path)
                 .arg("serve")

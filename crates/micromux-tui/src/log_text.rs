@@ -496,7 +496,12 @@ fn tagged_lines(record: TaggedRecord<'_>) -> (RecordKey, Vec<Line<'static>>) {
 /// The style it leaves set is read from a probe character on a line of its own after it, which
 /// also catches escape sequences that change the style without printing anything.
 pub(crate) fn parse_carried(text: &str, carry: Style) -> (Vec<Line<'static>>, Style) {
-    let mut lines = parse_ansi(&format!("{text}\n{CARRY_PROBE}")).lines;
+    let mut lines = parse_ansi(&indoc::formatdoc!(
+        r"
+        {text}
+        {CARRY_PROBE}"
+    ))
+    .lines;
     // The probe's line is the last, drawn in the style the text left set.
     let probe = lines
         .pop()
@@ -562,7 +567,9 @@ mod tests {
             "still bold red",
             "\x1b[22mred\x1b[0m",
             "plain\x1b[44m",
-            "on blue\nsecond row\x1b[0m",
+            indoc::indoc! {"
+                on blue
+                second row\x1b[0m"},
             "",
             "end",
         ];

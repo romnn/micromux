@@ -26,6 +26,7 @@ workspace = true
 [dependencies]
 itertools.workspace = true
 indexmap.workspace = true
+indoc.workspace = true
 parking_lot.workspace = true
 thiserror.workspace = true
 
@@ -63,6 +64,5 @@ nix = { workspace = true, features = ["signal", "term"] }
 [dev-dependencies]
 color-eyre.workspace = true
 codespan-reporting.workspace = true
-indoc.workspace = true
 similar-asserts.workspace = true
 tempfile.workspace = true

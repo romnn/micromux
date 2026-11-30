@@ -356,7 +356,9 @@ mod tests {
 
     #[test]
     fn multiline_non_json_output_stays_raw() {
-        let line = "Error:\n   0: failed";
+        let line = indoc::indoc! {r"
+            Error:
+               0: failed"};
 
         assert_eq!(format_line(line, true), line);
     }

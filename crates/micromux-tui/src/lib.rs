@@ -1729,7 +1729,10 @@ mod tests {
     async fn only_plain_q_quits_in_command_mode() -> eyre::Result<()> {
         let mut diagnostics = Vec::new();
         let parsed = micromux::from_str(
-            "version: 1\nservices: {}\n",
+            indoc::indoc! {r"
+                version: 1
+                services: {}
+            "},
             Path::new("."),
             0usize,
             None,
@@ -1776,7 +1779,12 @@ mod tests {
     async fn ctrl_c_only_says_that_q_quits() -> eyre::Result<()> {
         let mut diagnostics = Vec::new();
         let parsed = micromux::from_str(
-            "version: 1\nservices:\n  svc:\n    command: [\"sleep\", \"30\"]\n",
+            indoc::indoc! {"
+                version: 1
+                services:
+                  svc:
+                    command: [\"sleep\", \"30\"]
+            "},
             Path::new("."),
             0usize,
             None,
@@ -2280,7 +2288,13 @@ mod tests {
                 .lines()
                 .enumerate()
                 .find(|(_, row)| row.contains("┌Logs"))
-                .ok_or_else(|| eyre::eyre!("no Logs title:\n{screen}"))?;
+                .ok_or_else(|| {
+                    eyre::eyre!(indoc::formatdoc!(
+                        r"
+                            no Logs title:
+                            {screen}"
+                    ))
+                })?;
             let column = |needle: &str| -> eyre::Result<u16> {
                 let byte = row
                     .find(needle)
@@ -2422,7 +2436,11 @@ mod tests {
                     return Ok(Position::new(u16::try_from(x)?, u16::try_from(y)?));
                 }
             }
-            eyre::bail!("{needle} is not on screen:\n{screen}")
+            eyre::bail!(indoc::formatdoc!(
+                r"
+                    {needle} is not on screen:
+                    {screen}"
+            ))
         }
 
         fn send(app: &mut App, kind: MouseEventKind, at: Position) {
@@ -2593,7 +2611,12 @@ mod tests {
                     .lines()
                     .nth(usize::from(api.y))
                     .is_some_and(|row| row.contains(API_URL)),
-                "the help popup covers the URL:\n{popup}"
+                "{}",
+                indoc::formatdoc!(
+                    r"
+                        the help popup covers the URL:
+                        {popup}"
+                )
             );
             let word = find_on(&popup, "Follow tail")?;
             let end = Position::new(word.x + 5, word.y);
@@ -2664,7 +2687,16 @@ mod tests {
                         .skip(usize::from(link.area.x))
                         .take(usize::from(link.area.width))
                         .collect::<String>();
-                    assert_eq!(shown, link.url, "{height} rows:\n{screen}");
+                    assert_eq!(
+                        shown,
+                        link.url,
+                        "{}",
+                        indoc::formatdoc!(
+                            r"
+                                {height} rows:
+                                {screen}"
+                        )
+                    );
                 }
             }
             screen_text(app, 200, chrome.header + chrome.footer);
@@ -2947,7 +2979,15 @@ mod tests {
                     .find(|&width| !footer(app, width).contains("copied the URL"))
                     .ok_or_else(|| eyre::eyre!("every footer has room for the notice"))?;
                 let shown = footer(app, full);
-                assert!(shown.contains("URL copied"), "{full} columns:\n{shown}");
+                assert!(
+                    shown.contains("URL copied"),
+                    "{}",
+                    indoc::formatdoc!(
+                        r"
+                            {full} columns:
+                            {shown}"
+                    )
+                );
                 assert!(!shown.contains("y Copied"), "{shown}");
                 let after = (60..=200)
                     .map(|width| app.chrome_rows(width))
@@ -3226,7 +3266,10 @@ mod tests {
     async fn terminal_eof_is_visible_without_stopping_the_session() -> eyre::Result<()> {
         let mut diagnostics = Vec::new();
         let parsed = micromux::from_str(
-            "version: 1\nservices: {}\n",
+            indoc::indoc! {r"
+                version: 1
+                services: {}
+            "},
             Path::new("."),
             0usize,
             None,
@@ -3463,7 +3506,12 @@ mod tests {
     #[tokio::test]
     async fn pty_input_waits_in_the_global_budget_when_the_scheduler_queue_is_full()
     -> eyre::Result<()> {
-        let yaml = "version: 1\nservices:\n  svc:\n    command: [\"true\"]\n";
+        let yaml = indoc::indoc! {"
+            version: 1
+            services:
+              svc:
+                command: [\"true\"]
+        "};
         let mut diagnostics: Vec<Diagnostic<usize>> = Vec::new();
         let parsed = micromux::from_str(yaml, Path::new("."), 0, None, &mut diagnostics)
             .map_err(|err| eyre::eyre!(err.to_string()))?;
@@ -3503,7 +3551,12 @@ mod tests {
     #[tokio::test]
     async fn bracketed_paste_is_inert_in_command_mode_and_atomic_in_input_mode() -> eyre::Result<()>
     {
-        let yaml = "version: 1\nservices:\n  svc:\n    command: [\"true\"]\n";
+        let yaml = indoc::indoc! {"
+            version: 1
+            services:
+              svc:
+                command: [\"true\"]
+        "};
         let mut diagnostics: Vec<Diagnostic<usize>> = Vec::new();
         let parsed = micromux::from_str(yaml, Path::new("."), 0, None, &mut diagnostics)
             .map_err(|err| eyre::eyre!(err.to_string()))?;
@@ -3537,7 +3590,12 @@ mod tests {
 
     #[tokio::test]
     async fn bracketed_paste_stays_atomic_when_the_scheduler_queue_is_full() -> eyre::Result<()> {
-        let yaml = "version: 1\nservices:\n  svc:\n    command: [\"true\"]\n";
+        let yaml = indoc::indoc! {"
+            version: 1
+            services:
+              svc:
+                command: [\"true\"]
+        "};
         let mut diagnostics: Vec<Diagnostic<usize>> = Vec::new();
         let parsed = micromux::from_str(yaml, Path::new("."), 0, None, &mut diagnostics)
             .map_err(|err| eyre::eyre!(err.to_string()))?;
@@ -3580,8 +3638,13 @@ mod tests {
     /// A refused lifecycle command of the local TUI shows its message in the header.
     #[tokio::test]
     async fn a_refused_local_command_shows_why_in_the_header() -> eyre::Result<()> {
-        let yaml = "version: 1\nservices:\n  svc:\n    command: [\"sh\", \"-c\", \"sleep 60\"]\n    \
-                    disabled: true\n";
+        let yaml = indoc::indoc! {"
+            version: 1
+            services:
+              svc:
+                command: [\"sh\", \"-c\", \"sleep 60\"]
+                disabled: true
+        "};
         let mut diagnostics = Vec::new();
         let parsed = micromux::from_str(yaml, Path::new("."), 0usize, None, &mut diagnostics)?;
         let cache = tempfile::tempdir()?;
@@ -3627,7 +3690,12 @@ mod tests {
 
     #[tokio::test]
     async fn oversized_paste_is_discarded_with_an_operator_notice() -> eyre::Result<()> {
-        let yaml = "version: 1\nservices:\n  svc:\n    command: [\"true\"]\n";
+        let yaml = indoc::indoc! {"
+            version: 1
+            services:
+              svc:
+                command: [\"true\"]
+        "};
         let mut diagnostics = Vec::new();
         let parsed = micromux::from_str(yaml, Path::new("."), 0usize, None, &mut diagnostics)?;
         let cache = tempfile::tempdir()?;
@@ -3759,7 +3827,12 @@ mod tests {
 
     #[tokio::test]
     async fn session_warning_outranks_terminal_notices() -> eyre::Result<()> {
-        let yaml = "version: 1\nservices:\n  svc:\n    command: [\"true\"]\n";
+        let yaml = indoc::indoc! {"
+            version: 1
+            services:
+              svc:
+                command: [\"true\"]
+        "};
         let mut diagnostics = Vec::new();
         let parsed = micromux::from_str(yaml, Path::new("."), 0usize, None, &mut diagnostics)?;
         let cache = tempfile::tempdir()?;
@@ -3796,7 +3869,12 @@ mod tests {
     /// for it at 120 columns, whatever the holder's name.
     #[tokio::test]
     async fn a_resource_refusal_fits_the_header() -> eyre::Result<()> {
-        let yaml = "version: 1\nservices:\n  svc:\n    command: [\"true\"]\n";
+        let yaml = indoc::indoc! {"
+            version: 1
+            services:
+              svc:
+                command: [\"true\"]
+        "};
         let mut diagnostics = Vec::new();
         let parsed = micromux::from_str(yaml, Path::new("."), 0usize, None, &mut diagnostics)?;
         let cache = tempfile::tempdir()?;
@@ -4031,7 +4109,10 @@ mod tests {
     async fn the_local_tui_reasserts_its_size_in_pty_input_mode() -> eyre::Result<()> {
         let mut diagnostics = Vec::new();
         let parsed = micromux::from_str(
-            "version: 1\nservices: {}\n",
+            indoc::indoc! {r"
+                version: 1
+                services: {}
+            "},
             Path::new("."),
             0usize,
             None,
@@ -4168,7 +4249,14 @@ mod tests {
                     let byte = text.find("frozen")?;
                     Some((y, text[..byte].chars().count()))
                 })
-                .ok_or_else(|| eyre::eyre!("log line not rendered:\n{}", rows.join("\n")))?;
+                .ok_or_else(|| {
+                    eyre::eyre!(indoc::formatdoc!(
+                        r"
+                            log line not rendered:
+                            {}",
+                        rows.join("\n")
+                    ))
+                })?;
             let x = u16::try_from(offset)?;
             buffer
                 .cell((x, y))

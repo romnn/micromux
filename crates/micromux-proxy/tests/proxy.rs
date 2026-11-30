@@ -13,9 +13,6 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_util::sync::CancellationToken;
 
-#[path = "../src/test_ports.rs"]
-mod test_ports;
-
 /// A proxy running in this process on an ephemeral port.
 struct Proxy {
     paths: ProxyPaths,

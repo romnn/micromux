@@ -16,20 +16,21 @@ mod common;
 /// A session that uses every piece of per-user state: an allocated port in the registry, a
 /// cleanup, and a route through the shared proxy.
 fn config(proxy_port: u16) -> String {
-    format!(
-        r#"version: 1
-allocate_ports: [ISOLATED_PORT]
-proxy:
-  port: {proxy_port}
-routes:
-  - host: app
-    port: ${{ISOLATED_PORT}}
-services:
-  svc:
-    command: ["sh", "-c", "exec sleep 300"]
-    cleanup:
-      command: ["sh", "-c", "echo cleaned"]
-"#
+    indoc::formatdoc!(
+        r#"
+            version: 1
+            allocate_ports: [ISOLATED_PORT]
+            proxy:
+              port: {proxy_port}
+            routes:
+              - host: app
+                port: ${{ISOLATED_PORT}}
+            services:
+              svc:
+                command: ["sh", "-c", "exec sleep 300"]
+                cleanup:
+                  command: ["sh", "-c", "echo cleaned"]
+        "#
     )
 }
 
@@ -158,7 +159,11 @@ impl ProxyPortSource {
         if matches!(self, ProxyPortSource::Fallback) {
             yaml = yaml.replace(
                 &format!("port: {configured_port}"),
-                &format!("port: {configured_port}\n  fallback_port: {proxy_port}"),
+                &indoc::formatdoc!(
+                    r"
+                    port: {configured_port}
+                      fallback_port: {proxy_port}"
+                ),
             );
         }
 
@@ -345,7 +350,10 @@ fn a_relative_state_directory_is_refused() -> eyre::Result<()> {
     let project = tempfile::tempdir()?;
     std::fs::write(
         project.path().join("micromux.yaml"),
-        "version: 1\nservices: {}\n",
+        indoc::indoc! {r"
+            version: 1
+            services: {}
+        "},
     )?;
 
     let output = common::micromux(project.path())
