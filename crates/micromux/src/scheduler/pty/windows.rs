@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use tokio::sync::oneshot;
 
-use super::{Error, LogReaderHandle, PtyWriter};
+use super::{ChildEvent, Error, LogReaderHandle, PtyWriter};
 use crate::scheduler::{RunId, ServiceID};
 
 /// A cloneable, idempotent cancellation signal for PTY workers.
@@ -119,13 +119,44 @@ impl Registrations {
     }
 }
 
+/// The slave side of a run's PTY, which portable-pty spawns on.
+///
+/// It is one of the two owners of the pseudoconsole, which closes once both are gone.
+pub(super) struct PtySlave(Box<dyn portable_pty::SlavePty + Send>);
+
+impl PtySlave {
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "the Unix slave needs the device path, which can be missing; one constructor \
+                  keeps the caller portable"
+    )]
+    pub(super) fn new(
+        device: Box<dyn portable_pty::SlavePty + Send>,
+        _master: &(dyn portable_pty::MasterPty + Send),
+    ) -> Result<Self, Error> {
+        Ok(Self(device))
+    }
+}
+
+/// Closes the PTY's master on a thread of its own, since closing a pseudoconsole can block on
+/// older Windows until its output was read, which the run's reader keeps doing meanwhile.
+pub(super) fn close_master(master: Box<dyn portable_pty::MasterPty + Send>) {
+    // A thread that cannot start drops its closure, which closes the master here instead.
+    let spawned = std::thread::Builder::new()
+        .name("micromux-pty-close".to_string())
+        .spawn(move || drop(master));
+    if let Err(err) = spawned {
+        tracing::warn!(
+            ?err,
+            "cannot close the pty on a thread of its own; closed it here"
+        );
+    }
+}
+
 /// Starts the launch's program on the PTY through portable-pty, and takes it over at once.
 ///
 /// No launch is contained on Windows, so the launch's lifecycle channel is always `None`.
-pub(super) fn spawn_child(
-    pair: &portable_pty::PtyPair,
-    spawn: super::Spawn<'_>,
-) -> Result<RunChild, Error> {
+pub(super) fn spawn_child(slave: &PtySlave, spawn: super::Spawn<'_>) -> Result<RunChild, Error> {
     let super::Spawn {
         program,
         args,
@@ -148,8 +179,8 @@ pub(super) fn spawn_child(
     // The waiter exists before the child, so handing the child over cannot fail for want of a
     // thread.
     let waiter = Waiter::start().map_err(|err| Error::operation("failed to spawn in pty", err))?;
-    let child = pair
-        .slave
+    let PtySlave(slave) = slave;
+    let child = slave
         .spawn_command(cmd)
         .map_err(|err| Error::operation("failed to spawn in pty", err))?;
     tracing::debug!(
@@ -241,16 +272,16 @@ impl RunChild {
         None
     }
 
-    /// Waits for the child to exit, and returns its exit code.
+    /// Waits for the child to exit, and returns its exit code; no launch here reports.
     ///
-    /// It is cancel safe, and once it returned it never returns again.
-    pub(super) async fn wait(&mut self) -> i32 {
+    /// It is cancel safe, and once the child exited it never returns again.
+    pub(super) async fn next(&mut self, _report: bool) -> ChildEvent {
         let Some(exit) = &mut self.exit else {
             return std::future::pending().await;
         };
         let status = exit.await;
         self.exit = None;
-        match status {
+        ChildEvent::Exited(match status {
             Ok(Ok(status)) => i32::try_from(status.exit_code()).unwrap_or(i32::MAX),
             Ok(Err(err)) => {
                 tracing::error!(?err, pid = self.pid, "failed to wait for process");
@@ -260,7 +291,17 @@ impl RunChild {
                 tracing::error!(?err, pid = self.pid, "process waiter ended early");
                 -1
             }
-        }
+        })
+    }
+
+    /// No launch here has a report to read.
+    #[expect(
+        clippy::unused_self,
+        reason = "the Unix child of a contained run reads its shim's report; one signature keeps \
+                  the caller portable"
+    )]
+    pub(super) fn report_after_exit(&mut self) -> Option<io::Result<()>> {
+        None
     }
 
     /// Terminates the process at once, since Windows has no graceful stop signal, and returns no

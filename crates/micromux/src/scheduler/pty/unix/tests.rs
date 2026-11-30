@@ -62,12 +62,14 @@ fn test_pty_handles(
     writer: Box<dyn Write + Send>,
     size: Arc<AtomicU32>,
     log_reader: &LogReaderHandle,
-) -> Result<(PtyHandles, PtyShutdown), Error> {
-    let (events_tx, _events_rx) = mpsc::channel(1);
+) -> Result<(PtyHandles, Terminal), Error> {
+    let (events_tx, _events_rx) = mpsc::unbounded_channel();
     PtyHandles::new(
-        "svc".to_string(),
-        RunId::new(1),
-        events_tx,
+        InputDrops {
+            service_id: "svc".to_string(),
+            run_id: RunId::new(1),
+            events_tx,
+        },
         master,
         writer,
         size,
@@ -490,56 +492,6 @@ async fn kill_verification_reaps_surviving_descendants() -> eyre::Result<()> {
     Ok(())
 }
 
-#[tokio::test]
-async fn saturated_event_channel_does_not_delay_or_drop_termination_signal() -> eyre::Result<()> {
-    use std::os::unix::process::CommandExt as _;
-
-    let registrations = Registrations::new()?;
-    let child = std::process::Command::new("sleep")
-        .arg("30")
-        .process_group(0)
-        .spawn()?;
-    let mut child = RunChild::new(child, registrations, None, None, &"svc".to_string());
-    let (events_tx, mut events_rx) = mpsc::channel(1);
-    events_tx
-        .send(ProcessEvent::Killed {
-            service_id: "occupied".to_string(),
-            run_id: RunId::new(1),
-        })
-        .await?;
-
-    let mut started = request_termination(
-        &mut child,
-        &events_tx,
-        &"svc".to_string(),
-        RunId::new(7),
-        Duration::from_secs(1),
-        crate::spec::StopSignal::default(),
-    )
-    .await;
-    // The stop signal landed though the event waited for room.
-    let exit_code = tokio::time::timeout(Duration::from_secs(5), child.wait()).await?;
-
-    assert!(started.kill_deadline.is_some());
-    assert_eq!(exit_code, 1);
-    assert!(started.pending_notification.is_some());
-    assert_matches!(
-        events_rx.recv().await,
-        Some(ProcessEvent::Killed { service_id, .. }) if service_id == "occupied"
-    );
-    if let Some(notification) = started.pending_notification.take() {
-        notification.await?;
-    }
-    assert_matches!(
-        events_rx.recv().await,
-        Some(ProcessEvent::Killed {
-            service_id,
-            run_id,
-        }) if service_id == "svc" && run_id == RunId::new(7)
-    );
-    Ok(())
-}
-
 #[test]
 fn bounded_log_split_preserves_utf8_characters() {
     let line = format!("x{}tail", "é".repeat(PTY_LOG_LINE_MAX_BYTES / 2 + 1));
@@ -601,9 +553,7 @@ fn dropping_the_pty_writer_types_nothing_into_the_terminal() -> eyre::Result<()>
 fn paste_occupies_one_atomic_writer_queue_entry() -> eyre::Result<()> {
     let (write_queue, queued) = std_mpsc::sync_channel(1);
     let handles = PtyHandles {
-        master: Arc::new(Mutex::new(None)),
         write_queue: Arc::new(Mutex::new(Some(write_queue))),
-        size: Arc::new(AtomicU32::new(0)),
     };
     let paste = vec![b'x'; MAX_PTY_INPUT_BATCH_BYTES + 17];
     let budget = InputBudget::shared_with_limit(MAX_PTY_PASTE_BYTES);
@@ -634,15 +584,11 @@ fn input_byte_budget_is_shared_across_service_queues() -> eyre::Result<()> {
     let input_budget = InputBudget::shared_with_limit(2 * MAX_PTY_PASTE_BYTES);
     let (first_queue, first_queued) = std_mpsc::sync_channel(2);
     let first = PtyHandles {
-        master: Arc::new(Mutex::new(None)),
         write_queue: Arc::new(Mutex::new(Some(first_queue))),
-        size: Arc::new(AtomicU32::new(0)),
     };
     let (second_queue, second_queued) = std_mpsc::sync_channel(2);
     let second = PtyHandles {
-        master: Arc::new(Mutex::new(None)),
         write_queue: Arc::new(Mutex::new(Some(second_queue))),
-        size: Arc::new(AtomicU32::new(0)),
     };
     let paste = vec![b'x'; MAX_PTY_PASTE_BYTES];
 
@@ -696,7 +642,7 @@ fn pty_input_write_times_out_when_the_slave_queue_is_full() -> eyre::Result<()> 
     let poll_write = configure_nonblocking_pty(pair.master.as_ref())?;
     let (cancel_read, cancellation) = PtyCancellation::pipe()?;
     let writer = open_pty_writer(pair.master.as_ref())?;
-    let (events_tx, _events_rx) = mpsc::channel(1);
+    let (events_tx, _events_rx) = mpsc::unbounded_channel();
     let mut writer = PtyWriter {
         service_id: "svc".to_string(),
         run_id: RunId::new(1),
@@ -766,11 +712,13 @@ fn active_pty_input_retains_its_global_budget_without_blocking_enqueue() -> eyre
         would_block: Some(would_block_tx),
     };
     let log_reader = LogReaderHandle::test_dummy();
-    let (events_tx, mut events_rx) = mpsc::channel(1);
-    let (handles, shutdown) = PtyHandles::new(
-        "svc".to_string(),
-        RunId::new(7),
-        events_tx,
+    let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+    let (handles, mut terminal) = PtyHandles::new(
+        InputDrops {
+            service_id: "svc".to_string(),
+            run_id: RunId::new(7),
+            events_tx,
+        },
         pair.master,
         Box::new(writer),
         Arc::new(AtomicU32::new(0)),
@@ -825,7 +773,7 @@ fn active_pty_input_retains_its_global_budget_without_blocking_enqueue() -> eyre
         } if service_id == "svc" && run_id == RunId::new(7)
     );
 
-    shutdown.close();
+    terminal.hang_up();
     let _ = child.kill();
     let _ = child.wait();
     let latest_enqueue = PTY_INPUT_WRITE_TIMEOUT.saturating_sub(Duration::from_millis(100));
@@ -860,7 +808,7 @@ fn pty_input_write_retries_backpressure_for_an_active_raw_reader() -> eyre::Resu
         .map_err(|err| eyre::eyre!("failed to spawn raw-mode reader: {err}"))?;
     let writer = open_pty_writer(pair.master.as_ref())?;
     let log_reader = LogReaderHandle::test_dummy();
-    let (handles, shutdown) = test_pty_handles(
+    let (handles, terminal) = test_pty_handles(
         pair.master,
         writer,
         Arc::new(AtomicU32::new(0)),
@@ -903,7 +851,7 @@ fn pty_input_write_retries_backpressure_for_an_active_raw_reader() -> eyre::Resu
         let _ = child.kill();
     }
     let wait_result = child.wait();
-    shutdown.close();
+    drop(terminal);
     transfer_result?;
     let status = wait_result?;
     if !status.success() {
@@ -922,7 +870,7 @@ fn pty_input_timeout_measures_stalls_instead_of_total_transfer_time() -> eyre::R
     pipe.write.set_non_blocking(true)?;
     let poll_write = pipe.write.try_clone()?;
     let (cancel_read, cancellation) = PtyCancellation::pipe()?;
-    let (events_tx, _events_rx) = mpsc::channel(1);
+    let (events_tx, _events_rx) = mpsc::unbounded_channel();
     let mut writer = PtyWriter {
         service_id: "svc".to_string(),
         run_id: RunId::new(1),
@@ -966,75 +914,6 @@ fn pty_input_timeout_measures_stalls_instead_of_total_transfer_time() -> eyre::R
 }
 
 #[test]
-fn input_drop_notification_cannot_pin_the_pty_writer() -> eyre::Result<()> {
-    struct FailingWriter;
-
-    impl Write for FailingWriter {
-        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
-            Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "injected PTY write failure",
-            ))
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
-    let (events_tx, mut events_rx) = mpsc::channel(1);
-    events_tx.try_send(ProcessEvent::Killed {
-        service_id: "occupied".to_string(),
-        run_id: RunId::new(1),
-    })?;
-    let poll_pipe = Pipe::new()?;
-    let (cancel_read, cancellation) = PtyCancellation::pipe()?;
-    let writer = PtyWriter {
-        service_id: "svc".to_string(),
-        run_id: RunId::new(7),
-        events_tx,
-        cancellation,
-        endpoint: WriterEndpoint {
-            writer: Box::new(FailingWriter),
-            poll_write: poll_pipe.write,
-            cancel_read,
-            poller: PtyPoller::new()?,
-        },
-    };
-    let (write_tx, write_rx) = std_mpsc::sync_channel(1);
-    let budget = InputBudget::shared_with_limit(1);
-    let input =
-        PreparedPtyInput::prepare(&budget, "svc".to_string(), vec![b'x'], PtyInputKind::Input)?;
-    write_tx.send(PtyWrite::Input(input))?;
-    drop(write_tx);
-    let (finished_tx, finished_rx) = std_mpsc::channel();
-    let worker = thread::spawn(move || {
-        writer.run(&write_rx);
-        let _ = finished_tx.send(());
-    });
-
-    if let Err(err) = finished_rx.recv_timeout(Duration::from_secs(1)) {
-        // Release an implementation that accidentally blocks on the full event channel so
-        // the test does not leak its worker while reporting the regression.
-        let _ = events_rx.try_recv();
-        let _ = worker.join();
-        return Err(eyre::eyre!(
-            "PTY writer was pinned by its notification: {err}"
-        ));
-    }
-    worker
-        .join()
-        .map_err(|_| eyre::eyre!("PTY writer thread panicked"))?;
-
-    assert_matches!(
-        events_rx.try_recv(),
-        Ok(ProcessEvent::Killed { service_id, .. }) if service_id == "occupied"
-    );
-    PreparedPtyInput::prepare(&budget, "svc".to_string(), vec![b'y'], PtyInputKind::Input)?;
-    Ok(())
-}
-
-#[test]
 fn pty_terminal_response_survives_extended_backpressure() -> eyre::Result<()> {
     const RESPONSE_LEN: usize = 64 * 1024;
 
@@ -1060,7 +939,7 @@ fn pty_terminal_response_survives_extended_backpressure() -> eyre::Result<()> {
         .map_err(|err| eyre::eyre!("failed to spawn delayed raw-mode reader: {err}"))?;
     let writer = open_pty_writer(pair.master.as_ref())?;
     let log_reader = LogReaderHandle::test_dummy();
-    let (handles, shutdown) = test_pty_handles(
+    let (handles, terminal) = test_pty_handles(
         pair.master,
         writer,
         Arc::new(AtomicU32::new(0)),
@@ -1103,7 +982,7 @@ fn pty_terminal_response_survives_extended_backpressure() -> eyre::Result<()> {
         let _ = child.kill();
     }
     let wait_result = child.wait();
-    shutdown.close();
+    drop(terminal);
     transfer_result?;
     let status = wait_result?;
     if !status.success() {
@@ -1113,7 +992,7 @@ fn pty_terminal_response_survives_extended_backpressure() -> eyre::Result<()> {
 }
 
 #[test]
-fn pty_shutdown_closes_interactive_handles_and_wakes_reader() -> eyre::Result<()> {
+fn hanging_up_the_terminal_closes_its_handles_and_wakes_the_reader() -> eyre::Result<()> {
     let pair = portable_pty::native_pty_system()
         .openpty(portable_pty::PtySize {
             rows: 24,
@@ -1125,22 +1004,22 @@ fn pty_shutdown_closes_interactive_handles_and_wakes_reader() -> eyre::Result<()
     let (mut reader, log_reader) = PtyOutputReader::new(pair.master.as_ref())?;
     let writer = open_pty_writer(pair.master.as_ref())?;
     let size = Arc::new(AtomicU32::new(0));
-    let (handles, shutdown) = test_pty_handles(pair.master, writer, size, &log_reader)?;
+    let (handles, mut terminal) = test_pty_handles(pair.master, writer, size, &log_reader)?;
 
-    shutdown.close();
+    terminal.hang_up();
 
     // Closing the interactive handles alone is insufficient because the reader owns two
     // duplicated master descriptors.
     //
     // Its cancellation signal must also become readable.
-    assert!(handles.master.lock().is_none());
+    assert!(terminal.master.is_none());
     assert!(handles.write_queue.lock().is_none());
     assert_eq!(reader.read(&mut [0; 1])?, None);
     Ok(())
 }
 
 #[test]
-fn dropping_pty_shutdown_cancels_a_blocked_terminal_response() -> eyre::Result<()> {
+fn dropping_the_terminal_cancels_a_blocked_terminal_response() -> eyre::Result<()> {
     const RESPONSE_LEN: usize = 1024 * 1024;
 
     let fixture_dir = tempfile::tempdir()?;
@@ -1164,7 +1043,7 @@ fn dropping_pty_shutdown_cancels_a_blocked_terminal_response() -> eyre::Result<(
         would_block: Some(would_block_tx),
     };
     let log_reader = LogReaderHandle::test_dummy();
-    let (handles, shutdown) = test_pty_handles(
+    let (handles, terminal) = test_pty_handles(
         pair.master,
         Box::new(writer),
         Arc::new(AtomicU32::new(0)),
@@ -1191,90 +1070,17 @@ fn dropping_pty_shutdown_cancels_a_blocked_terminal_response() -> eyre::Result<(
             .recv_timeout(Duration::from_secs(3))
             .map_err(|err| eyre::eyre!("PTY writer did not reach backpressure: {err}"))?;
 
-        // Keep the queue and slave open so only the shutdown capability's drop can wake
-        // the blocked worker and release its writer endpoint.
-        drop(shutdown);
+        // Keep the slave open so only the terminal's drop can wake the blocked worker and
+        // release its writer endpoint.
+        drop(terminal);
         writer_dropped_rx
             .recv_timeout(Duration::from_secs(1))
             .map_err(|err| eyre::eyre!("PTY writer remained blocked after teardown: {err}"))?;
-        assert!(handles.write_queue.lock().is_some());
-        assert!(handles.master.lock().is_some());
+        assert!(handles.write_queue.lock().is_none());
         Ok(())
     })();
 
     let _ = child.kill();
     let _ = child.wait();
     test_result
-}
-
-/// A child that outlives its stop and the escalation, as one whose terminal a descendant in
-/// another session keeps open does, ends once its PTY is hung up, and its exit is reported only
-/// after that.
-#[tokio::test]
-async fn escalation_closes_the_pty_before_reporting_exit() -> eyre::Result<()> {
-    let pair = portable_pty::native_pty_system()
-        .openpty(portable_pty::PtySize::default())
-        .map_err(|err| eyre::eyre!("failed to open test PTY: {err}"))?;
-    let slave = pair
-        .master
-        .tty_name()
-        .ok_or_eyre("the test PTY has no slave path")?;
-    let writer = open_pty_writer(pair.master.as_ref())?;
-    let log_reader = LogReaderHandle::test_dummy();
-    let (handles, pty_shutdown) = test_pty_handles(
-        pair.master,
-        writer,
-        Arc::new(AtomicU32::new(0)),
-        &log_reader,
-    )?;
-    let _slave = pair.slave;
-
-    // The child leads its session on the PTY, so only the terminal's hangup ends it: its owner
-    // signals nothing.
-    let registrations = Registrations::new()?;
-    let child = spawn::spawn(
-        &slave,
-        "cat".as_ref(),
-        std::iter::empty::<&str>(),
-        std::path::Path::new("/"),
-        std::iter::empty::<(&str, &str)>(),
-        None,
-    )?;
-    let child = RunChild::unsignalled(child, registrations);
-    let (events_tx, mut events_rx) = mpsc::channel(4);
-    let shutdown = CancellationToken::new();
-    let terminate = CancellationToken::new();
-    spawn_termination_task_with_timing(
-        TerminationTaskArgs {
-            service_id: "svc".to_string(),
-            run_id: RunId::new(7),
-            events_tx,
-            shutdown,
-            terminate: terminate.clone(),
-            stop_signal: crate::spec::StopSignal::default(),
-            pty_shutdown,
-            child,
-            health_task: None,
-            cleanup: None,
-        },
-        TerminationTiming {
-            force_kill_after: Duration::from_millis(10),
-            pty_hangup_after: Duration::from_millis(10),
-        },
-    );
-
-    terminate.cancel();
-    let killed = tokio::time::timeout(Duration::from_secs(1), events_rx.recv())
-        .await?
-        .ok_or_eyre("termination task ended without a killed event")?;
-    assert_matches!(killed, ProcessEvent::Killed { .. });
-
-    // Receiving `Exited` therefore exercises the escalation deadline and close path.
-    let exited = tokio::time::timeout(Duration::from_secs(5), events_rx.recv())
-        .await?
-        .ok_or_eyre("termination task ended without an exit event")?;
-    assert_matches!(exited, ProcessEvent::Exited { .. });
-    assert!(handles.write_queue.lock().is_none());
-    assert!(handles.master.lock().is_none());
-    Ok(())
 }

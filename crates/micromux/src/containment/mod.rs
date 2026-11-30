@@ -161,9 +161,12 @@ impl Wrapped {
 ///
 /// Returns an error when the channel cannot be created.
 pub(crate) fn channel() -> std::io::Result<Option<PendingStart>> {
-    SHIM.get()
-        .map(|executable| PendingStart::new(executable))
-        .transpose()
+    executable().map(PendingStart::new).transpose()
+}
+
+/// The shim that launches commands, or `None` when containment is off.
+pub(crate) fn executable() -> Option<&'static Path> {
+    SHIM.get().map(PathBuf::as_path)
 }
 
 /// How to run `program` with `args` under the shim, which gets its end of `start`.

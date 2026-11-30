@@ -52,9 +52,3 @@ impl PendingStart {
 /// The supervisor's end of a contained launch's channel, which no launch here has.
 #[derive(Debug)]
 pub(crate) enum Lifecycle {}
-
-impl Lifecycle {
-    pub(crate) fn report_blocking(&mut self) -> io::Result<()> {
-        match *self {}
-    }
-}

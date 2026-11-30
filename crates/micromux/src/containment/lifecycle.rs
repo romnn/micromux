@@ -27,18 +27,11 @@ use std::io::{self, Read as _, Write as _};
 use std::os::fd::{AsFd as _, AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::time::Duration;
 
 use nix::libc;
 
 /// The shim flag that names the fd of the shim's end.
 pub(super) const FLAG: &str = "--lifecycle-fd";
-
-/// How long the supervisor waits for the shim's report before it fails the start.
-///
-/// A shim reports within milliseconds, right after it started the command; the bound only keeps a
-/// wedged shim from holding up the scheduler.
-const REPORT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The length of the shim's report: a tag byte and a native-endian `i32` errno.
 const RECORD_LEN: usize = 5;
@@ -54,8 +47,6 @@ const FAILED: u8 = 2;
 enum NoReport {
     #[error("the containment shim exited without reporting whether the command started")]
     Ended,
-    #[error("the containment shim did not report whether the command started within {0:?}")]
-    TimedOut(Duration),
     #[error("the containment shim could not start the command")]
     Unexplained,
     #[error("the containment shim sent a malformed report")]
@@ -83,9 +74,6 @@ impl PendingStart {
     /// [`crate::child_process`].
     pub(crate) fn new(executable: &'static Path) -> io::Result<Self> {
         let (supervisor, shim) = UnixStream::pair()?;
-        // Set while both ends are open, since macOS refuses socket options on a socket whose peer
-        // is gone, as it is once a shim exited without a report.
-        supervisor.set_read_timeout(Some(REPORT_TIMEOUT))?;
         supervisor.set_nonblocking(true)?;
         Ok(Self {
             supervisor: Lifecycle {
@@ -210,40 +198,28 @@ impl Lifecycle {
         started(self.record)
     }
 
-    /// Waits for the shim's report like [`Self::report`], blocking the calling thread for up to
-    /// [`REPORT_TIMEOUT`].
+    /// Reads what is left of the shim's report without waiting, once the shim was reaped, and
+    /// returns whether the shim started the command.
+    ///
+    /// A reaped shim sent all it ever will, so this reads until the report is whole or nothing is
+    /// queued, which reads as no report.
+    /// It reads the socket itself, since the runtime's readiness may not know of data that arrived
+    /// just before the shim's exit.
     ///
     /// # Errors
     ///
-    /// The same as [`Self::report`], and an error saying that the report did not come in time.
-    pub(crate) fn report_blocking(&mut self) -> io::Result<()> {
-        // The flag belongs to the socket, which a duplicate shares.
-        let mut stream = UnixStream::from(self.stream.as_fd().try_clone_to_owned()?);
-        stream.set_nonblocking(false)?;
-        let read = loop {
-            let Some(rest @ [_, ..]) = self.record.get_mut(self.filled..) else {
-                break Ok(());
-            };
-            match stream.read(rest) {
-                Ok(0) => break Err(io::Error::other(NoReport::Ended)),
-                Ok(read) => self.filled = self.filled.saturating_add(read),
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
-                Err(err)
-                    if matches!(
-                        err.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                    ) =>
-                {
-                    break Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        NoReport::TimedOut(REPORT_TIMEOUT),
-                    ));
+    /// The same as [`Self::report`].
+    pub(crate) fn report_after_exit(&mut self) -> io::Result<()> {
+        while let Some(rest @ [_, ..]) = self.record.get_mut(self.filled..) {
+            match rustix::io::read(&self.stream, rest) {
+                Ok(0) | Err(rustix::io::Errno::AGAIN) => {
+                    return Err(io::Error::other(NoReport::Ended));
                 }
-                Err(err) => break Err(err),
+                Ok(read) => self.filled = self.filled.saturating_add(read),
+                Err(rustix::io::Errno::INTR) => {}
+                Err(err) => return Err(err.into()),
             }
-        };
-        stream.set_nonblocking(true)?;
-        read?;
+        }
         started(self.record)
     }
 
@@ -474,6 +450,43 @@ mod tests {
         assert!(requested, "the stop request was not read");
         assert!(!closed_after_request, "a stop request read as a death");
         assert!(shim.supervisor_closed(), "a death read as a stop request");
+        Ok(())
+    }
+
+    /// A report the shim sent right before it exited is read after its reap, though the runtime
+    /// never saw the channel become readable.
+    #[tokio::test]
+    async fn a_report_queued_before_the_exit_is_read_after_it() -> eyre::Result<()> {
+        let (start, shim) = channel()?;
+        let mut lifecycle = start.into_lifecycle();
+        shim.report_failure(Some(&std::io::Error::from_raw_os_error(nix::libc::ENOENT)));
+        drop(shim);
+
+        let error = lifecycle
+            .report_after_exit()
+            .err()
+            .ok_or_eyre("the start succeeded")?;
+
+        assert_eq!(error.raw_os_error(), Some(nix::libc::ENOENT));
+        Ok(())
+    }
+
+    /// A shim that exited without a report reads as one, after its reap too.
+    #[tokio::test]
+    async fn no_report_after_the_exit_fails_the_start() -> eyre::Result<()> {
+        let (start, shim) = channel()?;
+        let mut lifecycle = start.into_lifecycle();
+        drop(shim);
+
+        let error = lifecycle
+            .report_after_exit()
+            .err()
+            .ok_or_eyre("the start succeeded")?;
+
+        assert_eq!(
+            error.to_string(),
+            "the containment shim exited without reporting whether the command started"
+        );
         Ok(())
     }
 

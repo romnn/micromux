@@ -1,5 +1,5 @@
 use super::{LogUpdateKind, OutputStream, ProcessEvent, RunId, ServiceID, input::PreparedPtyInput};
-use crate::{health_check, model::RunSink, service::Service};
+use crate::{model::RunSink, service::Service};
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
@@ -10,12 +10,19 @@ use std::sync::mpsc as std_mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
-use tokio_util::sync::CancellationToken;
+
+mod run;
+
+#[cfg(all(test, unix))]
+pub(super) use run::stalls;
+pub(super) use run::{FenceSource, RunParams, spawn_run};
 
 #[derive(Debug, thiserror::Error)]
-pub(super) enum Error {
+pub(crate) enum Error {
     #[error("service command is empty")]
     EmptyCommand,
+    #[error("the service did not start within {0:?}")]
+    LaunchTimedOut(Duration),
     #[error("{operation}: {message}")]
     Operation {
         operation: &'static str,
@@ -50,9 +57,7 @@ cfg_select! {
     }
 }
 
-use platform::{
-    PtyCancellation, PtyOutputReader, Registrations, RunChild, WriterEndpoint, open_pty_writer,
-};
+use platform::{PtyCancellation, PtyOutputReader, Registrations, WriterEndpoint, open_pty_writer};
 
 const ALT_SCREEN_MAX_UPDATES_PER_SEC: u32 = 4;
 const PTY_LOG_LINE_MAX_BYTES: usize = 16 * 1024;
@@ -80,10 +85,6 @@ const PTY_WRITE_QUEUE_CAPACITY: usize = 64;
 pub(super) const PTY_HANGUP_AFTER_ESCALATION: Duration = Duration::from_secs(2);
 /// Maximum time allowed for an active healthcheck task to finish after its service exits.
 pub(super) const HEALTH_TASK_STOP_TIMEOUT: Duration = Duration::from_secs(2);
-/// How long termination waits inline before continuing lifecycle notification independently.
-const TERMINATION_EVENT_NOTIFY_TIMEOUT: Duration = Duration::from_millis(100);
-
-type SharedPtyMaster = Arc<Mutex<Option<Box<dyn portable_pty::MasterPty + Send>>>>;
 type SharedPtyWriteQueue = Arc<Mutex<Option<std_mpsc::SyncSender<PtyWrite>>>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -97,7 +98,7 @@ pub(super) enum PtyInputDrop {
 struct PtyWriter {
     service_id: ServiceID,
     run_id: RunId,
-    events_tx: mpsc::Sender<ProcessEvent>,
+    events_tx: mpsc::UnboundedSender<ProcessEvent>,
     cancellation: PtyCancellation,
     endpoint: WriterEndpoint,
 }
@@ -108,54 +109,45 @@ enum PtyWrite {
     TerminalResponse(Vec<u8>),
 }
 
-pub(super) struct PtyHandles {
-    master: SharedPtyMaster,
+/// The scheduler's handle on a run's terminal, which takes the input typed into it.
+#[derive(Debug)]
+pub(crate) struct PtyHandles {
     write_queue: SharedPtyWriteQueue,
-    size: Arc<AtomicU32>,
 }
 
-/// A teardown capability for disconnecting every PTY endpoint associated with one run.
-struct PtyShutdown {
-    master: SharedPtyMaster,
+/// A run's terminal, which its task resizes and closes.
+struct Terminal {
+    /// The master, until it is closed.
+    master: Option<Box<dyn portable_pty::MasterPty + Send>>,
     write_queue: SharedPtyWriteQueue,
+    /// The terminal's size, which the reader's emulator follows too.
+    size: Arc<AtomicU32>,
     reader_cancellation: PtyCancellation,
     writer_cancellation: PtyCancellation,
 }
 
-pub(super) struct StartedPty {
-    /// Pid of the spawned child, when the pty backend reports one. A missing pid must never fail
-    /// the start — it only degrades the runtime-identity snapshot.
-    pub(super) pid: Option<u32>,
-    pub(super) handles: PtyHandles,
-    pub(super) log_reader: LogReaderHandle,
-}
-
-pub(super) struct StartServiceParams<'a> {
-    pub(super) service: &'a Service,
-    pub(super) run_id: RunId,
-    pub(super) sink: RunSink,
-    pub(super) events_tx: &'a mpsc::Sender<ProcessEvent>,
-    pub(super) shutdown: &'a CancellationToken,
-    pub(super) terminate: &'a CancellationToken,
-    pub(super) pty_size: portable_pty::PtySize,
-    /// The fence of the resource the service needs, locked for the run: the run's shim locks it
-    /// by path too, and its cleanup gets the locked descriptor.
-    pub(super) fence: Option<crate::session::Fence>,
+/// The size of a terminal, packed as the reader's emulator reads it.
+fn packed_size(size: portable_pty::PtySize) -> u32 {
+    (u32::from(size.rows) << 16) | u32::from(size.cols)
 }
 
 impl PtyHandles {
+    /// Starts the writer worker of `master`, which writes through `writer`, and returns the
+    /// scheduler's handles together with the run's terminal.
     fn new(
-        service_id: ServiceID,
-        run_id: RunId,
-        events_tx: mpsc::Sender<ProcessEvent>,
+        input: InputDrops,
         master: Box<dyn portable_pty::MasterPty + Send>,
         writer: Box<dyn Write + Send>,
         size: Arc<AtomicU32>,
         log_reader: &LogReaderHandle,
-    ) -> Result<(Self, PtyShutdown), Error> {
+    ) -> Result<(Self, Terminal), Error> {
+        let InputDrops {
+            service_id,
+            run_id,
+            events_tx,
+        } = input;
         let (endpoint, writer_cancellation) = WriterEndpoint::new(master.as_ref(), writer)?;
 
-        let master = Arc::new(Mutex::new(Some(master)));
         let (writer_tx, writer_rx) = std_mpsc::sync_channel(PTY_WRITE_QUEUE_CAPACITY);
         let write_queue = Arc::new(Mutex::new(Some(writer_tx)));
         spawn_pty_writer_thread(
@@ -168,20 +160,14 @@ impl PtyHandles {
             },
             writer_rx,
         );
-        let shutdown = PtyShutdown {
-            master: master.clone(),
-            write_queue: write_queue.clone(),
+        let terminal = Terminal {
+            master: Some(master),
+            write_queue: Arc::clone(&write_queue),
+            size,
             reader_cancellation: log_reader.cancellation.clone(),
             writer_cancellation,
         };
-        Ok((
-            Self {
-                master,
-                write_queue,
-                size,
-            },
-            shutdown,
-        ))
+        Ok((Self { write_queue }, terminal))
     }
 
     pub(super) fn write_input(&self, input: PreparedPtyInput) -> Result<(), PtyInputDrop> {
@@ -195,19 +181,114 @@ impl PtyHandles {
             Err(std_mpsc::TrySendError::Full(_)) => Err(PtyInputDrop::QueueFull),
         }
     }
+}
 
-    pub(super) fn resize(&self, service_id: &ServiceID, size: portable_pty::PtySize) {
-        let packed = (u32::from(size.rows) << 16) | u32::from(size.cols);
-        self.size.store(packed, Ordering::Relaxed);
+/// Where a run's writer reports input it dropped.
+struct InputDrops {
+    service_id: ServiceID,
+    run_id: RunId,
+    events_tx: mpsc::UnboundedSender<ProcessEvent>,
+}
 
-        let master = self.master.lock();
-        let Some(master) = master.as_ref() else {
+impl Terminal {
+    fn resize(&self, size: portable_pty::PtySize) {
+        self.size.store(packed_size(size), Ordering::Relaxed);
+        let Some(master) = &self.master else {
             return;
         };
         if let Err(err) = master.resize(size) {
-            tracing::warn!(?err, service_id, "failed to resize pty");
+            tracing::warn!(?err, "failed to resize pty");
         }
     }
+
+    /// Stops the input and closes the master, while the reader drains what the terminal still
+    /// holds.
+    ///
+    /// On Unix, the writer's cancellation also wakes a terminal response that waits for room
+    /// without a deadline, which would keep its master descriptor.
+    fn release(&mut self) {
+        self.writer_cancellation.cancel();
+        self.write_queue.lock().take();
+        if let Some(master) = self.master.take() {
+            platform::close_master(master);
+        }
+    }
+
+    /// Closes every endpoint of the terminal, the reader's too, which hangs it up.
+    ///
+    /// The Unix reader and writer workers own duplicated master descriptors, so the slave
+    /// remains connected until both workers release them.
+    /// Other platforms cannot interrupt an in-flight portable-pty read or write, so there a
+    /// cancellation only prevents later queued writes.
+    fn hang_up(&mut self) {
+        self.reader_cancellation.cancel();
+        self.release();
+    }
+}
+
+impl Drop for Terminal {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// The terminal a launch connected, with its workers running.
+struct Connected {
+    terminal: Terminal,
+    handles: PtyHandles,
+    log_reader: LogReaderHandle,
+}
+
+/// What [`connect`] connects.
+struct Connect {
+    master: Box<dyn portable_pty::MasterPty + Send>,
+    service_id: ServiceID,
+    run_id: RunId,
+    sink: RunSink,
+    events_tx: mpsc::UnboundedSender<ProcessEvent>,
+    size: portable_pty::PtySize,
+}
+
+/// Starts the reader and the writer of a run's terminal.
+fn connect(connect: Connect) -> Result<Connected, Error> {
+    let Connect {
+        master,
+        service_id,
+        run_id,
+        sink,
+        events_tx,
+        size: pty_size,
+    } = connect;
+    let (reader, log_reader) = PtyOutputReader::new(master.as_ref())?;
+    let writer = open_pty_writer(master.as_ref())?;
+    let size = Arc::new(AtomicU32::new(packed_size(pty_size)));
+    let (handles, terminal) = PtyHandles::new(
+        InputDrops {
+            service_id: service_id.clone(),
+            run_id,
+            events_tx: events_tx.clone(),
+        },
+        master,
+        writer,
+        Arc::clone(&size),
+        &log_reader,
+    )?;
+    spawn_log_reader_thread(LogReaderArgs {
+        service_id,
+        run_id,
+        sink,
+        reader,
+        write_queue: Arc::clone(&handles.write_queue),
+        events_tx,
+        pty_rows: pty_size.rows,
+        pty_cols: pty_size.cols,
+        pty_size: size,
+    });
+    Ok(Connected {
+        terminal,
+        handles,
+        log_reader,
+    })
 }
 
 impl PtyWriter {
@@ -233,10 +314,8 @@ impl PtyWriter {
                             input_len = data.len(),
                             "failed to write complete pty input; dropping its suffix"
                         );
-                        // Never wait for scheduler capacity while this thread owns the PTY writer.
-                        // Teardown depends on the endpoint being dropped even if the event channel
-                        // is saturated; the warning above remains as the diagnostic fallback.
-                        let _ = self.events_tx.try_send(ProcessEvent::InputDropped {
+                        // A scheduler that is gone needs no report; the warning above remains.
+                        let _ = self.events_tx.send(ProcessEvent::InputDropped {
                             service_id: self.service_id.clone(),
                             run_id: self.run_id,
                             input_kind: kind.as_str(),
@@ -258,35 +337,6 @@ impl PtyWriter {
 
 fn spawn_pty_writer_thread(writer: PtyWriter, receiver: std_mpsc::Receiver<PtyWrite>) {
     thread::spawn(move || writer.run(&receiver));
-}
-
-impl PtyShutdown {
-    fn close(self) {
-        // The Unix reader and writer workers own duplicated master descriptors, so the slave
-        // remains connected until both workers release them.
-        //
-        // Wake the workers before disconnecting the queue and interactive master.
-        //
-        // Other platforms cannot interrupt an in-flight portable-pty read or write.
-        //
-        // Cancellation prevents later queued writes, while endpoint release still depends on the
-        // active call returning.
-        self.reader_cancellation.cancel();
-        self.writer_cancellation.cancel();
-        self.write_queue.lock().take();
-        self.master.lock().take();
-    }
-}
-
-impl Drop for PtyShutdown {
-    fn drop(&mut self) {
-        // Preserve the output reader for post-exit drain, but request writer cancellation as soon
-        // as the termination task relinquishes the run.
-        //
-        // On Unix, this also wakes a terminal response waiting on backpressure without a deadline,
-        // preventing it from retaining its master descriptor.
-        self.writer_cancellation.cancel();
-    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -719,8 +769,16 @@ impl RateLimit {
     }
 }
 
-pub(super) struct LogReaderHandle {
+pub(crate) struct LogReaderHandle {
     cancellation: PtyCancellation,
+}
+
+impl std::fmt::Debug for LogReaderHandle {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("LogReaderHandle")
+            .finish_non_exhaustive()
+    }
 }
 
 impl LogReaderHandle {
@@ -782,26 +840,25 @@ struct LogReaderArgs {
     sink: RunSink,
     reader: PtyOutputReader,
     write_queue: SharedPtyWriteQueue,
-    events_tx: mpsc::Sender<ProcessEvent>,
+    events_tx: mpsc::UnboundedSender<ProcessEvent>,
     pty_rows: u16,
     pty_cols: u16,
     pty_size: Arc<AtomicU32>,
 }
 
 struct LogReaderFinishedGuard<'a> {
-    events_tx: &'a mpsc::Sender<ProcessEvent>,
+    events_tx: &'a mpsc::UnboundedSender<ProcessEvent>,
     service_id: &'a ServiceID,
     run_id: RunId,
 }
 
 impl Drop for LogReaderFinishedGuard<'_> {
     fn drop(&mut self) {
-        let _ = self
-            .events_tx
-            .blocking_send(ProcessEvent::LogReaderFinished {
-                service_id: self.service_id.clone(),
-                run_id: self.run_id,
-            });
+        // A scheduler that is gone keeps no reservation.
+        let _ = self.events_tx.send(ProcessEvent::LogReaderFinished {
+            service_id: self.service_id.clone(),
+            run_id: self.run_id,
+        });
     }
 }
 
@@ -1182,280 +1239,16 @@ fn spawn_log_reader_thread(args: LogReaderArgs) {
     });
 }
 
-struct TerminationTaskArgs {
-    service_id: ServiceID,
-    run_id: RunId,
-    events_tx: mpsc::Sender<ProcessEvent>,
-    shutdown: CancellationToken,
-    terminate: CancellationToken,
-    stop_signal: crate::spec::StopSignal,
-    pty_shutdown: PtyShutdown,
-    child: RunChild,
-    health_task: Option<tokio::task::JoinHandle<()>>,
-    /// The service's cleanup, which runs once the process exited.
-    cleanup: Option<crate::cleanup::CleanupTask>,
-}
-
-#[derive(Clone, Copy)]
-struct TerminationTiming {
-    force_kill_after: Duration,
-    pty_hangup_after: Duration,
-}
-
-struct TerminationStart {
-    kill_deadline: Option<tokio::time::Instant>,
-    escalated: bool,
-    pending_notification: Option<tokio::task::JoinHandle<()>>,
-}
-
-/// Asks `child` to stop, and reports that it was killed.
-async fn request_termination(
-    child: &mut RunChild,
-    events_tx: &mpsc::Sender<ProcessEvent>,
-    service_id: &ServiceID,
-    run_id: RunId,
-    force_kill_after: Duration,
-    stop_signal: crate::spec::StopSignal,
-) -> TerminationStart {
-    let kill_deadline = child.stop(service_id, force_kill_after, stop_signal).await;
-    // A stop without a force-kill deadline was forceful already.
-    let escalated = kill_deadline.is_none();
-
-    // Signal delivery establishes the stop deadline. If notification outlives the short inline
-    // wait, finish it independently so escalation continues while `Killed` remains ordered
-    // before `Exited`.
-    let event = ProcessEvent::Killed {
-        service_id: service_id.clone(),
-        run_id,
-    };
-    let pending_notification = if tokio::time::timeout(
-        TERMINATION_EVENT_NOTIFY_TIMEOUT,
-        events_tx.send(event.clone()),
-    )
-    .await
-    .is_err()
-    {
-        let events_tx = events_tx.clone();
-        Some(tokio::spawn(async move {
-            let _ = events_tx.send(event).await;
-        }))
-    } else {
-        None
-    };
-    TerminationStart {
-        kill_deadline,
-        escalated,
-        pending_notification,
-    }
-}
-
-fn spawn_termination_task(args: TerminationTaskArgs, force_kill_after: Duration) {
-    spawn_termination_task_with_timing(
-        args,
-        TerminationTiming {
-            force_kill_after,
-            pty_hangup_after: PTY_HANGUP_AFTER_ESCALATION,
-        },
-    );
-}
-
-async fn stop_health_task(
-    service_id: &ServiceID,
-    health_task: &mut Option<tokio::task::JoinHandle<()>>,
-) {
-    if let Some(mut task) = health_task.take()
-        && tokio::time::timeout(HEALTH_TASK_STOP_TIMEOUT, &mut task)
-            .await
-            .is_err()
-    {
-        tracing::warn!(%service_id, "timed out stopping healthcheck task");
-        task.abort();
-        let _ = task.await;
-    }
-}
-
-struct FinishChildExitArgs<'a> {
-    exit_code: i32,
-    service_id: &'a ServiceID,
-    run_id: RunId,
-    events_tx: &'a mpsc::Sender<ProcessEvent>,
-    health_task: &'a mut Option<tokio::task::JoinHandle<()>>,
-    pending_killed_notification: Option<tokio::task::JoinHandle<()>>,
-    cleanup: Option<crate::cleanup::PreparedCleanup>,
-}
-
-/// Publishes the exit event once the child wait completes, after the health task and
-/// any pending killed notification wind down and the cleanup ran.
-async fn finish_child_exit(args: FinishChildExitArgs<'_>) {
-    let FinishChildExitArgs {
-        exit_code,
-        service_id,
-        run_id,
-        events_tx,
-        health_task,
-        pending_killed_notification,
-        cleanup,
-    } = args;
-    stop_health_task(service_id, health_task).await;
-    if let Some(notification) = pending_killed_notification {
-        let _ = notification.await;
-    }
-    let cleanup = match cleanup {
-        Some(cleanup) => Some(cleanup.run().await),
-        None => None,
-    };
-    let event = ProcessEvent::Exited {
-        service_id: service_id.clone(),
-        run_id,
-        exit_code,
-        cleanup,
-    };
-    let _ = events_tx.send(event).await;
-}
-
-/// Closes every pty master endpoint when escalation leaves the child unreaped.
-///
-/// A descendant in another session can retain the slave after process-group
-/// escalation; without the hangup the terminal could keep the original child's wait
-/// from completing.
-fn hangup_unreaped_pty(
-    pid: Option<u32>,
-    service_id: &ServiceID,
-    run_id: RunId,
-    pty_shutdown: &mut Option<PtyShutdown>,
-) {
-    tracing::warn!(
-        ?pid,
-        %service_id,
-        run_id = run_id.get(),
-        "termination escalated but the process is still unreaped; closing its pty"
-    );
-    if let Some(shutdown) = pty_shutdown.take() {
-        shutdown.close();
-    }
-}
-
-#[expect(
-    clippy::too_many_lines,
-    reason = "the escalation ladder is one state machine; its arms share deadlines and \
-              cancellation state that splitting further would have to thread by hand"
-)]
-fn spawn_termination_task_with_timing(args: TerminationTaskArgs, timing: TerminationTiming) {
-    tokio::spawn(async move {
-        let TerminationTaskArgs {
-            service_id,
-            run_id,
-            events_tx,
-            shutdown,
-            terminate,
-            stop_signal,
-            pty_shutdown,
-            mut child,
-            mut health_task,
-            mut cleanup,
-        } = args;
-
-        let pid = child.pid();
-        let mut termination_started = false;
-        let mut termination_escalated = false;
-        let mut kill_deadline: Option<tokio::time::Instant> = None;
-        let mut pty_hangup_deadline: Option<tokio::time::Instant> = None;
-        let mut pending_killed_notification = None;
-        let mut pty_shutdown = Some(pty_shutdown);
-        loop {
-            tokio::select! {
-                biased;
-                exit_code = child.wait() => {
-                    terminate.cancel();
-                    // Hand the cleanup to its shim first, so a supervisor that dies during the
-                    // reap below still leaves the cleanup to run; the fence goes with it.
-                    let cleanup = cleanup.take().map(|mut cleanup| {
-                        cleanup.fence = child.take_fence();
-                        cleanup.prepare()
-                    });
-                    if cleanup.is_some() {
-                        let _ = events_tx
-                            .send(ProcessEvent::CleanupStarted {
-                                service_id: service_id.clone(),
-                                run_id,
-                                exit_code,
-                            })
-                            .await;
-                    }
-                    // The kill must land before `Exited`: that event frees the scheduler
-                    // to start a replacement or finish a shutdown drain, and neither may
-                    // outrun live escapees.
-                    if termination_started {
-                        // On Unix the writer is released before the reap, so the reap's grace
-                        // wait cannot pin PTY input meanwhile.
-                        if cfg!(unix) {
-                            drop(pty_shutdown.take());
-                        }
-                        child.reap_escapees(&service_id, run_id, kill_deadline).await;
-                    }
-                    finish_child_exit(FinishChildExitArgs {
-                        exit_code,
-                        service_id: &service_id,
-                        run_id,
-                        events_tx: &events_tx,
-                        health_task: &mut health_task,
-                        pending_killed_notification: pending_killed_notification.take(),
-                        cleanup,
-                    }).await;
-                    break;
-                }
-                () = async {
-                    tokio::select! {
-                        () = shutdown.cancelled() => {}
-                        () = terminate.cancelled() => {}
-                    }
-                }, if !termination_started => {
-                    let started = request_termination(
-                        &mut child,
-                        &events_tx,
-                        &service_id,
-                        run_id,
-                        timing.force_kill_after,
-                        stop_signal,
-                    ).await;
-                    kill_deadline = started.kill_deadline;
-                    termination_escalated = started.escalated;
-                    pending_killed_notification = started.pending_notification;
-                    pty_hangup_deadline = started
-                        .escalated
-                        .then(|| tokio::time::Instant::now() + timing.pty_hangup_after);
-                    termination_started = true;
-                }
-                () = async {
-                    match kill_deadline {
-                        Some(deadline) => tokio::time::sleep_until(deadline).await,
-                        None => std::future::pending::<()>().await,
-                    }
-                }, if termination_started && !termination_escalated => {
-                    child.escalate().await;
-                    termination_escalated = true;
-                    pty_hangup_deadline =
-                        Some(tokio::time::Instant::now() + timing.pty_hangup_after);
-                }
-                () = async {
-                    match pty_hangup_deadline {
-                        Some(deadline) => tokio::time::sleep_until(deadline).await,
-                        None => std::future::pending::<()>().await,
-                    }
-                }, if pty_hangup_deadline.is_some() => {
-                    hangup_unreaped_pty(pid, &service_id, run_id, &mut pty_shutdown);
-                    pty_hangup_deadline = None;
-                }
-            }
-        }
-        // The run has exited, so the resource's fence may go.
-        drop(child.take_fence());
-
-        // Best-effort tail: the kills themselves already landed before `Exited`, so a
-        // runtime teardown cutting this short loses only the retry rounds and the leak
-        // warning.
-        child.verify_kills(&service_id, run_id).await;
-    });
+/// What happened to a run's child.
+enum ChildEvent {
+    /// The shim of a contained run reported whether it started the command.
+    #[cfg_attr(
+        not(unix),
+        expect(dead_code, reason = "only Unix launches are contained, which report")
+    )]
+    Reported(std::io::Result<()>),
+    /// The child exited with this exit code and was reaped.
+    Exited(i32),
 }
 
 /// What a launch spawns on its PTY.
@@ -1472,225 +1265,23 @@ struct Spawn<'a> {
     service_id: &'a ServiceID,
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "process startup wires PTY, reader, waiter, and ownership guards in one fallible path"
-)]
-pub(super) fn start_service_with_pty_size(
-    params: StartServiceParams<'_>,
-) -> Result<StartedPty, Error> {
-    use portable_pty::PtySize;
-
-    let StartServiceParams {
-        service,
-        run_id,
-        sink,
-        events_tx,
-        shutdown,
-        terminate,
-        pty_size,
-        fence,
-    } = params;
-    let (fence_path, fence_lock) = fence.map(|fence| (fence.path, fence.lock)).unzip();
-    let service_id = service.id.clone();
-    let Some((prog, args)) = service.spec.command.split_first() else {
-        return Err(Error::EmptyCommand);
-    };
-    // Every registration with the runtime comes before the spawn, since one that failed after it
-    // would leave the child without an owner.
-    let start = crate::containment::channel()
-        .map_err(|err| Error::operation("failed to spawn in pty", err))?;
-    let registrations = Registrations::new()?;
-    let working_dir = service
-        .spawn_working_directory()
-        .map_err(|err| Error::operation("failed to resolve anchored working directory", err))?;
-    let program = working_dir.resolve_program(prog);
-
-    let env_vars = env_vars_for_service(service);
-    let env_vars = {
-        let mut env_vars = env_vars;
-        env_vars
-            .entry("TERM".to_string())
-            .or_insert_with(|| "xterm-256color".to_string());
-        env_vars
-    };
-
-    let mut env_keys = env_vars.keys().map(String::as_str).collect::<Vec<_>>();
-    env_keys.sort_unstable();
-    // Values may contain secrets from env files; log only the key names.
-    tracing::info!(
-        service_id,
-        prog,
-        args_count = args.len(),
-        ?env_keys,
-        "start service"
-    );
-
-    let pty_system = portable_pty::native_pty_system();
-    let pair = pty_system
-        .openpty(PtySize {
-            rows: pty_size.rows,
-            cols: pty_size.cols,
-            pixel_width: pty_size.pixel_width,
-            pixel_height: pty_size.pixel_height,
-        })
-        .map_err(|err| Error::operation("failed to open pty", err))?;
-
-    // Under containment the shim is the PTY's session leader and starts the command itself.
-    let stop = crate::containment::StopPolicy {
+/// How the service's shim stops its processes.
+fn stop_policy(service: &Service) -> crate::containment::StopPolicy {
+    crate::containment::StopPolicy {
         signal: service.spec.stop_signal,
         grace: service.spec.stop_grace_period,
-    };
-    let (program, args, carriers) = match &start {
-        Some(start) => {
-            let shim = crate::containment::wrap(
-                &program,
-                args,
-                stop,
-                service.spec.cleanup.as_ref(),
-                fence_path.as_deref(),
-                start,
-            );
-            (shim.program, shim.args, shim.env)
-        }
-        None => (
-            program,
-            args.iter().map(OsString::from).collect(),
-            Vec::new(),
-        ),
-    };
-    let env = env_vars
-        .iter()
-        .map(|(name, value)| (OsString::from(name), OsString::from(value)))
-        .chain(
-            carriers
-                .into_iter()
-                .map(|(name, value)| (OsString::from(name), value)),
-        )
-        .collect();
-
-    let mut child = platform::spawn_child(
-        &pair,
-        Spawn {
-            program: program.as_os_str(),
-            args,
-            working_dir: working_dir.as_path(),
-            env,
-            start,
-            registrations,
-            fence: fence_lock,
-            service_id: &service_id,
-        },
-    )?;
-    let pid = child.pid();
-
-    // A contained run has started once its shim started the command, which it reports right
-    // after; a shim that could not start it exits, and the reaper reaps it.
-    if let Some(lifecycle) = child.lifecycle()
-        && let Err(err) = lifecycle.report_blocking()
-    {
-        // On macOS an exiting session leader waits until its terminal's output drained, which
-        // nothing reads yet, so the terminal goes before the shim.
-        drop(pair);
-        drop(child);
-        return Err(Error::operation("failed to spawn in pty", err));
     }
+}
 
-    let (reader, log_reader) = PtyOutputReader::new(pair.master.as_ref())?;
-
-    let writer = open_pty_writer(pair.master.as_ref())?;
-
-    let size = Arc::new(AtomicU32::new(
-        (u32::from(pty_size.rows) << 16) | u32::from(pty_size.cols),
-    ));
-    let (handles, pty_shutdown) = PtyHandles::new(
-        service_id.clone(),
-        run_id,
-        events_tx.clone(),
-        pair.master,
-        writer,
-        size.clone(),
-        &log_reader,
-    )?;
-
-    spawn_log_reader_thread(LogReaderArgs {
-        service_id: service_id.clone(),
-        run_id,
-        sink: sink.clone(),
-        reader,
-        write_queue: handles.write_queue.clone(),
-        events_tx: events_tx.clone(),
-        pty_rows: pty_size.rows,
-        pty_cols: pty_size.cols,
-        pty_size: size.clone(),
-    });
-
-    let cleanup = service
-        .spec
-        .cleanup
-        .clone()
-        .map(|spec| crate::cleanup::CleanupTask {
-            spec,
-            run_generation: run_id.get(),
-            stop_signal: service.spec.stop_signal,
-            environment: env_vars.clone(),
-            working_dir: working_dir.clone(),
-            sink: sink.clone(),
-            fence: None,
-        });
-
-    let health_task = service.spec.healthcheck.clone().map(|health_check| {
-        let service_id = service_id.clone();
-        let working_dir = working_dir.clone();
-        let environment: std::collections::HashMap<String, String> = service
-            .spec
-            .environment
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        let events_tx = events_tx.clone();
-        let shutdown = shutdown.clone();
-        let terminate = terminate.clone();
-        tokio::spawn(async move {
-            health_check::run_loop(
-                health_check,
-                health_check::RunLoopParams {
-                    service_id,
-                    run_id,
-                    sink,
-                    working_dir: Some(working_dir),
-                    environment,
-                    events_tx,
-                    shutdown,
-                    terminate,
-                    stop,
-                },
-            )
-            .await;
-        })
-    });
-
-    spawn_termination_task(
-        TerminationTaskArgs {
-            service_id: service_id.clone(),
-            run_id,
-            events_tx: events_tx.clone(),
-            shutdown: shutdown.clone(),
-            terminate: terminate.clone(),
-            stop_signal: service.spec.stop_signal,
-            pty_shutdown,
-            child,
-            health_task,
-            cleanup,
-        },
-        service.spec.stop_grace_period,
-    );
-
-    Ok(StartedPty {
-        pid,
-        handles,
-        log_reader,
-    })
+#[cfg(all(test, unix))]
+impl PtyHandles {
+    /// Handles whose writer has stopped, for unit tests that need a started run without a
+    /// terminal.
+    pub(in crate::scheduler) fn test_dummy() -> Self {
+        Self {
+            write_queue: Arc::new(Mutex::new(None)),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1702,7 +1293,7 @@ mod tests {
 
     #[test]
     fn log_reader_finished_guard_reports_completion_on_drop() {
-        let (events_tx, mut events_rx) = mpsc::channel(1);
+        let (events_tx, mut events_rx) = mpsc::unbounded_channel();
         let service_id = "svc".to_string();
         let run_id = RunId::new(7);
 

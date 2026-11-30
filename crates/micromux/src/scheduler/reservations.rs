@@ -260,7 +260,7 @@ impl SchedulerRuntime {
     pub(super) async fn store_op<T: Send + 'static>(
         &mut self,
         services: &ServiceMap,
-        events_rx: &mut mpsc::Receiver<ProcessEvent>,
+        events_rx: &mut mpsc::UnboundedReceiver<ProcessEvent>,
         resource: &str,
         op: impl FnOnce(&ResourceStore) -> Result<T, ReservationError> + Send + 'static,
     ) -> Result<T, CommandRejection> {
@@ -293,7 +293,7 @@ impl SchedulerRuntime {
     pub(super) async fn admit(
         &mut self,
         services: &ServiceMap,
-        events_rx: &mut mpsc::Receiver<ProcessEvent>,
+        events_rx: &mut mpsc::UnboundedReceiver<ProcessEvent>,
         resource: &str,
         reason: String,
     ) -> Result<(), CommandRejection> {
@@ -355,7 +355,7 @@ impl SchedulerRuntime {
     pub(super) async fn queue_for(
         &mut self,
         services: &ServiceMap,
-        events_rx: &mut mpsc::Receiver<ProcessEvent>,
+        events_rx: &mut mpsc::UnboundedReceiver<ProcessEvent>,
         resource: &str,
         reason: String,
     ) -> Result<(), CommandRejection> {
@@ -498,7 +498,7 @@ impl SchedulerRuntime {
     pub(super) async fn give_up_claims(
         &mut self,
         services: &ServiceMap,
-        events_rx: &mut mpsc::Receiver<ProcessEvent>,
+        events_rx: &mut mpsc::UnboundedReceiver<ProcessEvent>,
     ) -> bool {
         let done = self
             .claims
@@ -527,7 +527,7 @@ impl SchedulerRuntime {
     async fn give_up(
         &mut self,
         services: &ServiceMap,
-        events_rx: &mut mpsc::Receiver<ProcessEvent>,
+        events_rx: &mut mpsc::UnboundedReceiver<ProcessEvent>,
         resource: &str,
     ) -> bool {
         let name = resource.to_string();
@@ -566,7 +566,7 @@ impl SchedulerRuntime {
     pub(super) async fn check_due_grants(
         &mut self,
         services: &ServiceMap,
-        events_rx: &mut mpsc::Receiver<ProcessEvent>,
+        events_rx: &mut mpsc::UnboundedReceiver<ProcessEvent>,
     ) -> bool {
         let due = self
             .claims
@@ -622,7 +622,7 @@ impl SchedulerRuntime {
     pub(super) async fn poll_reservations(
         &mut self,
         services: &ServiceMap,
-        events_rx: &mut mpsc::Receiver<ProcessEvent>,
+        events_rx: &mut mpsc::UnboundedReceiver<ProcessEvent>,
     ) {
         self.give_up_claims(services, events_rx).await;
         let waiting = self
@@ -682,7 +682,7 @@ impl SchedulerRuntime {
     pub(super) async fn reservation(
         &mut self,
         services: &ServiceMap,
-        events_rx: &mut mpsc::Receiver<ProcessEvent>,
+        events_rx: &mut mpsc::UnboundedReceiver<ProcessEvent>,
         caller: &Caller,
         request: ReservationRequest,
     ) -> Result<ReservationReply, CommandRejection> {
@@ -739,7 +739,7 @@ impl SchedulerRuntime {
     async fn reserve(
         &mut self,
         services: &ServiceMap,
-        events_rx: &mut mpsc::Receiver<ProcessEvent>,
+        events_rx: &mut mpsc::UnboundedReceiver<ProcessEvent>,
         resource: &str,
         request: Request,
     ) -> Result<ReservationReply, CommandRejection> {
@@ -850,7 +850,7 @@ impl SchedulerRuntime {
     async fn status(
         &mut self,
         services: &ServiceMap,
-        events_rx: &mut mpsc::Receiver<ProcessEvent>,
+        events_rx: &mut mpsc::UnboundedReceiver<ProcessEvent>,
         resource: &str,
     ) -> Result<ReservationReply, CommandRejection> {
         let name = resource.to_string();
@@ -868,7 +868,7 @@ impl SchedulerRuntime {
     async fn release(
         &mut self,
         services: &ServiceMap,
-        events_rx: &mut mpsc::Receiver<ProcessEvent>,
+        events_rx: &mut mpsc::UnboundedReceiver<ProcessEvent>,
         resource: &str,
     ) -> Result<ReservationReply, CommandRejection> {
         match self.claims.get(resource) {
@@ -970,7 +970,7 @@ impl SchedulerRuntime {
     pub(super) async fn start_ready(
         &mut self,
         services: &ServiceMap,
-        events_rx: &mut mpsc::Receiver<ProcessEvent>,
+        events_rx: &mut mpsc::UnboundedReceiver<ProcessEvent>,
     ) -> bool {
         if self.shutdown.is_cancelled() {
             return false;
@@ -978,7 +978,7 @@ impl SchedulerRuntime {
         let needs_grant = super::schedule::schedule_ready(&mut super::schedule::ScheduleContext {
             services,
             runtimes: &mut self.services,
-            current_pty_size: self.current_pty_size,
+            pty_size: &self.pty_size,
             events_tx: &self.events_tx,
             #[cfg(test)]
             test_events: &mut self.test_events,
@@ -987,6 +987,8 @@ impl SchedulerRuntime {
             resources: self.session.resources.as_ref(),
             claims: &self.claims,
         });
+        // The scan gave every start since the last one to the dependents.
+        self.start_unscanned = false;
         let changed = match needs_grant {
             Some((service_id, resource)) => {
                 let reason = format!("taken to start {service_id}");

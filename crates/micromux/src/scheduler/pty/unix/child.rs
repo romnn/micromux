@@ -14,7 +14,7 @@ use tokio::signal::unix::{Signal, SignalKind};
 use super::reaper::{Orphan, Reaper};
 use super::termination::{LeaderIdentity, ProcessTarget};
 use crate::containment::{Lifecycle, PendingStart};
-use crate::scheduler::pty::Error;
+use crate::scheduler::pty::{ChildEvent, Error};
 use crate::scheduler::{RunId, ServiceID};
 
 /// How long a shim may take past the grace period to kill what is left and exit, which takes it
@@ -37,6 +37,21 @@ impl Registrations {
             reaper: Reaper::get()
                 .map_err(|err| Error::operation("failed to start the child reaper", err))?,
         })
+    }
+}
+
+/// Waits for `child` to exit, woken by `exit`.
+async fn exited(child: &mut Child, exit: &mut Signal) -> std::io::Result<std::process::ExitStatus> {
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        // The stream keeps a signal that arrives between the check and this wait, so it is never
+        // missed, and the check after it finds the child gone.
+        if exit.recv().await.is_none() {
+            // The runtime shuts down, which drops this wait with the child's owner.
+            std::future::pending::<()>().await;
+        }
     }
 }
 
@@ -101,42 +116,58 @@ impl RunChild {
         }
     }
 
-    /// Waits for the child to exit, reaps it, and returns its exit code; a signal's death
-    /// reads as 1.
+    /// Waits for the child's next event: while `report` asks for it, the report of a contained
+    /// run's shim, and else the child's exit, after which it is reaped.
     ///
-    /// It is cancel safe, and once it returned it never returns again.
-    pub(in crate::scheduler::pty) async fn wait(&mut self) -> i32 {
-        let Some(child) = &mut self.child else {
+    /// It is cancel safe, and once the child exited it never returns again.
+    pub(in crate::scheduler::pty) async fn next(&mut self, report: bool) -> ChildEvent {
+        let Self {
+            child: slot,
+            exit,
+            owner,
+            process,
+            ..
+        } = self;
+        let Some(child) = slot else {
             return std::future::pending().await;
         };
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break Ok(status),
-                Ok(None) => {}
-                Err(err) => break Err(err),
-            }
-            // The stream keeps a signal that arrives between the check and this wait, so it is
-            // never missed, and the check after it finds the child gone.
-            if self.exit.recv().await.is_none() {
-                // The runtime shuts down, which drops this wait with the child's owner.
-                std::future::pending::<()>().await;
-            }
+        let lifecycle = match owner {
+            Owner::Contained(lifecycle) if report => Some(lifecycle),
+            Owner::Contained(_) | Owner::Direct => None,
         };
-        self.child = None;
-        match status {
-            Ok(status) => status.code().unwrap_or(1),
-            Err(err) => {
-                // Only another waiter in this process takes the status, which breaks the
-                // ownership this relies on; the pid may already name another process, so it is
-                // never signalled again.
-                tracing::error!(
-                    ?err,
-                    pid = self.process.pid,
-                    "cannot wait for the child; its pid is retired"
-                );
-                -1
+        tokio::select! {
+            biased;
+            Some(report) = async {
+                match lifecycle {
+                    Some(lifecycle) => Some(lifecycle.report().await),
+                    None => None,
+                }
+            } => ChildEvent::Reported(report),
+            status = exited(child, exit) => {
+                *slot = None;
+                ChildEvent::Exited(match status {
+                    // A signal's death reads as 1.
+                    Ok(status) => status.code().unwrap_or(1),
+                    Err(err) => {
+                        // Only another waiter in this process takes the status, which breaks the
+                        // ownership this relies on; the pid may already name another process, so
+                        // it is never signalled again.
+                        tracing::error!(
+                            ?err,
+                            pid = process.pid,
+                            "cannot wait for the child; its pid is retired"
+                        );
+                        -1
+                    }
+                })
             }
         }
+    }
+
+    /// Reads what is left of a contained run's report once the shim was reaped, see
+    /// [`Lifecycle::report_after_exit`]; `None` for a direct child.
+    pub(in crate::scheduler::pty) fn report_after_exit(&mut self) -> Option<std::io::Result<()>> {
+        self.lifecycle().map(Lifecycle::report_after_exit)
     }
 
     /// Asks the child to stop, and returns the deadline for its force kill.
@@ -223,35 +254,27 @@ impl Drop for RunChild {
 }
 
 #[cfg(test)]
-impl RunChild {
-    /// An owner whose stop and escalation reach no process, for tests of a child that outlives
-    /// them.
-    pub(super) fn unsignalled(child: Child, registrations: Registrations) -> Self {
-        let mut owner = Self::new(child, registrations, None, None, &ServiceID::new());
-        owner.process = ProcessTarget::new(
-            None,
-            LeaderIdentity {
-                process_group_leader_id: None,
-                stamp: None,
-            },
-        );
-        owner
-    }
-}
-
-#[cfg(test)]
 mod tests {
     use std::time::Duration;
 
     use color_eyre::eyre;
     use similar_asserts::assert_eq;
 
-    use super::{Registrations, RunChild};
+    use super::{ChildEvent, Registrations, RunChild};
 
     /// Whether `pid` is gone and reaped, which a zombie is not.
     fn reaped(pid: u32) -> eyre::Result<bool> {
         let pid = nix::unistd::Pid::from_raw(i32::try_from(pid)?);
         Ok(nix::sys::signal::kill(pid, None) == Err(nix::errno::Errno::ESRCH))
+    }
+
+    /// Waits for `owner`'s child to exit, and returns its exit code.
+    async fn exit_code(owner: &mut RunChild) -> i32 {
+        loop {
+            if let ChildEvent::Exited(exit_code) = owner.next(false).await {
+                return exit_code;
+            }
+        }
     }
 
     /// Spawns `command` under a fresh owner.
@@ -284,7 +307,7 @@ mod tests {
             rustix::process::WaitIdOptions::EXITED | rustix::process::WaitIdOptions::NOWAIT,
         )?;
 
-        let exit_code = tokio::time::timeout(Duration::from_secs(5), owner.wait()).await?;
+        let exit_code = tokio::time::timeout(Duration::from_secs(5), exit_code(&mut owner)).await?;
 
         assert_eq!(exit_code, 3);
         assert!(reaped(pid)?, "the child was not reaped");
@@ -300,7 +323,7 @@ mod tests {
 
         let exits = tokio::time::timeout(
             Duration::from_secs(10),
-            futures::future::join_all(owners.iter_mut().map(RunChild::wait)),
+            futures::future::join_all(owners.iter_mut().map(exit_code)),
         )
         .await?;
 
@@ -321,7 +344,7 @@ mod tests {
             rustix::process::WaitOptions::empty(),
         )?;
 
-        let exit_code = tokio::time::timeout(Duration::from_secs(5), owner.wait()).await?;
+        let exit_code = tokio::time::timeout(Duration::from_secs(5), exit_code(&mut owner)).await?;
         let deadline = owner
             .stop(
                 &"svc".to_string(),

@@ -34,7 +34,7 @@ pub(crate) use platform::create_private_dir;
 pub(crate) use registry::{DEFAULT_PORT_RANGE, Lease, PortRequest, user_state_directory};
 pub use registry::{PortRegistry, STATE_DIR_VARIABLE, state_directory_override};
 pub use reservations::{Claim, Owner, ReservationReply, ReservationState, ResourceView};
-pub(crate) use reservations::{Fence, Holder, Request, ReservationError, ResourceStore};
+pub(crate) use reservations::{Holder, Request, ReservationError, ResourceStore};
 pub use routes::{CATCH_ALL_HOST, Route, RouteError, route_path_problem};
 pub(crate) use routes::{owner as route_owner, resolve as resolve_routes};
 pub use status::{RoutingStatus, SessionStatus, SessionSummary};
