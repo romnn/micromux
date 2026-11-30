@@ -18,8 +18,8 @@ use similar_asserts::assert_eq;
 async fn run_test_scheduler(
     services: &ServiceMap,
     commands_rx: mpsc::Receiver<Command>,
-    events_rx: mpsc::Receiver<ProcessEvent>,
-    events_tx: mpsc::Sender<ProcessEvent>,
+    events_rx: mpsc::UnboundedReceiver<ProcessEvent>,
+    events_tx: mpsc::UnboundedSender<ProcessEvent>,
     test_events_tx: mpsc::Sender<Event>,
     shutdown: CancellationToken,
 ) -> Result<(), crate::GraphError> {
@@ -150,7 +150,7 @@ fn spawn_harness_with_session_env_files(
 ) -> Harness {
     raise_test_file_descriptor_limit();
     let (commands_tx, commands_rx) = mpsc::channel(64);
-    let (events_tx, events_rx) = mpsc::channel(256);
+    let (events_tx, events_rx) = mpsc::unbounded_channel();
     let (reader, writer) = crate::model::new(crate::initial_model_entries(&services));
     let control = ServiceControl::new(commands_tx.clone());
     let (terminal, pty_input_rx) = TerminalControl::channel(commands_tx.clone());
@@ -193,7 +193,7 @@ fn spawn_harness_with_session_env_files(
 async fn config_reload_wait_keeps_draining_process_events() -> eyre::Result<()> {
     let services = ServiceMap::default();
     let (_reader, writer) = crate::model::new(crate::initial_model_entries(&services));
-    let (events_tx, mut events_rx) = mpsc::channel(1);
+    let (events_tx, mut events_rx) = mpsc::unbounded_channel();
     let (test_events_tx, _test_events_rx) = mpsc::channel(1);
     let mut runtime = SchedulerRuntime::new(
         &services,
@@ -212,26 +212,14 @@ async fn config_reload_wait_keeps_draining_process_events() -> eyre::Result<()> 
             default_log_display: crate::LogDisplay::default(),
         },
     );
-    events_tx
-        .send(ProcessEvent::Killed {
-            service_id: "first".to_string(),
+    for service_id in ["first", "second"] {
+        events_tx.send(ProcessEvent::Killed {
+            service_id: service_id.to_string(),
             run_id: RunId::new(1),
-        })
-        .await
-        .map_err(|_| eyre::eyre!("failed to fill the process-event channel"))?;
-
-    let send_during_load = events_tx.clone();
-    let load = async move {
-        tokio::time::timeout(
-            Duration::from_secs(1),
-            send_during_load.send(ProcessEvent::Killed {
-                service_id: "second".to_string(),
-                run_id: RunId::new(1),
-            }),
-        )
-        .await
-        .map_err(|_| "scheduler did not drain process events during config reload".to_string())?
-        .map_err(|_| "process-event channel closed during config reload".to_string())?;
+        })?;
+    }
+    let load = async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
         Ok(ServiceMap::default())
     };
 
@@ -241,6 +229,10 @@ async fn config_reload_wait_keeps_draining_process_events() -> eyre::Result<()> 
         .map_err(|err| eyre::eyre!(err))?;
 
     assert!(loaded.is_empty());
+    assert!(
+        events_rx.is_empty(),
+        "the scheduler took no process event during the config reload"
+    );
     Ok(())
 }
 
@@ -248,7 +240,7 @@ async fn config_reload_wait_keeps_draining_process_events() -> eyre::Result<()> 
 async fn config_reload_wait_yields_to_session_shutdown() -> eyre::Result<()> {
     let services = ServiceMap::default();
     let (_reader, writer) = crate::model::new(crate::initial_model_entries(&services));
-    let (events_tx, mut events_rx) = mpsc::channel(1);
+    let (events_tx, mut events_rx) = mpsc::unbounded_channel();
     let (test_events_tx, _test_events_rx) = mpsc::channel(1);
     let shutdown = CancellationToken::new();
     let mut runtime = SchedulerRuntime::new(
@@ -696,24 +688,23 @@ fn roster_entry_state_classifies_origin_and_retirement() -> eyre::Result<()> {
     Ok(())
 }
 
-#[test]
-fn failed_start_advances_generation_and_records_exit() {
+#[tokio::test]
+async fn failed_start_advances_generation_and_records_exit() {
     let mut runtime = ServiceRuntime::new(ServiceRuntimeInit {
         restart_policy: &crate::service::RestartPolicy::Never,
         startup_mode: StartupMode::Enabled,
     });
-    runtime.mark_starting();
-    let run_id = runtime.allocate_run_id();
+    admit_dummy_run(&mut runtime);
 
-    runtime.finish_failed_start(&crate::ServiceSpec::default(), run_id, -1);
+    finish_run(&mut runtime, &crate::ServiceSpec::default(), -1);
 
     assert_eq!(runtime.run_generation(), 1);
     assert_eq!(runtime.last_exit_code, Some(-1));
     assert!(matches!(runtime.state, State::Exited { exit_code: -1 }));
 }
 
-#[test]
-fn project_snapshot_reports_runtime_identity_and_config_drift() -> eyre::Result<()> {
+#[tokio::test]
+async fn project_snapshot_reports_runtime_identity_and_config_drift() -> eyre::Result<()> {
     let mut service = Service::new(
         "svc",
         Path::new("."),
@@ -722,7 +713,7 @@ fn project_snapshot_reports_runtime_identity_and_config_drift() -> eyre::Result<
     let spec = service.spec.clone();
     let mut runtime = ServiceRuntime::new(ServiceRuntimeInit::from(&service));
     runtime.run_config = Some(RunConfig::from(&service));
-    start_dummy_run(&mut runtime)?;
+    start_dummy_run(&mut runtime);
 
     let (running, _) = project_snapshot(&service, &runtime);
     assert_eq!(running.pid, Some(42));
@@ -742,7 +733,7 @@ fn project_snapshot_reports_runtime_identity_and_config_drift() -> eyre::Result<
     assert!(stale.config_stale);
     assert_eq!(stale.command, vec!["sh", "-c", "sleep 60"]);
 
-    runtime.finish_current_run(&spec, 0);
+    finish_run(&mut runtime, &spec, 0);
     let (exited, uptime_started_at) = project_snapshot(&service, &runtime);
     assert_eq!(exited.pid, None);
     assert_eq!(exited.started_at_unix_ms, None);
@@ -752,8 +743,8 @@ fn project_snapshot_reports_runtime_identity_and_config_drift() -> eyre::Result<
 
 /// A change that only reaches the process through its environment or its probe loop still needs
 /// a restart, so it marks a live run stale like a command change does.
-#[test]
-fn project_snapshot_reports_environment_and_healthcheck_drift() -> eyre::Result<()> {
+#[tokio::test]
+async fn project_snapshot_reports_environment_and_healthcheck_drift() -> eyre::Result<()> {
     let mut service = Service::new(
         "svc",
         Path::new("."),
@@ -765,7 +756,7 @@ fn project_snapshot_reports_environment_and_healthcheck_drift() -> eyre::Result<
     });
     let mut runtime = ServiceRuntime::new(ServiceRuntimeInit::from(&service));
     runtime.run_config = Some(RunConfig::from(&service));
-    start_dummy_run(&mut runtime)?;
+    start_dummy_run(&mut runtime);
 
     // An environment entry
     let mut changed_environment = service.clone();
@@ -800,7 +791,7 @@ fn project_snapshot_reports_environment_and_healthcheck_drift() -> eyre::Result<
     assert!(!project_snapshot(&service, &runtime).0.config_stale);
 
     // Once the run ended, the next start runs the current definition, so nothing is stale.
-    runtime.finish_current_run(&service.spec, 0);
+    finish_run(&mut runtime, &service.spec, 0);
     assert!(
         !project_snapshot(&changed_environment, &runtime)
             .0
@@ -809,15 +800,15 @@ fn project_snapshot_reports_environment_and_healthcheck_drift() -> eyre::Result<
     Ok(())
 }
 
-#[test]
-fn project_snapshot_reports_active_restart_backoff() -> eyre::Result<()> {
+#[tokio::test]
+async fn project_snapshot_reports_active_restart_backoff() -> eyre::Result<()> {
     let mut config = service_config("svc", ("false", &[]));
     config.restart_policy = crate::service::RestartPolicy::Always;
     let service = Service::new("svc", Path::new("."), config)?;
     let mut runtime = ServiceRuntime::new(ServiceRuntimeInit::from(&service));
     runtime.run_config = Some(RunConfig::from(&service));
-    start_dummy_run(&mut runtime)?;
-    runtime.finish_current_run(&service.spec, 1);
+    start_dummy_run(&mut runtime);
+    finish_run(&mut runtime, &service.spec, 1);
 
     let (snapshot, _) = project_snapshot(&service, &runtime);
 
@@ -829,22 +820,51 @@ fn project_snapshot_reports_active_restart_backoff() -> eyre::Result<()> {
     Ok(())
 }
 
-/// Builds a run with inert PTY handles so lifecycle tests do not need a child process.
-fn start_dummy_run(runtime: &mut ServiceRuntime) -> eyre::Result<RunId> {
-    runtime.mark_starting();
+/// Admits a run without a task that launches anything.
+fn admit_dummy_run(runtime: &mut ServiceRuntime) -> RunId {
     let run_id = runtime.allocate_run_id();
-    runtime.mark_started(RunningService {
+    runtime.mark_starting(RunningService {
         run_id,
-        pid: Some(42),
+        pid: None,
         terminate: CancellationToken::new(),
-        log_reader: Some(pty::LogReaderHandle::test_dummy()),
-        pty: pty::PtyHandles::test_dummy()?,
-        since: tokio::time::Instant::now(),
-        exited_at: None,
+        pty: None,
+        since: None,
         stop_requested: false,
         resource: None,
+        reader_finished: false,
+        task: tokio::spawn(async {}),
     });
-    Ok(run_id)
+    run_id
+}
+
+/// Admits a run and starts it with inert PTY handles, so lifecycle tests do not need a child
+/// process.
+fn start_dummy_run(runtime: &mut ServiceRuntime) -> RunId {
+    let run_id = admit_dummy_run(runtime);
+    runtime.mark_started(
+        Some(42),
+        tokio::time::Instant::now(),
+        pty::PtyHandles::test_dummy(),
+    );
+    run_id
+}
+
+/// Ends the current run with `exit_code`, as its task reports it: its process exited now, and its
+/// reader still drains.
+fn finish_run(runtime: &mut ServiceRuntime, spec: &crate::ServiceSpec, exit_code: i32) {
+    let now = tokio::time::Instant::now();
+    runtime.finish_current_run(
+        spec,
+        exit_code,
+        &mut RunEnd {
+            exit_code: Some(exit_code),
+            exited_at: now,
+            finished_at: now,
+            cleanup: None,
+            launch_failed: false,
+            log_reader: Some(pty::LogReaderHandle::test_dummy()),
+        },
+    );
 }
 
 // Cancelling an expired reader must retain its run ID until completion; otherwise eviction and
@@ -858,8 +878,8 @@ async fn post_exit_drain_cap_keeps_run_reserved_until_reader_finishes() -> eyre:
         startup_mode: StartupMode::Enabled,
     });
 
-    let run_id = start_dummy_run(&mut runtime)?;
-    runtime.finish_current_run(&spec_for(&policy), 0);
+    let run_id = start_dummy_run(&mut runtime);
+    finish_run(&mut runtime, &spec_for(&policy), 0);
     assert_eq!(runtime.draining_log_readers.len(), 1);
 
     runtime.cancel_due_drains(&service_id, tokio::time::Instant::now());
@@ -888,14 +908,14 @@ async fn log_reader_finished_leaves_no_draining_handle_in_either_order() -> eyre
     });
 
     // Reader finishes first (EOF/cancel before the exit is processed).
-    let run_id = start_dummy_run(&mut runtime)?;
+    let run_id = start_dummy_run(&mut runtime);
     runtime.finish_log_reader(run_id);
-    runtime.finish_current_run(&spec_for(&policy), 0);
+    finish_run(&mut runtime, &spec_for(&policy), 0);
     assert!(runtime.draining_log_readers.is_empty());
 
     // Exit is processed first; the reader keeps draining until its finish event removes it.
-    let run_id = start_dummy_run(&mut runtime)?;
-    runtime.finish_current_run(&spec_for(&policy), 0);
+    let run_id = start_dummy_run(&mut runtime);
+    finish_run(&mut runtime, &spec_for(&policy), 0);
     assert_eq!(runtime.draining_log_readers.len(), 1);
     runtime.finish_log_reader(run_id);
     assert!(runtime.draining_log_readers.is_empty());
@@ -2282,14 +2302,9 @@ async fn reconcile_dry_run_and_apply_cover_add_remove_change_reload_and_revival(
     let harness = spawn_harness(services, Some(reload_config(&config_path)?));
     wait_for_log(&harness.reader, "x", "x-old").await?;
     wait_for_log(&harness.reader, "y", "y-old").await?;
-    let before_x = harness
-        .reader
-        .service("x")
-        .ok_or_else(|| eyre::eyre!("missing x"))?;
-    let before_y = harness
-        .reader
-        .service("y")
-        .ok_or_else(|| eyre::eyre!("missing y"))?;
+    // The output can arrive before the run's start is applied, which sets the pid.
+    let before_x = wait_until(&harness.reader, "x", |snapshot| snapshot.pid.is_some()).await?;
+    let before_y = wait_until(&harness.reader, "y", |snapshot| snapshot.pid.is_some()).await?;
 
     fs::write(
         &config_path,
@@ -2780,10 +2795,8 @@ async fn reconcile_applies_log_display_without_a_restart() -> eyre::Result<()> {
     let services = services_from_config_path(&config_path)?;
     let harness = spawn_harness(services, Some(reload_config(&config_path)?));
     wait_for_log(&harness.reader, "svc", "ready").await?;
-    let before = harness
-        .reader
-        .service("svc")
-        .ok_or_else(|| eyre::eyre!("missing svc"))?;
+    // The output can arrive before the run's start is applied, which sets the pid.
+    let before = wait_until(&harness.reader, "svc", |snapshot| snapshot.pid.is_some()).await?;
     // The configured settings are visible from the first snapshot on.
     assert_eq!(before.log_display.level, Some(StructuredLogLevel::Warn));
 
@@ -3516,7 +3529,7 @@ async fn disable_kills_running_service() -> eyre::Result<()> {
 
     let shutdown = CancellationToken::new();
     let (test_events_tx, test_events_rx) = mpsc::channel(64);
-    let (events_tx, events_rx) = mpsc::channel(64);
+    let (events_tx, events_rx) = mpsc::unbounded_channel();
     let (commands_tx, commands_rx) = mpsc::channel(64);
 
     let handle = tokio::spawn({
@@ -3579,7 +3592,7 @@ async fn shutdown_drains_running_service() -> eyre::Result<()> {
 
     let shutdown = CancellationToken::new();
     let (test_events_tx, test_events_rx) = mpsc::channel(64);
-    let (events_tx, events_rx) = mpsc::channel(64);
+    let (events_tx, events_rx) = mpsc::unbounded_channel();
     let (_commands_tx, commands_rx) = mpsc::channel(64);
 
     let handle = tokio::spawn({
@@ -3645,7 +3658,7 @@ async fn restart_restarts_service() -> eyre::Result<()> {
 
     let shutdown = CancellationToken::new();
     let (test_events_tx, test_events_rx) = mpsc::channel(64);
-    let (events_tx, events_rx) = mpsc::channel(64);
+    let (events_tx, events_rx) = mpsc::unbounded_channel();
     let (commands_tx, commands_rx) = mpsc::channel(64);
 
     let handle = tokio::spawn({
@@ -4382,7 +4395,7 @@ async fn auto_restarts_failing_service_without_manual_command() -> eyre::Result<
 
     let shutdown = CancellationToken::new();
     let (test_events_tx, test_events_rx) = mpsc::channel(256);
-    let (events_tx, events_rx) = mpsc::channel(256);
+    let (events_tx, events_rx) = mpsc::unbounded_channel();
     let (_commands_tx, commands_rx) = mpsc::channel(256);
 
     let handle = tokio::spawn({
@@ -4669,7 +4682,7 @@ async fn pty_reader_exits_after_child_exit_when_grandchild_holds_slave() -> eyre
 
     let shutdown = CancellationToken::new();
     let (test_events_tx, test_events_rx) = mpsc::channel(128);
-    let (events_tx, events_rx) = mpsc::channel(128);
+    let (events_tx, events_rx) = mpsc::unbounded_channel();
     let (_commands_tx, commands_rx) = mpsc::channel(128);
 
     let handle = tokio::spawn({
@@ -4735,7 +4748,7 @@ async fn enable_after_disable_starts_service_again() -> eyre::Result<()> {
 
     let shutdown = CancellationToken::new();
     let (test_events_tx, test_events_rx) = mpsc::channel(128);
-    let (events_tx, events_rx) = mpsc::channel(128);
+    let (events_tx, events_rx) = mpsc::unbounded_channel();
     let (commands_tx, commands_rx) = mpsc::channel(128);
 
     let handle = tokio::spawn({
@@ -4840,7 +4853,7 @@ async fn restart_disabled_service_does_not_reenable_or_clear_logs() -> eyre::Res
 
     let shutdown = CancellationToken::new();
     let (test_events_tx, test_events_rx) = mpsc::channel(128);
-    let (events_tx, events_rx) = mpsc::channel(128);
+    let (events_tx, events_rx) = mpsc::unbounded_channel();
     let (commands_tx, commands_rx) = mpsc::channel(128);
 
     let handle = tokio::spawn({
@@ -4924,7 +4937,7 @@ async fn restart_all_skips_disabled_services() -> eyre::Result<()> {
 
     let shutdown = CancellationToken::new();
     let (test_events_tx, test_events_rx) = mpsc::channel(256);
-    let (events_tx, events_rx) = mpsc::channel(256);
+    let (events_tx, events_rx) = mpsc::unbounded_channel();
     let (commands_tx, commands_rx) = mpsc::channel(256);
 
     let handle = tokio::spawn({
@@ -5030,7 +5043,7 @@ async fn disabling_dependency_blocks_pending_dependents_immediately() -> eyre::R
 
     let shutdown = CancellationToken::new();
     let (test_events_tx, test_events_rx) = mpsc::channel(256);
-    let (events_tx, events_rx) = mpsc::channel(256);
+    let (events_tx, events_rx) = mpsc::unbounded_channel();
     let (commands_tx, commands_rx) = mpsc::channel(256);
 
     let handle = tokio::spawn({
@@ -5048,8 +5061,15 @@ async fn disabling_dependency_blocks_pending_dependents_immediately() -> eyre::R
         }
     });
 
-    let (event, mut test_events_rx) = recv_event(test_events_rx).await?;
-    assert!(matches!(event, Event::Started { service_id } if service_id == "dep"));
+    // `dep` and `gate` launch side by side, so either may start first.
+    let mut test_events_rx = test_events_rx;
+    loop {
+        let (event, next_rx) = recv_event(test_events_rx).await?;
+        test_events_rx = next_rx;
+        if matches!(event, Event::Started { service_id } if service_id == "dep") {
+            break;
+        }
+    }
 
     commands_tx
         .send(Command::disable("dep".to_string()))
@@ -5515,7 +5535,7 @@ async fn depends_on_service_healthy_delays_start() -> eyre::Result<()> {
 
     let shutdown = CancellationToken::new();
     let (test_events_tx, test_events_rx) = mpsc::channel(256);
-    let (events_tx, events_rx) = mpsc::channel(256);
+    let (events_tx, events_rx) = mpsc::unbounded_channel();
     let (_commands_tx, commands_rx) = mpsc::channel(256);
 
     let handle = tokio::spawn({
@@ -6127,30 +6147,41 @@ async fn slow_cleanups_do_not_make_crash_loops_look_stable() -> eyre::Result<()>
             startup_mode: StartupMode::Enabled,
         })
     };
-    // Moves the whole run into the past, as if `by` passed since it started.
-    let age = |runtime: &mut ServiceRuntime, by: Duration| -> eyre::Result<()> {
+    // Moves the run's start into the past, as if `by` passed since, and returns the start.
+    let age = |runtime: &mut ServiceRuntime, by: Duration| -> eyre::Result<tokio::time::Instant> {
         let running = runtime
             .running
             .as_mut()
             .ok_or_else(|| eyre::eyre!("no running run"))?;
-        let earlier = |instant: tokio::time::Instant| {
-            instant
-                .checked_sub(by)
-                .ok_or_else(|| eyre::eyre!("the clock cannot go back {by:?}"))
-        };
-        running.since = earlier(running.since)?;
-        running.exited_at = running.exited_at.map(earlier).transpose()?;
-        Ok(())
+        let since = running
+            .since
+            .and_then(|since| since.checked_sub(by))
+            .ok_or_else(|| eyre::eyre!("the clock cannot go back {by:?}"))?;
+        running.since = Some(since);
+        Ok(since)
     };
     let slow = RESTART_BACKOFF_RESET * 3;
 
     // Processes that crash at once, with cleanups that take longer than the threshold
     let mut crashing = new_runtime();
     for _ in 0..2 {
-        start_dummy_run(&mut crashing)?;
+        start_dummy_run(&mut crashing);
+        let started = age(&mut crashing, slow)?;
         crashing.mark_cleanup_started(1);
-        age(&mut crashing, slow)?;
-        crashing.finish_current_run(&spec_for(&policy), 1);
+        let now = tokio::time::Instant::now();
+        crashing.finish_current_run(
+            &spec_for(&policy),
+            1,
+            &mut RunEnd {
+                exit_code: Some(1),
+                // The process crashed as it started, and its cleanup ran from then until now.
+                exited_at: started,
+                finished_at: now,
+                cleanup: None,
+                launch_failed: false,
+                log_reader: None,
+            },
+        );
         // The scheduling pass spends one attempt on the automatic restart.
         assert!(crashing.will_auto_restart(&policy, 1));
         crashing.restart.decrement_failure_restart(&policy);
@@ -6160,10 +6191,10 @@ async fn slow_cleanups_do_not_make_crash_loops_look_stable() -> eyre::Result<()>
     // Processes that themselves run past the threshold, cleanup or not
     let mut stable = new_runtime();
     for _ in 0..2 {
-        start_dummy_run(&mut stable)?;
+        start_dummy_run(&mut stable);
         age(&mut stable, slow)?;
         stable.mark_cleanup_started(1);
-        stable.finish_current_run(&spec_for(&policy), 1);
+        finish_run(&mut stable, &spec_for(&policy), 1);
         stable.restart.decrement_failure_restart(&policy);
     }
     assert!(stable.will_auto_restart(&policy, 1));
@@ -6709,8 +6740,8 @@ async fn a_job_fails_once_its_retries_are_spent() -> eyre::Result<()> {
     Ok(())
 }
 
-#[test]
-fn a_jobs_long_runs_do_not_refill_its_retries() -> eyre::Result<()> {
+#[tokio::test]
+async fn a_jobs_long_runs_do_not_refill_its_retries() -> eyre::Result<()> {
     let policy = RestartPolicy::OnFailure {
         max_attempts: Some(2),
     };
@@ -6723,14 +6754,13 @@ fn a_jobs_long_runs_do_not_refill_its_retries() -> eyre::Result<()> {
         startup_mode: StartupMode::Enabled,
     });
     for _ in 0..2 {
-        start_dummy_run(&mut runtime)?;
+        start_dummy_run(&mut runtime);
         if let Some(running) = runtime.running.as_mut() {
             running.since = running
                 .since
-                .checked_sub(RESTART_BACKOFF_RESET * 3)
-                .ok_or_else(|| eyre::eyre!("the clock cannot go back"))?;
+                .and_then(|since| since.checked_sub(RESTART_BACKOFF_RESET * 3));
         }
-        runtime.finish_current_run(&spec, 1);
+        finish_run(&mut runtime, &spec, 1);
         runtime.restart.decrement_failure_restart(&policy);
     }
     assert!(!runtime.will_auto_restart(&policy, 1));
@@ -6842,14 +6872,11 @@ async fn a_job_stopped_by_micromux_is_not_completed() -> eyre::Result<()> {
             .enable(Caller::Local, &"migrate".into())
             .await,
     )?;
-    let rerun = harness
-        .reader
-        .service("migrate")
-        .ok_or_else(|| eyre::eyre!("migrate vanished"))?;
-    assert_eq!(
-        (rerun.execution, rerun.run_generation),
-        (Execution::Running, 2)
-    );
+    let rerun = wait_until(&harness.reader, "migrate", |snapshot| {
+        snapshot.execution == Execution::Running
+    })
+    .await?;
+    assert_eq!(rerun.run_generation, 2);
     assert_ne!(
         harness.reader.service("api").map(|api| api.execution),
         Some(Execution::Running)
@@ -6903,12 +6930,12 @@ async fn enabling_an_enabled_job_keeps_its_requested_run() -> eyre::Result<()> {
     Ok(())
 }
 
-#[test]
-fn a_job_whose_rerun_was_requested_does_not_report_its_last_completion() -> eyre::Result<()> {
+#[tokio::test]
+async fn a_job_whose_rerun_was_requested_does_not_report_its_last_completion() -> eyre::Result<()> {
     let service = job("seed", "true", |_| {})?;
     let mut runtime = ServiceRuntime::new(ServiceRuntimeInit::from(&service));
-    start_dummy_run(&mut runtime)?;
-    runtime.finish_current_run(&service.spec, 0);
+    start_dummy_run(&mut runtime);
+    finish_run(&mut runtime, &service.spec, 0);
     assert_eq!(
         project_snapshot(&service, &runtime).0.execution,
         Execution::Completed
@@ -6936,15 +6963,15 @@ fn a_job_whose_rerun_was_requested_does_not_report_its_last_completion() -> eyre
     Ok(())
 }
 
-#[test]
-fn a_stopped_job_run_that_exits_zero_is_pending_again() -> eyre::Result<()> {
+#[tokio::test]
+async fn a_stopped_job_run_that_exits_zero_is_pending_again() -> eyre::Result<()> {
     let service = job("migrate", "true", |_| {})?;
     let mut runtime = ServiceRuntime::new(ServiceRuntimeInit::from(&service));
-    start_dummy_run(&mut runtime)?;
+    start_dummy_run(&mut runtime);
     if let Some(running) = runtime.running.as_mut() {
         running.cancel();
     }
-    runtime.finish_current_run(&service.spec, 0);
+    finish_run(&mut runtime, &service.spec, 0);
 
     assert!(matches!(runtime.state, State::Pending));
     assert_eq!(
@@ -7465,9 +7492,9 @@ mod reservations {
     fn unscheduled(
         services: &ServiceMap,
         session: &Arc<SessionContext>,
-    ) -> (SchedulerRuntime, mpsc::Receiver<ProcessEvent>) {
+    ) -> (SchedulerRuntime, mpsc::UnboundedReceiver<ProcessEvent>) {
         let (_reader, writer) = crate::model::new(crate::initial_model_entries(services));
-        let (events_tx, events_rx) = mpsc::channel(8);
+        let (events_tx, events_rx) = mpsc::unbounded_channel();
         let (test_events_tx, _test_events_rx) = mpsc::channel(8);
         let runtime = SchedulerRuntime::new(
             services,
@@ -7587,7 +7614,7 @@ mod reservations {
             .services
             .get_mut("app")
             .ok_or_else(|| eyre::eyre!("app runtime is missing"))?;
-        start_dummy_run(app)?;
+        start_dummy_run(app);
         if let Some(running) = &mut app.running {
             running.resource = Some("desk".to_string());
         }
@@ -7648,7 +7675,7 @@ mod reservations {
             .map(|service| service.spec.clone())
             .ok_or_else(|| eyre::eyre!("app is missing"))?;
         if let Some(app) = runtime.services.get_mut("app") {
-            app.finish_current_run(&spec, 0);
+            finish_run(app, &spec, 0);
         }
         runtime.give_up_claims(&services, &mut events_rx).await;
         assert_eq!(runtime.claims.get("desk"), None);
@@ -8538,7 +8565,7 @@ mod reservations {
 
     /// A pass that ends at taking a resource still visits every service first, so the reply to a
     /// command, sent after that pass, shows a dependent past it with its dependency failure
-    /// cleared.
+    /// cleared, and the pass after the dependency's start admits it.
     #[tokio::test]
     async fn a_reply_sees_every_dependent_although_the_pass_takes_a_resource() -> eyre::Result<()> {
         let root = tempfile::tempdir()?;
@@ -8571,12 +8598,35 @@ mod reservations {
         };
         assert!(api_failure(&runtime).is_some());
 
-        // The one pass after `enable db`, which a reply follows, ends at taking `gpu`.
+        // The one pass after `enable db`, which a reply follows, admits `db`.
         accepted(Ok(runtime
             .apply_enable(&mut services, &mut events_rx, &Caller::Local, &"db".into())
             .await))?;
-        assert!(runtime.start_ready(&services, &mut events_rx).await);
-        assert_eq!(api_failure(&runtime), None);
+        runtime.start_ready(&services, &mut events_rx).await;
+        let cleared = api_failure(&runtime);
+        // The pass after `db` started ends at taking `gpu` for `cache`, and admits `api` past it.
+        loop {
+            let event = timeout(Duration::from_secs(10), events_rx.recv())
+                .await?
+                .ok_or_else(|| eyre::eyre!("the scheduler's queue closed"))?;
+            let started =
+                matches!(&event, ProcessEvent::Started { service_id, .. } if service_id == "db");
+            runtime.handle_event(&services, event);
+            if started {
+                break;
+            }
+        }
+        let took = runtime.start_ready(&services, &mut events_rx).await;
+
+        assert_eq!(cleared, None);
+        assert!(took, "the pass did not take the resource");
+        assert!(
+            runtime
+                .services
+                .get("api")
+                .is_some_and(|api| api.running.is_some()),
+            "the pass that took the resource did not admit `api` past it"
+        );
         runtime.cancel_all_running();
         Ok(())
     }
@@ -8692,7 +8742,7 @@ mod reservations {
             .services
             .get_mut("app")
             .ok_or_else(|| eyre::eyre!("app runtime is missing"))?;
-        start_dummy_run(app)?;
+        start_dummy_run(app);
         if let Some(running) = &mut app.running {
             running.resource = Some("desk".to_string());
         }
@@ -8762,7 +8812,7 @@ mod reservations {
             .map(|service| service.spec.clone())
             .ok_or_else(|| eyre::eyre!("app is missing"))?;
         if let Some(app) = runtime.services.get_mut("app") {
-            app.finish_current_run(&spec, 0);
+            finish_run(app, &spec, 0);
         }
         runtime.poll_reservations(&services, &mut events_rx).await;
         assert_eq!(runtime.claims.get("desk"), None);
@@ -8801,7 +8851,7 @@ mod reservations {
             .services
             .get_mut("viewer")
             .ok_or_else(|| eyre::eyre!("viewer runtime is missing"))?;
-        start_dummy_run(viewer)?;
+        start_dummy_run(viewer);
         if let Some(running) = &mut viewer.running {
             running.resource = Some("display".to_string());
         }
@@ -8813,6 +8863,827 @@ mod reservations {
             display.map(|owner| owner.claim.session_name),
             Some("own".to_string())
         );
+        Ok(())
+    }
+
+    /// A dependency that starts and exits while the scheduling pass that admitted it waits for
+    /// the reservation store still starts its dependent, though the pass changed nothing in the
+    /// store and leaves the scheduler to pick its next wake from the queued exit.
+    #[tokio::test]
+    async fn a_start_taken_in_by_a_store_await_gets_its_scan_first() -> eyre::Result<()> {
+        let root = tempfile::tempdir()?;
+        let registry_dir = root.path().join("registry");
+        let own = registered(&crate::PortRegistry::at(&registry_dir), root.path(), "own")?;
+        let go = root.path().join("go");
+        // `holder` needs `desk` until it completes, which admits `blip`, which exits at once,
+        // and `app` waits for `blip` to start.
+        // A descendant keeps `blip`'s terminal open for a while, so its reader ends after its
+        // exit, and the exit is the first run event the scheduler takes after the start.
+        let script = format!("while [ ! -e {} ]; do sleep 0.05; done", go.display());
+        let mut holder = service_config("holder", ("sh", &["-c", &script]));
+        holder.resource = Some(spanned_string("desk"));
+        let mut blip = service_config("blip", ("sh", &["-c", "trap '' HUP; sleep 2 & exit 0"]));
+        blip.depends_on = vec![depends_on(
+            "holder",
+            config::DependencyCondition::CompletedSuccessfully,
+        )];
+        let mut app = service_config("app", ("sh", &["-c", "sleep 60"]));
+        app.depends_on = vec![depends_on("blip", config::DependencyCondition::Started)];
+        let harness = harness(
+            roster([
+                Service::new("holder", Path::new("."), holder)?,
+                Service::new("blip", Path::new("."), blip)?,
+                Service::new("app", Path::new("."), app)?,
+            ]),
+            Arc::clone(&own),
+        );
+        running(&harness, "holder").await?;
+        held_by(store(&own)?, "desk", Some("own")).await?;
+
+        // With the registry locked, the pass after `holder` completed admits `blip`, then waits
+        // the lock's timeout out to give `desk` up, meanwhile taking in `blip`'s start but not
+        // its exit, and ends having changed nothing.
+        let registry_lock = fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(registry_dir.join("registry.lock"))?;
+        registry_lock.lock()?;
+        fs::write(&go, "")?;
+        // The owed scan runs as soon as that pass ended, about five seconds from now, not at the
+        // reservation poll two seconds later, after which the next try times out first.
+        let started = wait_within(&harness.reader, "app", Duration::from_secs(9), |app| {
+            app.execution == Execution::Running
+        })
+        .await;
+        drop(registry_lock);
+
+        started?;
+        stop(harness).await
+    }
+}
+
+/// A run's task launches it, so a launch that is slow or stuck holds up nothing else, and a run's
+/// start counts for its dependents only while that run is still wanted.
+mod launches {
+    use super::*;
+    use similar_asserts::assert_eq;
+
+    fn roster(services: impl IntoIterator<Item = Service>) -> ServiceMap {
+        services
+            .into_iter()
+            .map(|service| (service.id.clone(), service))
+            .collect()
+    }
+
+    fn sleeper(id: &str) -> eyre::Result<Service> {
+        Ok(Service::new(
+            id,
+            Path::new("."),
+            service_config(id, ("sh", &["-c", "sleep 60"])),
+        )?)
+    }
+
+    /// A service that writes its pid to `pid_file`, then sleeps, and stops within a short grace.
+    fn recorded(id: &str, pid_file: &Path) -> eyre::Result<Service> {
+        let script = format!("echo $$ > {}; exec sleep 60", pid_file.display());
+        let mut config = service_config(id, ("sh", &["-c", &script]));
+        config.stop_grace_period.inner = Duration::from_millis(100);
+        Ok(Service::new(id, Path::new("."), config)?)
+    }
+
+    /// `app`, which waits for `dependency` to start.
+    fn started_dependent(dependency: &str) -> eyre::Result<Service> {
+        let mut app = service_config("app", ("sh", &["-c", "sleep 60"]));
+        app.depends_on = vec![depends_on(dependency, config::DependencyCondition::Started)];
+        Ok(Service::new("app", Path::new("."), app)?)
+    }
+
+    /// Waits for the pid that a process writes to `path`.
+    async fn pid_in(path: &Path) -> eyre::Result<i32> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(pid) = fs::read_to_string(path)
+                .ok()
+                .and_then(|pid| pid.trim().parse().ok())
+            {
+                return Ok(pid);
+            }
+            eyre::ensure!(
+                tokio::time::Instant::now() < deadline,
+                "nothing wrote its pid to {}",
+                path.display()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// A scheduler of `services` that a test drives by hand, with the receiver of its process
+    /// events.
+    fn scheduler(
+        services: &ServiceMap,
+    ) -> (SchedulerRuntime, mpsc::UnboundedReceiver<ProcessEvent>) {
+        let (_reader, writer) = crate::model::new(crate::initial_model_entries(services));
+        let (events_tx, events_rx) = mpsc::unbounded_channel();
+        let (test_events_tx, _test_events_rx) = mpsc::channel(16);
+        let runtime = SchedulerRuntime::new(
+            services,
+            SchedulerResources {
+                reload_config: None,
+                events_tx,
+                test_events: TestEventSink::new(test_events_tx),
+                writer,
+                shutdown: CancellationToken::new(),
+                config_dir: PathBuf::new(),
+                session_env_files: crate::SessionEnvFiles::default(),
+                dynamic_policy: DynamicServicesPolicy::default(),
+                session: std::sync::Arc::new(crate::session::SessionContext::unconfigured()),
+                session_status: unrouted_session_status(),
+                default_log_retention: crate::LogRetention::default(),
+                default_log_display: crate::LogDisplay::default(),
+            },
+        );
+        (runtime, events_rx)
+    }
+
+    /// Takes the scheduler's process events until one of `id` that `matches` accepts was handled.
+    async fn handle_until(
+        runtime: &mut SchedulerRuntime,
+        services: &ServiceMap,
+        events_rx: &mut mpsc::UnboundedReceiver<ProcessEvent>,
+        id: &str,
+        matches: impl Fn(&ProcessEvent) -> bool,
+    ) -> eyre::Result<()> {
+        loop {
+            let event = timeout(Duration::from_secs(10), events_rx.recv())
+                .await?
+                .ok_or_else(|| eyre::eyre!("the scheduler's queue closed"))?;
+            let found = event.service_id() == id && matches(&event);
+            runtime.handle_event(services, event);
+            if found {
+                return Ok(());
+            }
+        }
+    }
+
+    /// While one launch is stuck, on a runtime with a single blocking thread, other services
+    /// start, exit and stop, commands get their replies, and the session stops within its drain,
+    /// after which the stuck launch's process is gone once the launch ends.
+    #[test]
+    fn a_stalled_launch_holds_up_nothing_else() -> eyre::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let pid_file = dir.path().join("stalled");
+        let mut blip = service_config("blip", ("sh", &["-c", "sleep 0.2"]));
+        blip.startup_mode = StartupMode::Disabled;
+        let mut other = service_config("other", ("sh", &["-c", "sleep 60"]));
+        other.startup_mode = StartupMode::Disabled;
+        let services = roster([
+            recorded("stalled", &pid_file)?,
+            Service::new("blip", Path::new("."), blip)?,
+            Service::new("other", Path::new("."), other)?,
+        ]);
+        let stall = pty::stalls::stall("stalled", pty::stalls::Stage::Spawned);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()?;
+        let pid = runtime.block_on(async {
+            let harness = spawn_harness(services, None);
+            // The stuck launch spawned its process already, as during a slow `exec`.
+            let pid = pid_in(&pid_file).await?;
+
+            for id in ["other", "blip"] {
+                let enabled = timeout(
+                    Duration::from_secs(5),
+                    harness.control.enable(Caller::Local, &id.into()),
+                )
+                .await
+                .map_err(|_| eyre::eyre!("a command waited for a stuck launch"))?;
+                accepted(enabled)?;
+            }
+            wait_until(&harness.reader, "other", |snapshot| {
+                snapshot.execution == Execution::Running
+            })
+            .await?;
+            wait_until(&harness.reader, "blip", |snapshot| {
+                snapshot.last_exit_code == Some(0)
+            })
+            .await?;
+            accepted(
+                timeout(
+                    Duration::from_secs(5),
+                    harness.control.disable(Caller::Local, &"other".into()),
+                )
+                .await?,
+            )?;
+            wait_until(&harness.reader, "other", |snapshot| {
+                snapshot.execution == Execution::Exited
+            })
+            .await?;
+            assert_eq!(
+                harness
+                    .reader
+                    .service("stalled")
+                    .map(|snapshot| snapshot.execution),
+                Some(Execution::Starting)
+            );
+
+            // The drain grants the stuck run its stop grace plus fixed margins, about six
+            // seconds here.
+            harness.shutdown.cancel();
+            timeout(Duration::from_secs(10), harness.handle)
+                .await
+                .map_err(|_| eyre::eyre!("the session did not stop during a stuck launch"))???;
+            // No run's task outlives the scheduler, though the runtime keeps running.
+            let metrics = tokio::runtime::Handle::current().metrics();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            while metrics.num_alive_tasks() > 0 && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(metrics.num_alive_tasks(), 0);
+            eyre::Ok(pid)
+        })?;
+        drop(runtime);
+
+        // The launch gets through only after its run's task is gone, so its process has no
+        // owner left but the reaper.
+        drop(stall);
+        assert!(
+            wait_reaped(pid),
+            "the stuck launch's process {pid} outlived its run"
+        );
+        Ok(())
+    }
+
+    /// Waits up to `limit` for an event of `id` that `predicate` accepts.
+    async fn wait_for_event(
+        reader: &crate::model::SessionModelReader,
+        id: &str,
+        limit: Duration,
+        mut predicate: impl FnMut(&ServiceEvent) -> bool,
+    ) -> eyre::Result<ServiceEvent> {
+        let deadline = tokio::time::Instant::now() + limit;
+        loop {
+            if let Some(event) = reader
+                .events(id, None, None)
+                .0
+                .into_iter()
+                .find(&mut predicate)
+            {
+                return Ok(event);
+            }
+            eyre::ensure!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for an event of `{id}`"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// A launch that outlasts its deadline fails at once, while its run keeps its slot and the
+    /// process the launch started late, and once the launch gets through, the run kills and reaps
+    /// that process and closes with the failed start's backoff.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_launch_past_its_deadline_fails_at_once_and_reaps_its_late_process()
+    -> eyre::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let pid_file = dir.path().join("late");
+        let mut service = recorded("late", &pid_file)?;
+        service.spec.restart = crate::service::RestartPolicy::Always;
+        let stall = pty::stalls::stall("late", pty::stalls::Stage::Spawned);
+        let harness = spawn_harness(roster([service]), None);
+        // The launch is stuck right after its spawn, so its process runs meanwhile; the pid is
+        // read before any retry could write its own.
+        let pid = pid_in(&pid_file).await?;
+
+        // The deadline fails the launch while it is still stuck; the run and its process stay.
+        let spawn_failed = wait_for_event(
+            &harness.reader,
+            "late",
+            pty::LAUNCH_TIMEOUT + Duration::from_secs(5),
+            |event| event.kind == ServiceEventKind::SpawnFailed,
+        )
+        .await?;
+        let pinned = harness
+            .reader
+            .service("late")
+            .ok_or_else(|| eyre::eyre!("late vanished"))?;
+        let alive_after_failure =
+            nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_ok();
+        assert_eq!(
+            spawn_failed.detail,
+            format!(
+                "failed to spawn service: the service did not start within {:?}",
+                pty::LAUNCH_TIMEOUT
+            )
+        );
+        assert_eq!(
+            (
+                pinned.execution,
+                pinned.run_generation,
+                pinned.last_exit_code
+            ),
+            (Execution::Stopping, 1, None)
+        );
+        assert!(
+            alive_after_failure,
+            "the failed launch let its process go early"
+        );
+
+        // The late process is torn down, and the attempt closes and backs off.
+        drop(stall);
+        let exited = wait_for_event(&harness.reader, "late", Duration::from_secs(5), |event| {
+            event.kind == ServiceEventKind::Exited
+        })
+        .await?;
+        assert!(
+            wait_reaped(pid),
+            "the attempt closed while its process was left"
+        );
+        assert_eq!(
+            (
+                exited.run_generation,
+                exited.exit_code,
+                exited.detail.as_str()
+            ),
+            (1, Some(-1), "service spawn failed")
+        );
+        wait_for_event(&harness.reader, "late", Duration::from_secs(5), |event| {
+            event.kind == ServiceEventKind::BackoffScheduled && event.run_generation == 1
+        })
+        .await?;
+
+        harness.shutdown.cancel();
+        harness.handle.await??;
+        Ok(())
+    }
+
+    /// A cleanup log that is a FIFO, which holds up whoever opens it for writing until the test
+    /// opens it too, as a hung filesystem would.
+    struct BlockedLog {
+        files: crate::spec::CleanupFiles,
+    }
+
+    impl BlockedLog {
+        fn new(dir: &Path, service_id: &str) -> eyre::Result<Self> {
+            let files = crate::cleanup::files_in(dir, service_id);
+            let made = std::process::Command::new("mkfifo")
+                .arg(&files.log)
+                .status()?;
+            eyre::ensure!(made.success(), "cannot make the log a FIFO");
+            Ok(Self { files })
+        }
+
+        /// Opens the log for reading and writing without waiting, which lets every open of it
+        /// through, and returns the end that reads what the cleanup writes.
+        fn open(&self) -> eyre::Result<fs::File> {
+            use std::os::unix::fs::OpenOptionsExt as _;
+
+            Ok(fs::File::options()
+                .read(true)
+                .write(true)
+                .custom_flags(nix::libc::O_NONBLOCK)
+                .open(&self.files.log)?)
+        }
+    }
+
+    /// A dependency whose process exited is no longer ready, though its teardown, here the open
+    /// of its cleanup's log on a hung filesystem, holds up its run's end: a dependent enabled
+    /// meanwhile does not start.
+    ///
+    /// The open blocks one thread of the runtime, and the scheduler goes on on another.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_exited_dependency_starts_no_dependent_during_its_teardown() -> eyre::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let pid_file = dir.path().join("dep");
+        let mut dep = recorded("dep", &pid_file)?;
+        let log = BlockedLog::new(dir.path(), "dep")?;
+        dep.spec.cleanup = Some(crate::spec::CleanupSpec {
+            command: vec!["true".to_string()],
+            timeout: Duration::from_secs(5),
+            files: Some(log.files.clone()),
+        });
+        let mut app = service_config("app", ("sh", &["-c", "sleep 60"]));
+        app.depends_on = vec![depends_on("dep", config::DependencyCondition::Started)];
+        app.startup_mode = StartupMode::Disabled;
+        let services = roster([dep, Service::new("app", Path::new("."), app)?]);
+        let (mut runtime, mut events_rx) = scheduler(&services);
+        runtime.start_ready(&services, &mut events_rx).await;
+        handle_until(&mut runtime, &services, &mut events_rx, "dep", |event| {
+            matches!(event, ProcessEvent::Started { .. })
+        })
+        .await?;
+
+        // A thread lets the log go once the test asks, or after a bound: a blocked thread can
+        // stall the runtime's timers, so an exit notice that waits for the cleanup would otherwise
+        // hold the test up for good.
+        // It keeps its end open for the rest of the process, so no later open of the log blocks,
+        // whichever way the test ends.
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let opener = std::thread::spawn(move || -> eyre::Result<bool> {
+            let waited = released.recv_timeout(Duration::from_secs(10));
+            std::mem::forget(log.open()?);
+            Ok(waited == Err(std::sync::mpsc::RecvTimeoutError::Timeout))
+        });
+
+        // The process exits on its own, after which its cleanup waits to open its log, and the
+        // scheduler learns of the exit meanwhile.
+        let pid = pid_in(&pid_file).await?;
+        nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(pid),
+            nix::sys::signal::Signal::SIGKILL,
+        )?;
+        handle_until(&mut runtime, &services, &mut events_rx, "dep", |event| {
+            matches!(event, ProcessEvent::CleanupStarted { .. })
+        })
+        .await?;
+        accepted(Ok(runtime
+            .apply_enable(
+                &mut services.clone(),
+                &mut events_rx,
+                &Caller::Local,
+                &"app".into(),
+            )
+            .await))?;
+        runtime.start_ready(&services, &mut events_rx).await;
+        let app_started = runtime
+            .services
+            .get("app")
+            .is_some_and(|app| app.running.is_some());
+
+        // The filesystem recovers, and the dependency's run ends.
+        drop(release);
+        let held_up = opener
+            .join()
+            .map_err(|_panic| eyre::eyre!("the log's opener panicked"))??;
+        handle_until(&mut runtime, &services, &mut events_rx, "dep", |event| {
+            matches!(event, ProcessEvent::Exited { .. })
+        })
+        .await?;
+
+        assert!(!held_up, "the exit was held up with the cleanup");
+        assert!(
+            !app_started,
+            "app started against a dependency that had exited"
+        );
+        runtime.cancel_all_running();
+        runtime.drain_on_shutdown(&services, &mut events_rx).await;
+        Ok(())
+    }
+
+    /// Waits up to ten seconds for `pid` to be gone and reaped.
+    fn wait_reaped(pid: i32) -> bool {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            if nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None)
+                == Err(nix::errno::Errno::ESRCH)
+            {
+                return true;
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// A dependency that exits right after its start still starts a dependent that waits for it
+    /// to start, though the scheduler takes the start and the exit within one store await.
+    #[tokio::test]
+    async fn a_dependency_that_exits_at_once_still_starts_its_dependent() -> eyre::Result<()> {
+        let services = roster([
+            Service::new(
+                "blip",
+                Path::new("."),
+                service_config("blip", ("sh", &["-c", "exit 0"])),
+            )?,
+            started_dependent("blip")?,
+        ]);
+        let (mut runtime, mut events_rx) = scheduler(&services);
+
+        // The first pass admits `blip`, whose start and exit then queue up.
+        runtime.start_ready(&services, &mut events_rx).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while events_rx.len() < 2 {
+            eyre::ensure!(
+                tokio::time::Instant::now() < deadline,
+                "blip never started and exited"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // A command's store await handles the queued events.
+        runtime
+            .await_handling_events(
+                &services,
+                &mut events_rx,
+                tokio::time::sleep(Duration::from_millis(50)),
+            )
+            .await;
+        runtime.start_ready(&services, &mut events_rx).await;
+
+        assert!(
+            runtime
+                .services
+                .get("app")
+                .is_some_and(|app| app.running.is_some()),
+            "the dependent never saw its dependency start"
+        );
+        runtime.cancel_all_running();
+        runtime.drain_on_shutdown(&services, &mut events_rx).await;
+        Ok(())
+    }
+
+    /// A dependency disabled while its launch is stuck starts no dependent, whose block names the
+    /// disabled dependency at once, and a restarted one starts no dependent until its next run
+    /// started.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dependency_stopped_during_its_launch_starts_no_dependent() -> eyre::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let pid_file = dir.path().join("stuck");
+        let services = roster([recorded("stuck", &pid_file)?, started_dependent("stuck")?]);
+        let (mut runtime, mut events_rx) = scheduler(&services);
+        let app_running = |runtime: &SchedulerRuntime| {
+            runtime
+                .services
+                .get("app")
+                .is_some_and(|app| app.running.is_some())
+        };
+
+        // Disabled while its launch is stuck right after the spawn
+        let stall = pty::stalls::stall("stuck", pty::stalls::Stage::Spawned);
+        runtime.start_ready(&services, &mut events_rx).await;
+        pid_in(&pid_file).await?;
+        accepted(Ok(runtime.apply_disable(
+            &services,
+            &Caller::Local,
+            &"stuck".into(),
+        )))?;
+        runtime.start_ready(&services, &mut events_rx).await;
+        let failure = runtime
+            .services
+            .get("app")
+            .and_then(|app| app.dependency_failure.clone())
+            .map(|failure| (failure.service, failure.reason));
+        drop(stall);
+        handle_until(&mut runtime, &services, &mut events_rx, "stuck", |event| {
+            matches!(event, ProcessEvent::Exited { .. })
+        })
+        .await?;
+        runtime.start_ready(&services, &mut events_rx).await;
+        assert_eq!(
+            failure,
+            Some((
+                "stuck".to_string(),
+                crate::model::DependencyFailureReason::Disabled
+            ))
+        );
+        assert!(!app_running(&runtime), "a disabled dependency started app");
+
+        // Restarted while its launch is stuck: the run it replaces started, the replacement not yet
+        accepted(Ok(runtime
+            .apply_enable(
+                &mut services.clone(),
+                &mut events_rx,
+                &Caller::Local,
+                &"stuck".into(),
+            )
+            .await))?;
+        runtime.start_ready(&services, &mut events_rx).await;
+        handle_until(&mut runtime, &services, &mut events_rx, "stuck", |event| {
+            matches!(event, ProcessEvent::Started { .. })
+        })
+        .await?;
+        let stall = pty::stalls::stall("stuck", pty::stalls::Stage::Spawned);
+        accepted(Ok(runtime
+            .apply_restart(
+                &mut services.clone(),
+                &mut events_rx,
+                &Caller::Local,
+                &"stuck".into(),
+            )
+            .await))?;
+        handle_until(&mut runtime, &services, &mut events_rx, "stuck", |event| {
+            matches!(event, ProcessEvent::Exited { .. })
+        })
+        .await?;
+        runtime.start_ready(&services, &mut events_rx).await;
+        let replacement = runtime
+            .services
+            .get("stuck")
+            .and_then(ServiceRuntime::current_run_id);
+        let started_early = app_running(&runtime);
+        drop(stall);
+        handle_until(&mut runtime, &services, &mut events_rx, "stuck", |event| {
+            matches!(event, ProcessEvent::Started { .. })
+        })
+        .await?;
+        runtime.start_ready(&services, &mut events_rx).await;
+
+        assert_eq!(replacement, Some(RunId::new(3)));
+        assert!(!started_early, "a replacement run inherited the start");
+        assert!(
+            app_running(&runtime),
+            "the replacement's start did not start app"
+        );
+        runtime.cancel_all_running();
+        runtime.drain_on_shutdown(&services, &mut events_rx).await;
+        Ok(())
+    }
+
+    /// A start that arrives after the scheduler stopped its run, as a held scheduler sees it,
+    /// leaves the run stopping and starts no dependent.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_start_after_a_stop_leaves_the_run_stopping() -> eyre::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let services = roster([
+            recorded("dep", &dir.path().join("dep"))?,
+            started_dependent("dep")?,
+        ]);
+        let (mut runtime, mut events_rx) = scheduler(&services);
+        runtime.start_ready(&services, &mut events_rx).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while events_rx.is_empty() {
+            eyre::ensure!(tokio::time::Instant::now() < deadline, "dep never started");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // The start is queued when the stop comes.
+        let restarted = runtime
+            .services
+            .get_mut("dep")
+            .ok_or_else(|| eyre::eyre!("dep is missing"))?;
+        restarted.request_restart();
+        handle_until(&mut runtime, &services, &mut events_rx, "dep", |event| {
+            matches!(event, ProcessEvent::Started { .. })
+        })
+        .await?;
+        let state = runtime
+            .services
+            .get("dep")
+            .map(|dep| format!("{:?}", dep.state));
+        runtime.start_ready(&services, &mut events_rx).await;
+
+        assert_eq!(state.as_deref(), Some("Killed"));
+        assert!(
+            runtime
+                .services
+                .get("app")
+                .is_some_and(|app| app.running.is_none()),
+            "a stopped run started its dependent"
+        );
+        runtime.cancel_all_running();
+        runtime.drain_on_shutdown(&services, &mut events_rx).await;
+        Ok(())
+    }
+
+    /// A dependent of a service that starts with it waits without reporting a block, since its
+    /// dependency's launch was in flight all along.
+    #[tokio::test]
+    async fn a_normal_startup_reports_no_dependency_block() -> eyre::Result<()> {
+        let harness = spawn_harness(roster([sleeper("db")?, started_dependent("db")?]), None);
+        wait_until(&harness.reader, "app", |snapshot| {
+            snapshot.execution == Execution::Running
+        })
+        .await?;
+
+        let kinds = harness
+            .reader
+            .events("app", None, None)
+            .0
+            .into_iter()
+            .map(|event| event.kind)
+            .filter(|kind| {
+                matches!(
+                    kind,
+                    ServiceEventKind::DependencyBlocked | ServiceEventKind::DependencyReady
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(kinds, []);
+        harness.shutdown.cancel();
+        harness.handle.await??;
+        Ok(())
+    }
+
+    /// A scheduler held up while a run starts, is stopped and exits finds the process gone once
+    /// it resumes, and takes the run's uptime and its restart backoff from when the run's task
+    /// saw each, not from when it handles them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_held_scheduler_takes_a_runs_times_from_its_task() -> eyre::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let pid_file = dir.path().join("svc");
+        let mut service = recorded("svc", &pid_file)?;
+        service.spec.restart = crate::service::RestartPolicy::Always;
+        let services = roster([service]);
+        let (mut runtime, mut events_rx) = scheduler(&services);
+        runtime.start_ready(&services, &mut events_rx).await;
+        let pid = pid_in(&pid_file).await?;
+        let terminate = runtime
+            .services
+            .get("svc")
+            .and_then(|runtime| runtime.running.as_ref())
+            .map(|running| running.terminate.clone())
+            .ok_or_else(|| eyre::eyre!("svc was not admitted"))?;
+
+        // The scheduler takes nothing while the run starts, is stopped and exits.
+        while events_rx.is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        terminate.cancel();
+        let gone = wait_until_gone(pid).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        // The start, then the exit
+        let mut since = None;
+        let mut finished_at = None;
+        while let Ok(event) = events_rx.try_recv() {
+            match &event {
+                ProcessEvent::Started { since: started, .. } => since = Some(*started),
+                ProcessEvent::Exited { end, .. } => finished_at = Some(end.finished_at),
+                _ => {}
+            }
+            runtime.handle_event(&services, event);
+            let svc = runtime
+                .services
+                .get("svc")
+                .ok_or_else(|| eyre::eyre!("svc vanished"))?;
+            if let (Some(since), Some(uptime_started_at)) = (since, svc.uptime_started_at) {
+                assert_eq!(uptime_started_at, since.into_std());
+            }
+        }
+        let backoff_until = runtime
+            .services
+            .get("svc")
+            .and_then(|svc| svc.restart.backoff_until);
+
+        assert!(gone, "the process outlived the run");
+        assert!(since.is_some(), "the run never started");
+        let finished_at = finished_at.ok_or_else(|| eyre::eyre!("the run never ended"))?;
+        assert_eq!(backoff_until, Some(finished_at + RESTART_BACKOFF_BASE));
+        Ok(())
+    }
+
+    /// A reader that ends after its run did matches only its own run, the reader of a failed
+    /// start included, so it never ends the reservation of a later run.
+    #[tokio::test]
+    async fn a_late_reader_end_never_matches_a_later_run() -> eyre::Result<()> {
+        let services = roster([sleeper("svc")?]);
+        let (mut runtime, _events_rx) = scheduler(&services);
+        let reader_finished = |run_id: u64| ProcessEvent::LogReaderFinished {
+            service_id: "svc".to_string(),
+            run_id: RunId::new(run_id),
+        };
+        let failed_start = |run_id: u64| {
+            let now = tokio::time::Instant::now();
+            ProcessEvent::Exited {
+                service_id: "svc".to_string(),
+                run_id: RunId::new(run_id),
+                end: RunEnd {
+                    exit_code: None,
+                    exited_at: now,
+                    finished_at: now,
+                    cleanup: None,
+                    launch_failed: true,
+                    log_reader: Some(pty::LogReaderHandle::test_dummy()),
+                },
+            }
+        };
+        let draining = |runtime: &SchedulerRuntime| {
+            runtime.services.get("svc").map(|svc| {
+                svc.draining_log_readers
+                    .iter()
+                    .map(|draining| draining.run_id.get())
+                    .collect::<Vec<_>>()
+            })
+        };
+        let svc = runtime
+            .services
+            .get_mut("svc")
+            .ok_or_else(|| eyre::eyre!("svc is missing"))?;
+        admit_dummy_run(svc);
+
+        // The first run failed to start, and its reader keeps draining past it.
+        runtime.handle_event(&services, failed_start(1));
+        let after_failure = draining(&runtime);
+        // A second run is admitted, and the first run's reader ends late.
+        if let Some(svc) = runtime.services.get_mut("svc") {
+            admit_dummy_run(svc);
+        }
+        runtime.handle_event(&services, reader_finished(1));
+        let after_late_end = draining(&runtime);
+        let second_reserved = runtime
+            .services
+            .get("svc")
+            .and_then(|svc| svc.running.as_ref())
+            .is_some_and(|running| !running.reader_finished);
+        runtime.handle_event(&services, failed_start(2));
+
+        assert_eq!(after_failure, Some(vec![1]));
+        assert_eq!(after_late_end, Some(vec![]));
+        assert!(second_reserved, "the late end matched the later run");
+        assert_eq!(draining(&runtime), Some(vec![2]));
         Ok(())
     }
 }

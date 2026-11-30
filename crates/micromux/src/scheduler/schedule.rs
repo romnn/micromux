@@ -16,8 +16,9 @@ use tokio_util::sync::CancellationToken;
 pub(super) struct ScheduleContext<'a> {
     pub(super) services: &'a ServiceMap,
     pub(super) runtimes: &'a mut HashMap<ServiceID, ServiceRuntime>,
-    pub(super) current_pty_size: portable_pty::PtySize,
-    pub(super) events_tx: &'a mpsc::Sender<ProcessEvent>,
+    /// The size of the session's terminals, which each admitted run follows.
+    pub(super) pty_size: &'a tokio::sync::watch::Sender<portable_pty::PtySize>,
+    pub(super) events_tx: &'a mpsc::UnboundedSender<ProcessEvent>,
     #[cfg(test)]
     pub(super) test_events: &'a mut TestEventSink,
     pub(super) writer: &'a SessionModelWriter,
@@ -31,10 +32,11 @@ pub(super) struct ScheduleContext<'a> {
 
 /// What `start_service_if_ready` did with a service.
 enum Start {
-    Started,
+    /// The service's run was admitted, and its task launches it.
+    Admitted,
     NotStarted,
-    /// The service is ready, but the session must first take this resource for it.
-    NeedsGrant(String),
+    /// The service is ready, but the session must first take its resource for it.
+    NeedsGrant,
 }
 
 /// One dependency that is holding a service back, kept with its condition so the wait can be
@@ -363,91 +365,6 @@ fn clear_dependency_block(
     sync_model(ctx.writer, service, runtime);
 }
 
-fn finish_service_start(
-    ctx: &mut ScheduleContext<'_>,
-    service_id: &ServiceID,
-    service: &crate::service::Service,
-    run_id: super::RunId,
-    terminate: CancellationToken,
-    #[cfg(test)] clear_logs: bool,
-    result: Result<pty::StartedPty, pty::Error>,
-) -> bool {
-    let Some(runtime) = ctx.runtimes.get_mut(service_id) else {
-        return false;
-    };
-    match result {
-        Ok(started) => {
-            let pid = started.pid;
-            runtime.mark_started(RunningService {
-                run_id,
-                pid,
-                terminate,
-                log_reader: Some(started.log_reader),
-                pty: started.handles,
-                since: tokio::time::Instant::now(),
-                exited_at: None,
-                stop_requested: false,
-                resource: service.spec.resource.clone(),
-            });
-            sync_model(ctx.writer, service, runtime);
-            let mut event = service_event(
-                run_id.get(),
-                ServiceEventKind::Spawned,
-                pid.map_or_else(
-                    || "spawned service process".to_string(),
-                    |pid| format!("spawned service process with pid {pid}"),
-                ),
-            );
-            event.pid = pid;
-            ctx.writer.append_event(service_id, event);
-            #[cfg(test)]
-            {
-                if clear_logs {
-                    ctx.test_events
-                        .forward(Event::ClearLogs(service_id.clone()));
-                }
-                ctx.test_events.forward(Event::Started {
-                    service_id: service_id.clone(),
-                });
-            }
-            true
-        }
-        Err(err) => {
-            tracing::error!(?err, service_id, "failed to start service");
-            runtime.finish_failed_start(&service.spec, run_id, -1);
-            sync_model(ctx.writer, service, runtime);
-            ctx.writer.append_event(
-                service_id,
-                service_event(
-                    run_id.get(),
-                    ServiceEventKind::SpawnFailed,
-                    format!("failed to spawn service: {err}"),
-                ),
-            );
-            let mut exited = service_event(
-                run_id.get(),
-                ServiceEventKind::Exited,
-                "service spawn failed",
-            );
-            exited.exit_code = Some(-1);
-            ctx.writer.append_event(service_id, exited);
-            if let Some(delay) = runtime.restart.backoff_delay {
-                let mut backoff = service_event(
-                    run_id.get(),
-                    ServiceEventKind::BackoffScheduled,
-                    format!("automatic restart scheduled after {} ms", delay.as_millis()),
-                );
-                backoff.delay_ms = u64::try_from(delay.as_millis()).ok();
-                ctx.writer.append_event(service_id, backoff);
-            }
-            #[cfg(test)]
-            ctx.test_events
-                .forward(Event::Exited(service_id.clone(), -1));
-            false
-        }
-    }
-}
-
 fn start_service_if_ready(
     ctx: &mut ScheduleContext<'_>,
     service_id: &ServiceID,
@@ -476,12 +393,15 @@ fn start_service_if_ready(
     }
     // A service that needs a resource starts only while the session holds it, and waits while the
     // session's request is queued.
-    let store = match &service.spec.resource {
+    let fence = match &service.spec.resource {
         None => None,
         Some(resource) => match (ctx.claims.get(resource), ctx.resources) {
             (Some(Standing::Waiting), _) => return Start::NotStarted,
-            (Some(standing), Some(store)) if standing.may_start() => Some((store, resource)),
-            _ => return Start::NeedsGrant(resource.clone()),
+            (Some(standing), Some(store)) if standing.may_start() => Some(pty::FenceSource {
+                store: store.clone(),
+                resource: resource.clone(),
+            }),
+            _ => return Start::NeedsGrant,
         },
     };
 
@@ -502,70 +422,85 @@ fn start_service_if_ready(
     for draining in &mut runtime.draining_log_readers {
         draining.request_cancel();
     }
-    runtime.mark_starting();
-    runtime.run_config = Some(RunConfig::from(service));
-    sync_model(ctx.writer, service, runtime);
-
     let run_id = runtime.allocate_run_id();
     let terminate = CancellationToken::new();
     ctx.writer.begin_run(service_id, run_id.get());
     if clear_logs {
         ctx.writer.clear_logs(service_id);
-    }
-    let sink = ctx.writer.run_sink(service_id, run_id.get());
-
-    // The supervisor locks the resource's fence for the whole run, and a run whose fence cannot
-    // be locked does not start.
-    let fence = store
-        .map(|(store, resource)| store.lock_fence(resource))
-        .transpose();
-    let result = match fence {
-        Ok(fence) => pty::start_service_with_pty_size(pty::StartServiceParams {
-            service,
-            run_id,
-            sink,
-            events_tx: ctx.events_tx,
-            shutdown: ctx.shutdown,
-            terminate: &terminate,
-            pty_size: ctx.current_pty_size,
-            fence,
-        }),
-        Err(err) => Err(pty::Error::operation(
-            "failed to lock the resource fence",
-            err,
-        )),
-    };
-    let started = finish_service_start(
-        ctx,
-        service_id,
-        service,
-        run_id,
-        terminate,
         #[cfg(test)]
-        clear_logs,
-        result,
-    );
-    if started {
-        Start::Started
-    } else {
-        Start::NotStarted
+        ctx.test_events
+            .forward(Event::ClearLogs(service_id.clone()));
     }
+    let task = pty::spawn_run(pty::RunParams {
+        service: service.clone(),
+        run_id,
+        sink: ctx.writer.run_sink(service_id, run_id.get()),
+        events_tx: ctx.events_tx.clone(),
+        shutdown: ctx.shutdown.clone(),
+        terminate: terminate.clone(),
+        pty_size: ctx.pty_size.subscribe(),
+        launch_deadline: tokio::time::Instant::now() + pty::LAUNCH_TIMEOUT,
+        fence,
+        shim: crate::containment::executable(),
+    });
+    runtime.mark_starting(RunningService {
+        run_id,
+        pid: None,
+        terminate,
+        pty: None,
+        since: None,
+        stop_requested: false,
+        resource: service.spec.resource.clone(),
+        reader_finished: false,
+        task,
+    });
+    runtime.run_config = Some(RunConfig::from(service));
+    sync_model(ctx.writer, service, runtime);
+    Start::Admitted
 }
 
-/// Records only blockers that remain after every startable dependency has been started.
+/// Records the blockers of every start candidate once the scan admitted what it could.
 ///
-/// Recording during an intermediate fixed-point pass would expose declaration order as a
-/// short-lived `Blocked` state even when all dependencies start in the same scheduling operation.
+/// Recording during the scan would expose the order it visits services in as a short-lived
+/// `Blocked` state, since an admission can block a candidate visited before it.
+/// For the same reason a candidate that was not blocked yet, and now waits only for dependencies
+/// to start whose launch is in flight, records no block, since their start unblocks it in the
+/// next scan.
 fn record_stable_dependency_blocks(ctx: &mut ScheduleContext<'_>) {
     for (service_id, service) in ctx.services {
         let StartCheck::Consider { .. } = should_consider_start(ctx, service_id, service) else {
             continue;
         };
         let blocked = blocking_dependencies(ctx, service);
-        if !blocked.is_empty() {
+        let transient = ctx
+            .runtimes
+            .get(service_id)
+            .is_some_and(|runtime| runtime.blocked_on.is_empty())
+            && blocked
+                .iter()
+                .all(|dependency| about_to_start(ctx, dependency));
+        if !blocked.is_empty() && !transient {
             record_dependency_block(ctx, service_id, service, &blocked);
         }
     }
+}
+
+/// Whether `dependency` waits only for its service to start, whose current run is still
+/// launching and was asked to stop by nothing.
+fn about_to_start(ctx: &ScheduleContext<'_>, dependency: &BlockedDependency) -> bool {
+    dependency.condition == DependencyCondition::Started
+        && ctx
+            .runtimes
+            .get(&dependency.service)
+            .is_some_and(|runtime| {
+                matches!(runtime.state, State::Starting)
+                    && runtime.desired == DesiredState::Enabled
+                    && !runtime.start_requested
+                    && runtime
+                        .running
+                        .as_ref()
+                        .is_some_and(|running| !running.stop_requested)
+            })
 }
 
 /// Records whether `service`, a start candidate when `candidate` holds, waits for the session's
@@ -593,49 +528,47 @@ fn record_resource_wait(
     }
 }
 
-/// Starts every service that is ready, and returns the first ready one that needs a resource the
+/// Admits every service that is ready, and returns the first ready one that needs a resource the
 /// session may not start it with yet, with that resource.
 ///
 /// It visits every service before returning, so the state the caller replies with is current for
 /// all of them, though taking that resource is left to the caller.
+/// One scan does: an admitted run meets no condition before its start, which a later scan sees.
 pub(super) fn schedule_ready(ctx: &mut ScheduleContext<'_>) -> Option<(ServiceID, String)> {
-    loop {
-        let mut started = false;
-        // The last scan, in which nothing started, decides: a start can block a candidate again.
-        let mut needs_grant = None;
-        for (service_id, service) in ctx.services {
-            let exited_code = match should_consider_start(ctx, service_id, service) {
-                StartCheck::Skip => {
-                    clear_dependency_block(ctx, service_id, service);
-                    record_resource_wait(ctx, service_id, service, false);
-                    continue;
-                }
-                StartCheck::Consider { exited_code } => exited_code,
-            };
-            record_resource_wait(ctx, service_id, service, true);
-
-            tracing::debug!(
-                service_id,
-                state = ?ctx.runtimes.get(service_id).map(|runtime| &runtime.state),
-                "evaluating service"
-            );
-
-            match start_service_if_ready(ctx, service_id, service, exited_code) {
-                Start::Started => started = true,
-                Start::NotStarted => {}
-                Start::NeedsGrant(resource) => {
-                    needs_grant.get_or_insert_with(|| (service_id.clone(), resource));
-                }
-            }
+    let mut grant_candidates = Vec::new();
+    for (service_id, service) in ctx.services {
+        // A session that stops admits nothing more.
+        if ctx.shutdown.is_cancelled() {
+            return None;
         }
-        // A successful start is the only synchronous transition that can unblock an earlier
-        // candidate. Health and exit changes arrive later as events, so successful starts alone
-        // participate in this bounded fixed-point pass.
-        if !started {
-            record_stable_dependency_blocks(ctx);
-            return needs_grant;
+        let exited_code = match should_consider_start(ctx, service_id, service) {
+            StartCheck::Skip => {
+                clear_dependency_block(ctx, service_id, service);
+                record_resource_wait(ctx, service_id, service, false);
+                continue;
+            }
+            StartCheck::Consider { exited_code } => exited_code,
+        };
+        record_resource_wait(ctx, service_id, service, true);
+
+        tracing::debug!(
+            service_id,
+            state = ?ctx.runtimes.get(service_id).map(|runtime| &runtime.state),
+            "evaluating service"
+        );
+
+        match start_service_if_ready(ctx, service_id, service, exited_code) {
+            Start::Admitted | Start::NotStarted => {}
+            Start::NeedsGrant => grant_candidates.push(service),
         }
     }
+    record_stable_dependency_blocks(ctx);
+    // An admission can block a candidate visited before it, such as one that waits for a job
+    // that the scan then started again, so the resource to take is picked once the scan is done.
+    grant_candidates
+        .into_iter()
+        .find(|service| blocking_dependencies(ctx, service).is_empty())
+        .and_then(|service| Some((service.id.clone(), service.spec.resource.clone()?)))
 }
 
 #[cfg(test)]
@@ -672,7 +605,8 @@ mod tests {
     fn test_context<'a>(
         services: &'a ServiceMap,
         runtimes: &'a mut HashMap<ServiceID, ServiceRuntime>,
-        events_tx: &'a mpsc::Sender<ProcessEvent>,
+        pty_size: &'a tokio::sync::watch::Sender<portable_pty::PtySize>,
+        events_tx: &'a mpsc::UnboundedSender<ProcessEvent>,
         writer: &'a SessionModelWriter,
         shutdown: &'a CancellationToken,
         #[cfg(test)] test_events: &'a mut TestEventSink,
@@ -680,12 +614,7 @@ mod tests {
         ScheduleContext {
             services,
             runtimes,
-            current_pty_size: portable_pty::PtySize {
-                rows: 24,
-                cols: 80,
-                pixel_width: 0,
-                pixel_height: 0,
-            },
+            pty_size,
             events_tx,
             #[cfg(test)]
             test_events,
@@ -724,7 +653,8 @@ mod tests {
             ServiceRuntime::new(ServiceRuntimeInit::from(&svc)),
         );
 
-        let (events_tx, _events_rx) = mpsc::channel(1);
+        let (events_tx, _events_rx) = mpsc::unbounded_channel();
+        let pty_size = tokio::sync::watch::Sender::new(portable_pty::PtySize::default());
         let (_reader, writer) = crate::model::new([]);
         let shutdown = CancellationToken::new();
         let (test_tx, _test_rx) = mpsc::channel(1);
@@ -732,6 +662,7 @@ mod tests {
         let ctx = test_context(
             &services,
             &mut runtimes,
+            &pty_size,
             &events_tx,
             &writer,
             &shutdown,

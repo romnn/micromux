@@ -6,26 +6,13 @@ use nix::{sys::signal::Signal, unistd::Pid};
 use similar_asserts::assert_eq;
 
 use super::super::*;
-use super::termination::{KILL_VERIFICATION_INTERVAL, reap_retained, verify_reaped};
+use super::child::RunChild;
+use super::termination::{
+    KILL_VERIFICATION_INTERVAL, LeaderIdentity, ProcessTarget, reap_retained, verify_reaped,
+};
 use super::*;
 use crate::scheduler::input::{InputBudget, PtyInputKind, PtyInputPrepareError};
 use crate::{MAX_PTY_INPUT_BATCH_BYTES, MAX_PTY_PASTE_BYTES};
-
-#[derive(Clone, Debug)]
-struct CountingKiller {
-    calls: Arc<std::sync::atomic::AtomicUsize>,
-}
-
-impl portable_pty::ChildKiller for CountingKiller {
-    fn kill(&mut self) -> io::Result<()> {
-        self.calls.fetch_add(1, Ordering::Relaxed);
-        Ok(())
-    }
-
-    fn clone_killer(&self) -> Box<dyn portable_pty::ChildKiller + Send + Sync> {
-        Box::new(self.clone())
-    }
-}
 
 struct ExitOnDropWriter {
     writer: Option<Box<dyn Write + Send>>,
@@ -70,78 +57,19 @@ impl Drop for ExitOnDropWriter {
     }
 }
 
-struct WaitingChild {
-    exited: Mutex<std::sync::mpsc::Receiver<()>>,
-    kill_calls: Arc<std::sync::atomic::AtomicUsize>,
-}
-
-impl std::fmt::Debug for WaitingChild {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("WaitingChild")
-            .finish_non_exhaustive()
-    }
-}
-
-impl portable_pty::ChildKiller for WaitingChild {
-    fn kill(&mut self) -> io::Result<()> {
-        self.kill_calls.fetch_add(1, Ordering::Relaxed);
-        Ok(())
-    }
-
-    fn clone_killer(&self) -> Box<dyn portable_pty::ChildKiller + Send + Sync> {
-        Box::new(CountingKiller {
-            calls: self.kill_calls.clone(),
-        })
-    }
-}
-
-impl portable_pty::Child for WaitingChild {
-    fn try_wait(&mut self) -> io::Result<Option<portable_pty::ExitStatus>> {
-        match self.exited.lock().try_recv() {
-            Ok(()) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                Ok(Some(portable_pty::ExitStatus::with_exit_code(0)))
-            }
-            Err(std::sync::mpsc::TryRecvError::Empty) => Ok(None),
-        }
-    }
-
-    fn wait(&mut self) -> io::Result<portable_pty::ExitStatus> {
-        self.exited
-            .lock()
-            .recv()
-            .map_err(|err| io::Error::other(err.to_string()))?;
-        Ok(portable_pty::ExitStatus::with_exit_code(0))
-    }
-
-    fn process_id(&self) -> Option<u32> {
-        None
-    }
-}
-
-fn target_with_invalid_os_ids(calls: Arc<std::sync::atomic::AtomicUsize>) -> TerminationTarget {
-    TerminationTarget::new(
-        Box::new(CountingKiller { calls }),
-        Some(u32::MAX),
-        LeaderIdentity {
-            process_group_leader_id: Some(i32::MAX),
-            stamp: None,
-        },
-        None,
-    )
-}
-
 fn test_pty_handles(
     master: Box<dyn portable_pty::MasterPty + Send>,
     writer: Box<dyn Write + Send>,
     size: Arc<AtomicU32>,
     log_reader: &LogReaderHandle,
-) -> Result<(PtyHandles, PtyShutdown), Error> {
-    let (events_tx, _events_rx) = mpsc::channel(1);
+) -> Result<(PtyHandles, Terminal), Error> {
+    let (events_tx, _events_rx) = mpsc::unbounded_channel();
     PtyHandles::new(
-        "svc".to_string(),
-        RunId::new(1),
-        events_tx,
+        InputDrops {
+            service_id: "svc".to_string(),
+            run_id: RunId::new(1),
+            events_tx,
+        },
         master,
         writer,
         size,
@@ -149,43 +77,11 @@ fn test_pty_handles(
     )
 }
 
-#[tokio::test]
-async fn failed_sigterm_uses_backend_without_skipping_escalation() {
-    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let mut target = target_with_invalid_os_ids(calls.clone());
-    let (events_tx, mut events_rx) = mpsc::channel(1);
-    let service_id = "svc".to_string();
-    let run_id = RunId::new(7);
-
-    let started = target
-        .request(
-            &events_tx,
-            &service_id,
-            run_id,
-            crate::spec::DEFAULT_STOP_GRACE_PERIOD,
-            crate::spec::StopSignal::default(),
-        )
-        .await;
-
-    assert!(!started.escalated);
-    assert!(started.kill_deadline.is_some());
-    assert_eq!(calls.load(Ordering::Relaxed), 1);
-    target.process.force_kill();
-    assert_eq!(calls.load(Ordering::Relaxed), 2);
-    assert_matches!(
-        events_rx.recv().await,
-        Some(ProcessEvent::Killed {
-            service_id: killed_service_id,
-            run_id: killed_run_id,
-        }) if killed_service_id == service_id && killed_run_id == run_id
-    );
-}
-
 /// Regression: descendants that move into their own process group (as turborepo
 /// task runners do) must not survive the forced sweep, which previously reached
 /// only the leader's own group.
-#[tokio::test]
-async fn force_kill_reaps_descendants_that_left_the_process_group() -> eyre::Result<()> {
+#[test]
+fn force_kill_reaps_descendants_that_left_the_process_group() -> eyre::Result<()> {
     use std::os::unix::process::CommandExt as _;
 
     // `set -m` enables job control, so the background sleep runs in its own
@@ -226,18 +122,14 @@ async fn force_kill_reaps_descendants_that_left_the_process_group() -> eyre::Res
         .filter(|descendant| descendant.process_group != Some(root))
         .count();
 
-    let mut target = TerminationTarget::new(
-        Box::new(CountingKiller {
-            calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-        }),
+    let mut target = ProcessTarget::new(
         Some(root),
         LeaderIdentity {
             process_group_leader_id: Some(i32::try_from(root)?),
             stamp: Some(root_stamp),
         },
-        None,
     );
-    target.process.force_kill_swept().await;
+    target.kill_tree();
     // Reap the shell so the leader cannot linger as a zombie during polling.
     // Kill first: if the sweep regressed, `wait` would otherwise block on
     // `sleep 30 & wait` and turn a clean failure into a near-timeout.
@@ -269,7 +161,7 @@ async fn force_kill_reaps_descendants_that_left_the_process_group() -> eyre::Res
     );
     eyre::ensure!(
         all_gone,
-        "escaped descendants survived force_kill: {escapees:?}"
+        "escaped descendants survived the forced kill: {escapees:?}"
     );
     Ok(())
 }
@@ -307,26 +199,15 @@ async fn request_delivers_configured_stop_signal() -> eyre::Result<()> {
     }
     let trap_installed = ready.exists();
 
-    let mut target = TerminationTarget::new(
-        Box::new(CountingKiller {
-            calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-        }),
+    let mut target = ProcessTarget::new(
         Some(root),
         LeaderIdentity {
             process_group_leader_id: Some(i32::try_from(root)?),
             stamp: crate::process_tree::stamp(root),
         },
-        None,
     );
-    let (events_tx, _events_rx) = mpsc::channel(1);
     target
-        .request(
-            &events_tx,
-            &"svc".to_string(),
-            RunId::new(9),
-            Duration::from_secs(5),
-            crate::spec::StopSignal::Int,
-        )
+        .stop(Duration::from_secs(5), crate::spec::StopSignal::Int)
         .await;
 
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
@@ -385,29 +266,18 @@ async fn descendants_are_reaped_when_the_leader_exits_first() -> eyre::Result<()
         std::thread::sleep(Duration::from_millis(5));
     }
 
-    let mut target = TerminationTarget::new(
-        Box::new(CountingKiller {
-            calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-        }),
+    let mut target = ProcessTarget::new(
         Some(root),
         LeaderIdentity {
             process_group_leader_id: Some(i32::try_from(root)?),
             stamp: Some(root_stamp),
         },
-        None,
     );
-    let (events_tx, _events_rx) = mpsc::channel(1);
     target
-        .request(
-            &events_tx,
-            &"svc".to_string(),
-            RunId::new(13),
-            Duration::from_millis(250),
-            crate::spec::StopSignal::Term,
-        )
+        .stop(Duration::from_millis(250), crate::spec::StopSignal::Term)
         .await;
 
-    let escapees = std::mem::take(&mut target.process.retained);
+    let escapees = std::mem::take(&mut target.retained);
     // The leader dies to its own TERM handler, mimicking the loop's wait branch.
     let _ = child.wait();
 
@@ -449,33 +319,32 @@ async fn descendants_are_reaped_when_the_leader_exits_first() -> eyre::Result<()
     Ok(())
 }
 
-/// Dropping the spawn guard without disarming — the failed-startup path — must
-/// sweep the descendants the child managed to fork before setup failed,
-/// including ones that already escaped the process group: the child has been
-/// executing since spawn, so "it had no chance to fork" does not hold.
+/// Dropping the owner of a direct child that was never reaped, as a run that loses its task
+/// does, sweeps the descendants the child forked, including ones that already escaped the
+/// process group, and leaves the child reaped.
 #[tokio::test]
-async fn dropping_spawn_guard_sweeps_escaped_descendants() -> eyre::Result<()> {
+async fn dropping_an_unreaped_direct_child_sweeps_and_reaps_it() -> eyre::Result<()> {
     use std::os::unix::process::CommandExt as _;
 
-    let fixture_dir = crate::test_util::unique_tmp_dir("guard-drop-sweep");
+    let fixture_dir = crate::test_util::unique_tmp_dir("owner-drop-sweep");
     fs::create_dir_all(&fixture_dir)?;
     let ready = fixture_dir.join("ready");
     let escapee_pid_file = fixture_dir.join("escapee-pid");
     // The escapee moves to its own group (`set -m`), out of the killpg's reach;
-    // only the guard's walk can find it. Everything blocks on bounded sleeps.
+    // only the owner's walk can find it. Everything blocks on bounded sleeps.
     let script = "set -m; \
          bash -c 'echo $$ > \"$MICROMUX_ESCAPEE_PID\"; sleep 120 & \
                   : > \"$MICROMUX_READY\"; wait' & \
          wait";
-    let mut child = std::process::Command::new("bash")
+    let registrations = Registrations::new()?;
+    let child = std::process::Command::new("bash")
         .args(["-c", script])
         .env("MICROMUX_READY", &ready)
         .env("MICROMUX_ESCAPEE_PID", &escapee_pid_file)
         .process_group(0)
         .spawn()?;
-    let root = child.id();
-    let root_stamp = crate::process_tree::stamp(root)
-        .ok_or_else(|| eyre::eyre!("expected a stamp for the live shell"))?;
+    let root = i32::try_from(child.id())?;
+    let owner = RunChild::new(child, registrations, None, None, &"svc".to_string());
 
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while !ready.exists() && std::time::Instant::now() < deadline {
@@ -483,40 +352,31 @@ async fn dropping_spawn_guard_sweeps_escaped_descendants() -> eyre::Result<()> {
     }
     let escapee_pid: i32 = fs::read_to_string(&escapee_pid_file)?.trim().parse()?;
 
-    let guard = SpawnedChildGuard::new(
-        Box::new(CountingKiller {
-            calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-        }),
-        Some(root),
-        LeaderIdentity {
-            process_group_leader_id: Some(i32::try_from(root)?),
-            stamp: Some(root_stamp),
-        },
-    );
-    // No disarm: this is the startup-error path.
-    drop(guard);
+    drop(owner);
 
-    // The kills are synchronous but the deaths are not; `ESRCH` proves the
-    // escapee is fully retired.
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    let escapee_gone = loop {
-        let gone = nix::sys::signal::kill(Pid::from_raw(escapee_pid), None)
-            == Err(nix::errno::Errno::ESRCH);
-        if gone || std::time::Instant::now() >= deadline {
-            break gone;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
+    // The kills are synchronous but the deaths and the reap are not; `ESRCH` proves each
+    // process is fully retired, the child included, which only its reap retires.
+    let gone = |pid: i32| {
+        nix::sys::signal::kill(Pid::from_raw(pid), None) == Err(nix::errno::Errno::ESRCH)
     };
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !(gone(escapee_pid) && gone(root)) && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let escapee_gone = gone(escapee_pid);
+    let child_reaped = gone(root);
 
     // Best-effort cleanup so a regression does not leak the fixture.
     let _ = nix::sys::signal::kill(Pid::from_raw(escapee_pid), Signal::SIGKILL);
-    let _ = child.kill();
-    let _ = child.wait();
     let _ = fs::remove_dir_all(&fixture_dir);
 
     eyre::ensure!(
         escapee_gone,
-        "escapee {escapee_pid} survived the spawn guard's failed-startup sweep"
+        "escapee {escapee_pid} survived the sweep of its lost owner"
+    );
+    eyre::ensure!(
+        child_reaped,
+        "the child {root} of a lost owner was not reaped"
     );
     Ok(())
 }
@@ -632,48 +492,6 @@ async fn kill_verification_reaps_surviving_descendants() -> eyre::Result<()> {
     Ok(())
 }
 
-#[tokio::test]
-async fn saturated_event_channel_does_not_delay_or_drop_termination_signal() {
-    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let mut target = target_with_invalid_os_ids(calls.clone());
-    let (events_tx, mut events_rx) = mpsc::channel(1);
-    events_tx
-        .send(ProcessEvent::Killed {
-            service_id: "occupied".to_string(),
-            run_id: RunId::new(1),
-        })
-        .await
-        .expect("test channel should accept its first event");
-
-    let mut started = target
-        .request(
-            &events_tx,
-            &"svc".to_string(),
-            RunId::new(7),
-            Duration::from_secs(1),
-            crate::spec::StopSignal::default(),
-        )
-        .await;
-
-    assert!(started.kill_deadline.is_some());
-    assert_eq!(calls.load(Ordering::Relaxed), 1);
-    assert!(started.pending_notification.is_some());
-    assert_matches!(
-        events_rx.recv().await,
-        Some(ProcessEvent::Killed { service_id, .. }) if service_id == "occupied"
-    );
-    if let Some(notification) = started.pending_notification.take() {
-        assert!(notification.await.is_ok());
-    }
-    assert_matches!(
-        events_rx.recv().await,
-        Some(ProcessEvent::Killed {
-            service_id,
-            run_id,
-        }) if service_id == "svc" && run_id == RunId::new(7)
-    );
-}
-
 #[test]
 fn bounded_log_split_preserves_utf8_characters() {
     let line = format!("x{}tail", "é".repeat(PTY_LOG_LINE_MAX_BYTES / 2 + 1));
@@ -735,9 +553,7 @@ fn dropping_the_pty_writer_types_nothing_into_the_terminal() -> eyre::Result<()>
 fn paste_occupies_one_atomic_writer_queue_entry() -> eyre::Result<()> {
     let (write_queue, queued) = std_mpsc::sync_channel(1);
     let handles = PtyHandles {
-        master: Arc::new(Mutex::new(None)),
         write_queue: Arc::new(Mutex::new(Some(write_queue))),
-        size: Arc::new(AtomicU32::new(0)),
     };
     let paste = vec![b'x'; MAX_PTY_INPUT_BATCH_BYTES + 17];
     let budget = InputBudget::shared_with_limit(MAX_PTY_PASTE_BYTES);
@@ -768,15 +584,11 @@ fn input_byte_budget_is_shared_across_service_queues() -> eyre::Result<()> {
     let input_budget = InputBudget::shared_with_limit(2 * MAX_PTY_PASTE_BYTES);
     let (first_queue, first_queued) = std_mpsc::sync_channel(2);
     let first = PtyHandles {
-        master: Arc::new(Mutex::new(None)),
         write_queue: Arc::new(Mutex::new(Some(first_queue))),
-        size: Arc::new(AtomicU32::new(0)),
     };
     let (second_queue, second_queued) = std_mpsc::sync_channel(2);
     let second = PtyHandles {
-        master: Arc::new(Mutex::new(None)),
         write_queue: Arc::new(Mutex::new(Some(second_queue))),
-        size: Arc::new(AtomicU32::new(0)),
     };
     let paste = vec![b'x'; MAX_PTY_PASTE_BYTES];
 
@@ -830,7 +642,7 @@ fn pty_input_write_times_out_when_the_slave_queue_is_full() -> eyre::Result<()> 
     let poll_write = configure_nonblocking_pty(pair.master.as_ref())?;
     let (cancel_read, cancellation) = PtyCancellation::pipe()?;
     let writer = open_pty_writer(pair.master.as_ref())?;
-    let (events_tx, _events_rx) = mpsc::channel(1);
+    let (events_tx, _events_rx) = mpsc::unbounded_channel();
     let mut writer = PtyWriter {
         service_id: "svc".to_string(),
         run_id: RunId::new(1),
@@ -900,11 +712,13 @@ fn active_pty_input_retains_its_global_budget_without_blocking_enqueue() -> eyre
         would_block: Some(would_block_tx),
     };
     let log_reader = LogReaderHandle::test_dummy();
-    let (events_tx, mut events_rx) = mpsc::channel(1);
-    let (handles, shutdown) = PtyHandles::new(
-        "svc".to_string(),
-        RunId::new(7),
-        events_tx,
+    let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+    let (handles, mut terminal) = PtyHandles::new(
+        InputDrops {
+            service_id: "svc".to_string(),
+            run_id: RunId::new(7),
+            events_tx,
+        },
         pair.master,
         Box::new(writer),
         Arc::new(AtomicU32::new(0)),
@@ -959,7 +773,7 @@ fn active_pty_input_retains_its_global_budget_without_blocking_enqueue() -> eyre
         } if service_id == "svc" && run_id == RunId::new(7)
     );
 
-    shutdown.close();
+    terminal.hang_up();
     let _ = child.kill();
     let _ = child.wait();
     let latest_enqueue = PTY_INPUT_WRITE_TIMEOUT.saturating_sub(Duration::from_millis(100));
@@ -994,7 +808,7 @@ fn pty_input_write_retries_backpressure_for_an_active_raw_reader() -> eyre::Resu
         .map_err(|err| eyre::eyre!("failed to spawn raw-mode reader: {err}"))?;
     let writer = open_pty_writer(pair.master.as_ref())?;
     let log_reader = LogReaderHandle::test_dummy();
-    let (handles, shutdown) = test_pty_handles(
+    let (handles, terminal) = test_pty_handles(
         pair.master,
         writer,
         Arc::new(AtomicU32::new(0)),
@@ -1037,7 +851,7 @@ fn pty_input_write_retries_backpressure_for_an_active_raw_reader() -> eyre::Resu
         let _ = child.kill();
     }
     let wait_result = child.wait();
-    shutdown.close();
+    drop(terminal);
     transfer_result?;
     let status = wait_result?;
     if !status.success() {
@@ -1056,7 +870,7 @@ fn pty_input_timeout_measures_stalls_instead_of_total_transfer_time() -> eyre::R
     pipe.write.set_non_blocking(true)?;
     let poll_write = pipe.write.try_clone()?;
     let (cancel_read, cancellation) = PtyCancellation::pipe()?;
-    let (events_tx, _events_rx) = mpsc::channel(1);
+    let (events_tx, _events_rx) = mpsc::unbounded_channel();
     let mut writer = PtyWriter {
         service_id: "svc".to_string(),
         run_id: RunId::new(1),
@@ -1100,75 +914,6 @@ fn pty_input_timeout_measures_stalls_instead_of_total_transfer_time() -> eyre::R
 }
 
 #[test]
-fn input_drop_notification_cannot_pin_the_pty_writer() -> eyre::Result<()> {
-    struct FailingWriter;
-
-    impl Write for FailingWriter {
-        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
-            Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "injected PTY write failure",
-            ))
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
-    let (events_tx, mut events_rx) = mpsc::channel(1);
-    events_tx.try_send(ProcessEvent::Killed {
-        service_id: "occupied".to_string(),
-        run_id: RunId::new(1),
-    })?;
-    let poll_pipe = Pipe::new()?;
-    let (cancel_read, cancellation) = PtyCancellation::pipe()?;
-    let writer = PtyWriter {
-        service_id: "svc".to_string(),
-        run_id: RunId::new(7),
-        events_tx,
-        cancellation,
-        endpoint: WriterEndpoint {
-            writer: Box::new(FailingWriter),
-            poll_write: poll_pipe.write,
-            cancel_read,
-            poller: PtyPoller::new()?,
-        },
-    };
-    let (write_tx, write_rx) = std_mpsc::sync_channel(1);
-    let budget = InputBudget::shared_with_limit(1);
-    let input =
-        PreparedPtyInput::prepare(&budget, "svc".to_string(), vec![b'x'], PtyInputKind::Input)?;
-    write_tx.send(PtyWrite::Input(input))?;
-    drop(write_tx);
-    let (finished_tx, finished_rx) = std_mpsc::channel();
-    let worker = thread::spawn(move || {
-        writer.run(&write_rx);
-        let _ = finished_tx.send(());
-    });
-
-    if let Err(err) = finished_rx.recv_timeout(Duration::from_secs(1)) {
-        // Release an implementation that accidentally blocks on the full event channel so
-        // the test does not leak its worker while reporting the regression.
-        let _ = events_rx.try_recv();
-        let _ = worker.join();
-        return Err(eyre::eyre!(
-            "PTY writer was pinned by its notification: {err}"
-        ));
-    }
-    worker
-        .join()
-        .map_err(|_| eyre::eyre!("PTY writer thread panicked"))?;
-
-    assert_matches!(
-        events_rx.try_recv(),
-        Ok(ProcessEvent::Killed { service_id, .. }) if service_id == "occupied"
-    );
-    PreparedPtyInput::prepare(&budget, "svc".to_string(), vec![b'y'], PtyInputKind::Input)?;
-    Ok(())
-}
-
-#[test]
 fn pty_terminal_response_survives_extended_backpressure() -> eyre::Result<()> {
     const RESPONSE_LEN: usize = 64 * 1024;
 
@@ -1194,7 +939,7 @@ fn pty_terminal_response_survives_extended_backpressure() -> eyre::Result<()> {
         .map_err(|err| eyre::eyre!("failed to spawn delayed raw-mode reader: {err}"))?;
     let writer = open_pty_writer(pair.master.as_ref())?;
     let log_reader = LogReaderHandle::test_dummy();
-    let (handles, shutdown) = test_pty_handles(
+    let (handles, terminal) = test_pty_handles(
         pair.master,
         writer,
         Arc::new(AtomicU32::new(0)),
@@ -1237,7 +982,7 @@ fn pty_terminal_response_survives_extended_backpressure() -> eyre::Result<()> {
         let _ = child.kill();
     }
     let wait_result = child.wait();
-    shutdown.close();
+    drop(terminal);
     transfer_result?;
     let status = wait_result?;
     if !status.success() {
@@ -1247,7 +992,7 @@ fn pty_terminal_response_survives_extended_backpressure() -> eyre::Result<()> {
 }
 
 #[test]
-fn pty_shutdown_closes_interactive_handles_and_wakes_reader() -> eyre::Result<()> {
+fn hanging_up_the_terminal_closes_its_handles_and_wakes_the_reader() -> eyre::Result<()> {
     let pair = portable_pty::native_pty_system()
         .openpty(portable_pty::PtySize {
             rows: 24,
@@ -1259,22 +1004,22 @@ fn pty_shutdown_closes_interactive_handles_and_wakes_reader() -> eyre::Result<()
     let (mut reader, log_reader) = PtyOutputReader::new(pair.master.as_ref())?;
     let writer = open_pty_writer(pair.master.as_ref())?;
     let size = Arc::new(AtomicU32::new(0));
-    let (handles, shutdown) = test_pty_handles(pair.master, writer, size, &log_reader)?;
+    let (handles, mut terminal) = test_pty_handles(pair.master, writer, size, &log_reader)?;
 
-    shutdown.close();
+    terminal.hang_up();
 
     // Closing the interactive handles alone is insufficient because the reader owns two
     // duplicated master descriptors.
     //
     // Its cancellation signal must also become readable.
-    assert!(handles.master.lock().is_none());
+    assert!(terminal.master.is_none());
     assert!(handles.write_queue.lock().is_none());
     assert_eq!(reader.read(&mut [0; 1])?, None);
     Ok(())
 }
 
 #[test]
-fn dropping_pty_shutdown_cancels_a_blocked_terminal_response() -> eyre::Result<()> {
+fn dropping_the_terminal_cancels_a_blocked_terminal_response() -> eyre::Result<()> {
     const RESPONSE_LEN: usize = 1024 * 1024;
 
     let fixture_dir = tempfile::tempdir()?;
@@ -1298,7 +1043,7 @@ fn dropping_pty_shutdown_cancels_a_blocked_terminal_response() -> eyre::Result<(
         would_block: Some(would_block_tx),
     };
     let log_reader = LogReaderHandle::test_dummy();
-    let (handles, shutdown) = test_pty_handles(
+    let (handles, terminal) = test_pty_handles(
         pair.master,
         Box::new(writer),
         Arc::new(AtomicU32::new(0)),
@@ -1325,97 +1070,17 @@ fn dropping_pty_shutdown_cancels_a_blocked_terminal_response() -> eyre::Result<(
             .recv_timeout(Duration::from_secs(3))
             .map_err(|err| eyre::eyre!("PTY writer did not reach backpressure: {err}"))?;
 
-        // Keep the queue and slave open so only the shutdown capability's drop can wake
-        // the blocked worker and release its writer endpoint.
-        drop(shutdown);
+        // Keep the slave open so only the terminal's drop can wake the blocked worker and
+        // release its writer endpoint.
+        drop(terminal);
         writer_dropped_rx
             .recv_timeout(Duration::from_secs(1))
             .map_err(|err| eyre::eyre!("PTY writer remained blocked after teardown: {err}"))?;
-        assert!(handles.write_queue.lock().is_some());
-        assert!(handles.master.lock().is_some());
+        assert!(handles.write_queue.lock().is_none());
         Ok(())
     })();
 
     let _ = child.kill();
     let _ = child.wait();
     test_result
-}
-
-#[tokio::test]
-async fn escalation_closes_the_pty_before_reporting_exit() -> eyre::Result<()> {
-    let pair = portable_pty::native_pty_system()
-        .openpty(portable_pty::PtySize::default())
-        .map_err(|err| eyre::eyre!("failed to open test PTY: {err}"))?;
-    let writer = open_pty_writer(pair.master.as_ref())?;
-    let (child_exited_tx, child_exited_rx) = std::sync::mpsc::channel();
-    let writer = ExitOnDropWriter {
-        writer: Some(writer),
-        exited: Some(child_exited_tx),
-        would_block: None,
-    };
-    let log_reader = LogReaderHandle::test_dummy();
-    let (handles, pty_shutdown) = test_pty_handles(
-        pair.master,
-        Box::new(writer),
-        Arc::new(AtomicU32::new(0)),
-        &log_reader,
-    )?;
-    let _slave = pair.slave;
-
-    let kill_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let child = WaitingChild {
-        exited: Mutex::new(child_exited_rx),
-        kill_calls: kill_calls.clone(),
-    };
-    let (events_tx, mut events_rx) = mpsc::channel(4);
-    let shutdown = CancellationToken::new();
-    let terminate = CancellationToken::new();
-    spawn_termination_task_with_timing(
-        TerminationTaskArgs {
-            service_id: "svc".to_string(),
-            run_id: RunId::new(7),
-            events_tx,
-            shutdown,
-            terminate: terminate.clone(),
-            killer: Box::new(CountingKiller {
-                calls: kill_calls.clone(),
-            }),
-            pid: None,
-            leader: LeaderIdentity {
-                process_group_leader_id: None,
-                stamp: None,
-            },
-            stop_signal: crate::spec::StopSignal::default(),
-            shim: None,
-            pty_shutdown,
-            child: Box::new(child),
-            health_task: None,
-            cleanup: None,
-            fence: None,
-            process_job: ProcessJob,
-        },
-        TerminationTiming {
-            force_kill_after: Duration::from_millis(10),
-            pty_hangup_after: Duration::from_millis(10),
-        },
-    );
-
-    terminate.cancel();
-    let killed = tokio::time::timeout(Duration::from_secs(1), events_rx.recv())
-        .await?
-        .ok_or_eyre("termination task ended without a killed event")?;
-    assert_matches!(killed, ProcessEvent::Killed { .. });
-
-    // The fake child ignores both kill requests and finishes only when PTY shutdown drops
-    // its writer.
-    //
-    // Receiving `Exited` therefore exercises the escalation deadline and close path.
-    let exited = tokio::time::timeout(Duration::from_secs(1), events_rx.recv())
-        .await?
-        .ok_or_eyre("termination task ended without an exit event")?;
-    assert_matches!(exited, ProcessEvent::Exited { exit_code: 0, .. });
-    assert_eq!(kill_calls.load(Ordering::Relaxed), 2);
-    assert!(handles.write_queue.lock().is_none());
-    assert!(handles.master.lock().is_none());
-    Ok(())
 }

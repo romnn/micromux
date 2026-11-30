@@ -796,7 +796,7 @@ impl Micromux {
 
         let runner = async move {
             tracing::info!("starting");
-            let (events_tx, events_rx) = mpsc::channel(1024);
+            let (events_tx, events_rx) = mpsc::unbounded_channel();
 
             scheduler::scheduler(scheduler::SchedulerInput {
                 services: self.services.clone(),

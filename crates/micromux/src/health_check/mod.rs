@@ -368,7 +368,7 @@ mod tests {
             ..crate::HealthcheckSpec::default()
         };
 
-        let (events_tx, mut events_rx) = mpsc::channel(64);
+        let (events_tx, mut events_rx) = mpsc::unbounded_channel();
         let shutdown = CancellationToken::new();
         let terminate = CancellationToken::new();
         let service_id: ServiceID = "svc".to_string();
@@ -400,7 +400,11 @@ mod tests {
             let event = tokio::time::timeout(std::time::Duration::from_secs(2), events_rx.recv())
                 .await?
                 .ok_or_else(|| eyre::eyre!("healthcheck event channel closed"))?;
-            if let ProcessEvent::Unhealthy { .. } = event {
+            if let ProcessEvent::Health {
+                health: Health::Unhealthy,
+                ..
+            } = event
+            {
                 break;
             }
         }
@@ -408,6 +412,66 @@ mod tests {
         terminate.cancel();
         handle.await?;
         Ok(reader.healthchecks("svc").len())
+    }
+
+    /// A scheduler that is held up elsewhere has at most one health notice of a run queued,
+    /// however often the probe passes meanwhile, and taking it lets the next one come.
+    #[tokio::test]
+    async fn a_held_scheduler_has_one_health_notice_queued() -> eyre::Result<()> {
+        let hc = crate::HealthcheckSpec {
+            test: vec!["true".to_string()],
+            interval: std::time::Duration::from_millis(10),
+            timeout: std::time::Duration::from_secs(5),
+            retries: 1,
+            ..crate::HealthcheckSpec::default()
+        };
+        let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+        let terminate = CancellationToken::new();
+        let (_reader, sink) = run_sink("svc", 1);
+        let handle = tokio::spawn(run_loop(
+            hc,
+            RunLoopParams {
+                service_id: "svc".to_string(),
+                run_id: RunId::new(1),
+                sink,
+                working_dir: None,
+                environment: std::collections::HashMap::new(),
+                events_tx,
+                shutdown: CancellationToken::new(),
+                terminate: terminate.clone(),
+                stop: crate::containment::StopPolicy::default(),
+            },
+        ));
+
+        // The scheduler takes nothing while the probe passes many times over.
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let queued = events_rx.len();
+        let first = events_rx
+            .recv()
+            .await
+            .ok_or_else(|| eyre::eyre!("the probe sent no notice"))?;
+        let ProcessEvent::Health { ack, .. } = first else {
+            eyre::bail!("the probe sent another notice: {first:?}");
+        };
+        ack.send(())
+            .map_err(|()| eyre::eyre!("the probe stopped waiting for its notice"))?;
+        let second =
+            tokio::time::timeout(std::time::Duration::from_secs(5), events_rx.recv()).await?;
+        terminate.cancel();
+        handle.await?;
+
+        assert_eq!(queued, 1);
+        assert!(
+            matches!(
+                second,
+                Some(ProcessEvent::Health {
+                    health: Health::Healthy,
+                    ..
+                })
+            ),
+            "the probe sent no notice once the first was taken: {second:?}"
+        );
+        Ok(())
     }
 
     #[tokio::test]
@@ -457,7 +521,7 @@ pub(crate) struct RunLoopParams {
     pub sink: RunSink,
     pub working_dir: Option<crate::service::SpawnWorkingDirectory>,
     pub environment: std::collections::HashMap<String, String>,
-    pub events_tx: mpsc::Sender<ProcessEvent>,
+    pub events_tx: mpsc::UnboundedSender<ProcessEvent>,
     pub shutdown: CancellationToken,
     pub terminate: CancellationToken,
     /// The owning service's stop policy, which the probe's containment shim applies.
@@ -535,24 +599,32 @@ async fn record_probe_failure(
     *attempt = attempt.saturating_add(1);
     if *attempt >= max_retries {
         *unhealthy = true;
-        return send_event(
-            params,
-            ProcessEvent::Unhealthy {
-                service_id: params.service_id.clone(),
-                run_id: params.run_id,
-            },
-        )
-        .await;
+        return send_health(params, Health::Unhealthy).await;
     }
     true
 }
 
-async fn send_event(params: &RunLoopParams, event: ProcessEvent) -> bool {
+/// Reports `health` to the scheduler, and waits until it took the notice, so a scheduler that is
+/// held up elsewhere has at most one of the run's health notices queued.
+///
+/// Returns whether to keep probing: not once the run is cancelled, nor once the scheduler is gone
+/// or dropped the notice of a run that is no longer current.
+async fn send_health(params: &RunLoopParams, health: Health) -> bool {
+    let (ack, acked) = tokio::sync::oneshot::channel();
+    let sent = params.events_tx.send(ProcessEvent::Health {
+        service_id: params.service_id.clone(),
+        run_id: params.run_id,
+        health,
+        ack,
+    });
+    if sent.is_err() {
+        return false;
+    }
     tokio::select! {
         biased;
         () = params.shutdown.cancelled() => false,
         () = params.terminate.cancelled() => false,
-        result = params.events_tx.send(event) => result.is_ok(),
+        acked = acked => acked.is_ok(),
     }
 }
 
@@ -603,15 +675,7 @@ pub async fn run_loop(health_check: crate::HealthcheckSpec, params: RunLoopParam
         match res {
             Ok(Outcome::Cancelled) => return,
             Ok(Outcome::Healthy) => {
-                if !send_event(
-                    &params,
-                    ProcessEvent::Healthy {
-                        service_id: params.service_id.clone(),
-                        run_id: params.run_id,
-                    },
-                )
-                .await
-                {
+                if !send_health(&params, Health::Healthy).await {
                     return;
                 }
                 attempt = 0;
@@ -790,7 +854,7 @@ struct Running {
     process: tokio::process::Child,
     /// A contained probe's channel to its shim, which takes a closed channel for the supervisor's
     /// death and would stop the probe.
-    shim: Option<crate::containment::StopHandle>,
+    shim: Option<crate::containment::Lifecycle>,
     /// The job holding the probe's process tree on Windows, which dropping it kills.
     process_job: Option<platform::ProcessJob>,
 }
@@ -891,10 +955,8 @@ async fn run(
 
     // Under containment a shim starts the probe, so a probe still running when the supervisor
     // dies is cleaned up too.
-    let contained =
-        crate::containment::wrap(std::path::Path::new(prog), args, params.stop, None, None);
-    let contained = match contained {
-        Ok(contained) => contained,
+    let pending_start = match crate::containment::channel() {
+        Ok(pending_start) => pending_start,
         Err(source) => {
             emit_spawn_failed(&params.sink, attempt, &source);
             return Err(Error {
@@ -903,16 +965,20 @@ async fn run(
             });
         }
     };
-    let (mut cmd, carriers, pending_start) = if let Some(contained) = contained {
-        (
-            Command::from(contained.shim.command()),
-            contained.shim.env,
-            Some(contained.start),
-        )
+    let (mut cmd, carriers) = if let Some(pending_start) = &pending_start {
+        let shim = crate::containment::wrap(
+            std::path::Path::new(prog),
+            args,
+            params.stop,
+            None,
+            None,
+            pending_start,
+        );
+        (Command::from(shim.command()), shim.env)
     } else {
         let mut cmd = Command::from(crate::child_process::command(prog));
         cmd.args(args);
-        (cmd, Vec::new(), None)
+        (cmd, Vec::new())
     };
     cmd.envs(params.environment.iter())
         .envs(carriers)
@@ -963,7 +1029,7 @@ async fn run(
     // The wait for that report ends at the deadline or the cancellation, as the probe does.
     if let Some(pending_start) = pending_start {
         match until_interrupted(
-            pending_start.wait_async(),
+            pending_start.wait(),
             deadline.as_mut(),
             &params.shutdown,
             &params.terminate,

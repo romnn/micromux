@@ -45,8 +45,29 @@ pub(crate) enum State {
     Killed,
 }
 
-#[derive(Debug, Clone)]
+/// What a run's task, its probe, its terminal's reader or its writer tells the scheduler.
+///
+/// They all go through one queue, so a run's notices arrive in the order it sent them.
+#[derive(Debug)]
 pub(crate) enum ProcessEvent {
+    /// The run's process started its command: a direct child once its spawn returned, a
+    /// contained one once its shim reported.
+    ///
+    /// A run that was asked to stop meanwhile reports no start.
+    Started {
+        service_id: ServiceID,
+        run_id: RunId,
+        pid: Option<u32>,
+        /// When the run's task saw the start.
+        since: tokio::time::Instant,
+        handles: super::pty::PtyHandles,
+    },
+    /// The run's launch failed; `Exited` follows once nothing the launch started is left.
+    LaunchFailed {
+        service_id: ServiceID,
+        run_id: RunId,
+        error: super::pty::Error,
+    },
     Killed {
         service_id: ServiceID,
         run_id: RunId,
@@ -60,21 +81,21 @@ pub(crate) enum ProcessEvent {
     Exited {
         service_id: ServiceID,
         run_id: RunId,
-        exit_code: i32,
-        /// How the run's cleanup ended, for a service with one.
-        cleanup: Option<CleanupOutcome>,
+        end: RunEnd,
     },
     LogReaderFinished {
         service_id: ServiceID,
         run_id: RunId,
     },
-    Healthy {
+    /// The run's probe changed the run's health.
+    ///
+    /// The probe waits for `ack` before it sends another, so a run has at most one health notice
+    /// queued.
+    Health {
         service_id: ServiceID,
         run_id: RunId,
-    },
-    Unhealthy {
-        service_id: ServiceID,
-        run_id: RunId,
+        health: Health,
+        ack: tokio::sync::oneshot::Sender<()>,
     },
     InputDropped {
         service_id: ServiceID,
@@ -84,48 +105,80 @@ pub(crate) enum ProcessEvent {
     },
 }
 
+/// How a run ended, as its task saw it.
+#[derive(Debug)]
+pub(crate) struct RunEnd {
+    /// The process's exit code, or `None` for a run whose launch started no process.
+    pub(crate) exit_code: Option<i32>,
+    /// When the process exited, or the launch ended without one.
+    pub(crate) exited_at: tokio::time::Instant,
+    /// When the run ended, after its cleanup.
+    pub(crate) finished_at: tokio::time::Instant,
+    /// How the run's cleanup ended, for a service with one whose process started its command.
+    pub(crate) cleanup: Option<CleanupOutcome>,
+    /// Whether the run failed to start, which `LaunchFailed` reported.
+    pub(crate) launch_failed: bool,
+    /// The reader of the run's terminal, once it was opened, which drains it for a grace period
+    /// past the run's end.
+    pub(crate) log_reader: Option<super::pty::LogReaderHandle>,
+}
+
 impl ProcessEvent {
     pub(crate) fn service_id(&self) -> &ServiceID {
         match self {
-            Self::Killed { service_id, .. }
+            Self::Started { service_id, .. }
+            | Self::LaunchFailed { service_id, .. }
+            | Self::Killed { service_id, .. }
             | Self::CleanupStarted { service_id, .. }
             | Self::Exited { service_id, .. }
             | Self::LogReaderFinished { service_id, .. }
-            | Self::Healthy { service_id, .. }
-            | Self::Unhealthy { service_id, .. }
+            | Self::Health { service_id, .. }
             | Self::InputDropped { service_id, .. } => service_id,
         }
     }
 
     pub(crate) fn run_id(&self) -> RunId {
         match self {
-            Self::Killed { run_id, .. }
+            Self::Started { run_id, .. }
+            | Self::LaunchFailed { run_id, .. }
+            | Self::Killed { run_id, .. }
             | Self::CleanupStarted { run_id, .. }
             | Self::Exited { run_id, .. }
             | Self::LogReaderFinished { run_id, .. }
-            | Self::Healthy { run_id, .. }
-            | Self::Unhealthy { run_id, .. }
+            | Self::Health { run_id, .. }
             | Self::InputDropped { run_id, .. } => *run_id,
         }
     }
 
+    /// The test event that handling this event forwards, if any: a start and a failed launch
+    /// forward theirs only once they changed the run.
     #[cfg(test)]
-    pub(crate) fn to_test_event(&self) -> Event {
-        match self {
+    pub(crate) fn to_test_event(&self) -> Option<Event> {
+        Some(match self {
+            Self::Started { .. } | Self::LaunchFailed { .. } => return None,
             Self::Killed { service_id, .. } => Event::Killed(service_id.clone()),
             Self::CleanupStarted { service_id, .. } => Event::CleanupStarted(service_id.clone()),
             Self::Exited {
-                service_id,
-                exit_code,
-                ..
-            } => Event::Exited(service_id.clone(), *exit_code),
+                service_id, end, ..
+            } => Event::Exited(
+                service_id.clone(),
+                end.exit_code.filter(|_| !end.launch_failed).unwrap_or(-1),
+            ),
             Self::LogReaderFinished { service_id, .. } => {
                 Event::LogReaderFinished(service_id.clone())
             }
-            Self::Healthy { service_id, .. } => Event::Healthy(service_id.clone()),
-            Self::Unhealthy { service_id, .. } => Event::Unhealthy(service_id.clone()),
+            Self::Health {
+                service_id,
+                health: Health::Healthy,
+                ..
+            } => Event::Healthy(service_id.clone()),
+            Self::Health {
+                service_id,
+                health: Health::Unhealthy | Health::Unknown,
+                ..
+            } => Event::Unhealthy(service_id.clone()),
             Self::InputDropped { service_id, .. } => Event::InputDropped(service_id.clone()),
-        }
+        })
     }
 }
 

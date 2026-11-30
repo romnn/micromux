@@ -17,7 +17,7 @@ use std::future::Future;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 /// Initial delay before automatically restarting a service after it exits.
@@ -41,7 +41,7 @@ pub use types::{
     Command, MAX_PTY_INPUT_BATCH_BYTES, MAX_PTY_PASTE_BYTES, OutputStream, ReservationRequest,
     ServiceID,
 };
-pub(crate) use types::{LogUpdateKind, ProcessEvent, RunId, State};
+pub(crate) use types::{LogUpdateKind, ProcessEvent, RunEnd, RunId, State};
 
 mod input;
 pub use input::{
@@ -117,7 +117,8 @@ impl RestartTracker {
         self.on_failure_remaining = self.on_failure_max;
     }
 
-    fn apply_backoff(&mut self, stable: bool) {
+    /// Delays the next restart of a run that ended at `ended_at`.
+    fn apply_backoff(&mut self, stable: bool, ended_at: tokio::time::Instant) {
         if stable {
             self.backoff_delay = None;
             self.reset_failure_budget();
@@ -127,7 +128,7 @@ impl RestartTracker {
             (delay * 2).min(RESTART_BACKOFF_MAX)
         });
         self.backoff_delay = Some(next);
-        self.backoff_until = Some(tokio::time::Instant::now() + next);
+        self.backoff_until = Some(ended_at + next);
     }
 
     fn remaining_failure_restarts(&self, policy: &service::RestartPolicy) -> Option<usize> {
@@ -167,21 +168,25 @@ impl RestartTracker {
     }
 }
 
+/// A run from its admission until its task reported its end.
 pub(super) struct RunningService {
     run_id: RunId,
     pid: Option<u32>,
     terminate: CancellationToken,
-    log_reader: Option<pty::LogReaderHandle>,
-    pty: pty::PtyHandles,
-    since: tokio::time::Instant,
-    /// When the process exited, while its cleanup still holds the run open.
-    exited_at: Option<tokio::time::Instant>,
+    /// The run's terminal, once its process started.
+    pty: Option<pty::PtyHandles>,
+    /// When the run's process started, as its task saw it.
+    since: Option<tokio::time::Instant>,
     /// Whether micromux asked the run to stop. The terminate token cannot tell: the run cancels
     /// it itself once its process exits.
     stop_requested: bool,
     /// The resource the run's service needed when it started, which the run keeps until it
     /// exits.
     resource: Option<String>,
+    /// Whether the reader of the run's terminal finished before the run ended.
+    reader_finished: bool,
+    /// The run's task, which a shutdown whose drain ran out aborts.
+    task: tokio::task::JoinHandle<()>,
 }
 
 impl RunningService {
@@ -194,20 +199,15 @@ impl RunningService {
         self.terminate.cancel();
     }
 
-    /// Whether the process ran long enough to reset the restart backoff.
+    /// Whether the process ran long enough, until it exited at `exited_at`, to reset the restart
+    /// backoff.
     ///
     /// The uptime ends when the process exits, not when its cleanup does, so a slow cleanup
     /// cannot make a crash-looping service look stable.
-    fn stable(&self) -> bool {
-        let ended = self.exited_at.unwrap_or_else(tokio::time::Instant::now);
-        ended.saturating_duration_since(self.since) >= RESTART_BACKOFF_RESET
-    }
-
-    fn finish(mut self) -> (RunId, bool, Option<pty::LogReaderHandle>) {
-        let run_id = self.run_id;
-        let stable = self.stable();
-        let log_reader = self.log_reader.take();
-        (run_id, stable, log_reader)
+    fn stable(&self, exited_at: tokio::time::Instant) -> bool {
+        self.since.is_some_and(|since| {
+            exited_at.saturating_duration_since(since) >= RESTART_BACKOFF_RESET
+        })
     }
 }
 
@@ -240,9 +240,6 @@ impl DrainingLogReader {
 impl Drop for RunningService {
     fn drop(&mut self) {
         self.terminate.cancel();
-        if let Some(log_reader) = &mut self.log_reader {
-            log_reader.cancel();
-        }
     }
 }
 
@@ -495,18 +492,41 @@ impl ServiceRuntime {
             .map_or(0, RunId::get)
     }
 
-    /// Mark the service started: record the live run handle and the start instant. Called from the
-    /// schedule path right after a successful spawn.
-    fn mark_started(&mut self, running: RunningService) {
-        self.uptime_started_at = Some(std::time::Instant::now());
-        self.started_at_unix_ms = unix_now_ms();
-        self.running = Some(running);
-        self.state = State::Running { health: None };
+    /// Records the start of the current run's process at `since`, with its pid and terminal, and
+    /// returns whether the run became running.
+    ///
+    /// Only a run that is still starting, that nothing asked to stop, becomes running: a start
+    /// never makes a stopped run ready, nor a later one.
+    fn mark_started(
+        &mut self,
+        pid: Option<u32>,
+        since: tokio::time::Instant,
+        pty: pty::PtyHandles,
+    ) -> bool {
+        let Some(running) = &mut self.running else {
+            return false;
+        };
+        running.pid = pid;
+        running.since = Some(since);
+        running.pty = Some(pty);
+        let eligible = !running.stop_requested
+            && self.desired == DesiredState::Enabled
+            && matches!(self.state, State::Starting);
+        self.uptime_started_at = Some(since.into_std());
+        self.started_at_unix_ms = unix_now_ms().map(|now| {
+            let elapsed = u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX);
+            now.saturating_sub(elapsed)
+        });
         self.input_drops = InputDropThrottle::default();
+        if eligible {
+            self.state = State::Running { health: None };
+        }
+        eligible
     }
 
-    /// Mark a spawn attempt in progress.
-    fn mark_starting(&mut self) {
+    /// Records that `running` was admitted and its launch is in flight.
+    fn mark_starting(&mut self, running: RunningService) {
+        self.running = Some(running);
         self.state = State::Starting;
     }
 
@@ -518,7 +538,7 @@ impl ServiceRuntime {
         if matches!(self.state, State::Running { health: Some(current) } if current == health) {
             return false;
         }
-        if matches!(self.state, State::Running { .. } | State::Starting) {
+        if matches!(self.state, State::Running { .. }) {
             self.state = State::Running {
                 health: Some(health),
             };
@@ -543,7 +563,6 @@ impl ServiceRuntime {
         let Some(running) = &mut self.running else {
             return;
         };
-        running.exited_at = Some(tokio::time::Instant::now());
         running.pid = None;
         self.uptime_started_at = None;
         self.started_at_unix_ms = None;
@@ -624,23 +643,32 @@ impl ServiceRuntime {
         }
     }
 
-    fn finish_current_run(&mut self, spec: &ServiceSpec, exit_code: i32) {
+    /// Closes the current run, which ended as `end` says with `exit_code`.
+    fn finish_current_run(&mut self, spec: &ServiceSpec, exit_code: i32, end: &mut RunEnd) {
         // Preserve the generation and exit code before dropping the run handle so an exited or
         // disabled service can still be projected with an accurate `run_generation`/`last_exit_code`.
         let Some(running) = self.running.take() else {
-            self.finish_run_state(spec, exit_code, None, false, false);
+            self.finish_run_state(spec, exit_code, None, false, false, end.finished_at);
             return;
         };
         let stopped = running.stop_requested;
-        let (finished_run_id, stable, log_reader) = running.finish();
-        if let Some(log_reader) = log_reader {
+        let stable = running.stable(end.exited_at);
+        // A reader that finished already reserves nothing.
+        if let Some(log_reader) = end.log_reader.take().filter(|_| !running.reader_finished) {
             self.draining_log_readers.push(DrainingLogReader {
-                run_id: finished_run_id,
+                run_id: running.run_id,
                 handle: log_reader,
                 cancel_at: Some(tokio::time::Instant::now() + POST_EXIT_DRAIN_GRACE),
             });
         }
-        self.finish_run_state(spec, exit_code, Some(finished_run_id), stable, stopped);
+        self.finish_run_state(
+            spec,
+            exit_code,
+            Some(running.run_id),
+            stable,
+            stopped,
+            end.finished_at,
+        );
     }
 
     fn cancel_due_drains(&mut self, service_id: &ServiceID, now: tokio::time::Instant) {
@@ -663,7 +691,7 @@ impl ServiceRuntime {
         if let Some(running) = &mut self.running
             && running.run_id == run_id
         {
-            running.log_reader = None;
+            running.reader_finished = true;
         }
         if let Some(idx) = self
             .draining_log_readers
@@ -674,10 +702,6 @@ impl ServiceRuntime {
         }
     }
 
-    fn finish_failed_start(&mut self, spec: &ServiceSpec, run_id: RunId, exit_code: i32) {
-        self.finish_run_state(spec, exit_code, Some(run_id), false, false);
-    }
-
     fn finish_run_state(
         &mut self,
         spec: &ServiceSpec,
@@ -685,6 +709,7 @@ impl ServiceRuntime {
         finished_run_id: Option<RunId>,
         stable: bool,
         stopped: bool,
+        ended_at: tokio::time::Instant,
     ) {
         if let Some(run_id) = finished_run_id {
             self.last_run_id = Some(run_id);
@@ -709,7 +734,7 @@ impl ServiceRuntime {
                 // A job's retries count every failed attempt, however long each ran; only an
                 // explicit restart or enable resets them.
                 self.restart
-                    .apply_backoff(stable && spec.kind == crate::ServiceKind::Service);
+                    .apply_backoff(stable && spec.kind == crate::ServiceKind::Service, ended_at);
             } else {
                 self.restart.clear_backoff();
             }
@@ -1165,8 +1190,12 @@ impl Reply {
 struct SchedulerRuntime {
     services: HashMap<ServiceID, ServiceRuntime>,
     reload_config: Option<ReloadConfig>,
-    current_pty_size: portable_pty::PtySize,
-    events_tx: mpsc::Sender<ProcessEvent>,
+    /// The size of the session's terminals, which every run's terminal follows.
+    pty_size: watch::Sender<portable_pty::PtySize>,
+    events_tx: mpsc::UnboundedSender<ProcessEvent>,
+    /// Whether a run started since the last scan for services to start, which gets to admit its
+    /// dependents before any later run event is handled, such as the same run's exit.
+    start_unscanned: bool,
     #[cfg(test)]
     test_events: TestEventSink,
     writer: SessionModelWriter,
@@ -1191,7 +1220,7 @@ struct SchedulerRuntime {
 
 struct SchedulerResources {
     reload_config: Option<ReloadConfig>,
-    events_tx: mpsc::Sender<ProcessEvent>,
+    events_tx: mpsc::UnboundedSender<ProcessEvent>,
     #[cfg(test)]
     test_events: TestEventSink,
     writer: SessionModelWriter,
@@ -1254,13 +1283,14 @@ impl SchedulerRuntime {
         Self {
             services,
             reload_config,
-            current_pty_size: portable_pty::PtySize {
+            pty_size: watch::Sender::new(portable_pty::PtySize {
                 rows: 24,
                 cols: 80,
                 pixel_width: 0,
                 pixel_height: 0,
-            },
+            }),
             events_tx,
+            start_unscanned: false,
             #[cfg(test)]
             test_events,
             writer,
@@ -1336,7 +1366,7 @@ impl SchedulerRuntime {
             .get(service_id)
             .and_then(|runtime| runtime.running.as_ref())
             .filter(|running| run.is_none_or(|run| running.run_id.get() == run))
-            .map(|running| &running.pty)
+            .and_then(|running| running.pty.as_ref())
             .ok_or(pty::PtyInputDrop::WriterStopped)
     }
 
@@ -1423,7 +1453,7 @@ impl SchedulerRuntime {
         services: &mut ServiceMap,
         commands_rx: &mut mpsc::Receiver<Command>,
         pty_input_rx: &mut mpsc::Receiver<PreparedPtyInput>,
-        events_rx: &mut mpsc::Receiver<ProcessEvent>,
+        events_rx: &mut mpsc::UnboundedReceiver<ProcessEvent>,
     ) {
         let mut pty_input_closed = false;
         // The initial scheduling pass is the first one due.
@@ -1474,11 +1504,12 @@ impl SchedulerRuntime {
                     self.report_input_drop(&service_id, input_kind, result);
                     false
                 }
-                event = events_rx.recv() => {
+                // A scan owed to a start comes first, see `start_unscanned`.
+                event = events_rx.recv(), if !self.start_unscanned => {
                     let Some(event) = event else {
                         break;
                     };
-                    self.handle_event(services, &event)
+                    self.handle_event(services, event)
                 }
                 () = sleep_until_some(next_backoff) => true,
                 () = sleep_until_some(next_expiry) => self.expire_due(services),
@@ -1501,8 +1532,10 @@ impl SchedulerRuntime {
                 }
                 // A pass that ended at a store transaction wakes the scheduler again, as late as
                 // any other source, so timers and commands get their turn in between.
-                () = std::future::ready(()), if pass_due => true,
-            } || pass_due;
+                // So does a start that a store await took in, whose scan is owed.
+                () = std::future::ready(()), if pass_due || self.start_unscanned => true,
+            } || pass_due
+                || self.start_unscanned;
 
             if !self.shutdown.is_cancelled() && needs_schedule {
                 // The commands that arrived meanwhile apply before the pass, so it starts nothing
@@ -1827,7 +1860,7 @@ impl SchedulerRuntime {
     async fn start_dynamic(
         &mut self,
         services: &mut ServiceMap,
-        events_rx: &mut mpsc::Receiver<ProcessEvent>,
+        events_rx: &mut mpsc::UnboundedReceiver<ProcessEvent>,
         caller: &Caller,
         params: DynamicServiceParams,
     ) -> Result<DynamicServiceAck, CommandRejection> {
@@ -1918,7 +1951,7 @@ impl SchedulerRuntime {
     async fn replace_dynamic(
         &mut self,
         services: &mut ServiceMap,
-        events_rx: &mut mpsc::Receiver<ProcessEvent>,
+        events_rx: &mut mpsc::UnboundedReceiver<ProcessEvent>,
         caller: &Caller,
         service_id: &ServiceID,
         expected_revision: u64,
@@ -2239,7 +2272,7 @@ impl SchedulerRuntime {
     async fn await_loaded_services<F, T>(
         &mut self,
         services: &ServiceMap,
-        events_rx: &mut mpsc::Receiver<ProcessEvent>,
+        events_rx: &mut mpsc::UnboundedReceiver<ProcessEvent>,
         load: F,
     ) -> Result<T, String>
     where
@@ -2257,12 +2290,15 @@ impl SchedulerRuntime {
         }
     }
 
-    /// Awaits `task` while handling process events, so that exits keep freeing event-channel
-    /// capacity; applying its result remains serialized on this task.
+    /// Awaits `task` while handling process events, so the runs' exits keep applying meanwhile;
+    /// applying its result remains serialized on this task.
+    ///
+    /// After a start it handles no further run event until the scan for services to start that
+    /// the start is due, so a dependent sees the start even of a run that exits right after.
     async fn await_handling_events<F, T>(
         &mut self,
         services: &ServiceMap,
-        events_rx: &mut mpsc::Receiver<ProcessEvent>,
+        events_rx: &mut mpsc::UnboundedReceiver<ProcessEvent>,
         task: F,
     ) -> T
     where
@@ -2274,9 +2310,9 @@ impl SchedulerRuntime {
             tokio::select! {
                 biased;
                 result = &mut task => return result,
-                event = events_rx.recv(), if events_open => {
+                event = events_rx.recv(), if events_open && !self.start_unscanned => {
                     if let Some(event) = event {
-                        let _ = self.handle_event(services, &event);
+                        let _ = self.handle_event(services, event);
                     } else {
                         events_open = false;
                     }
@@ -2288,7 +2324,7 @@ impl SchedulerRuntime {
     async fn reload_services(
         &mut self,
         services: &mut ServiceMap,
-        events_rx: &mut mpsc::Receiver<ProcessEvent>,
+        events_rx: &mut mpsc::UnboundedReceiver<ProcessEvent>,
     ) -> Result<(), CommandRejection> {
         if let Some(pending) = self.load_reload(services, events_rx).await? {
             self.publish_reload(services, pending);
@@ -2301,7 +2337,7 @@ impl SchedulerRuntime {
     async fn load_reload(
         &mut self,
         services: &ServiceMap,
-        events_rx: &mut mpsc::Receiver<ProcessEvent>,
+        events_rx: &mut mpsc::UnboundedReceiver<ProcessEvent>,
     ) -> Result<Option<LoadedServices>, CommandRejection> {
         let Some(reload) = self.reload_config.clone() else {
             return Ok(None);
@@ -2620,7 +2656,7 @@ impl SchedulerRuntime {
     async fn reconcile_config(
         &mut self,
         services: &mut ServiceMap,
-        events_rx: &mut mpsc::Receiver<ProcessEvent>,
+        events_rx: &mut mpsc::UnboundedReceiver<ProcessEvent>,
         caller: &Caller,
         dry_run: bool,
     ) -> Result<ReconcileReceipt, CommandRejection> {
@@ -2696,7 +2732,7 @@ impl SchedulerRuntime {
     async fn reload_before_auto_restart(
         &mut self,
         services: &mut ServiceMap,
-        events_rx: &mut mpsc::Receiver<ProcessEvent>,
+        events_rx: &mut mpsc::UnboundedReceiver<ProcessEvent>,
     ) {
         if self.reload_config.is_none() || !self.has_due_auto_restart(services) {
             return;
@@ -2719,7 +2755,7 @@ impl SchedulerRuntime {
     async fn schedule_pass(
         &mut self,
         services: &mut ServiceMap,
-        events_rx: &mut mpsc::Receiver<ProcessEvent>,
+        events_rx: &mut mpsc::UnboundedReceiver<ProcessEvent>,
     ) -> bool {
         self.reload_before_auto_restart(services, events_rx).await;
         if self.shutdown.is_cancelled() {
@@ -2757,7 +2793,7 @@ impl SchedulerRuntime {
     async fn apply_restart(
         &mut self,
         services: &mut ServiceMap,
-        events_rx: &mut mpsc::Receiver<ProcessEvent>,
+        events_rx: &mut mpsc::UnboundedReceiver<ProcessEvent>,
         caller: &Caller,
         service_id: &ServiceID,
     ) -> ServiceCommandResult {
@@ -2824,7 +2860,7 @@ impl SchedulerRuntime {
     async fn apply_enable(
         &mut self,
         services: &mut ServiceMap,
-        events_rx: &mut mpsc::Receiver<ProcessEvent>,
+        events_rx: &mut mpsc::UnboundedReceiver<ProcessEvent>,
         caller: &Caller,
         service_id: &ServiceID,
     ) -> ServiceCommandResult {
@@ -2920,7 +2956,7 @@ impl SchedulerRuntime {
     async fn apply_restart_all(
         &mut self,
         services: &mut ServiceMap,
-        events_rx: &mut mpsc::Receiver<ProcessEvent>,
+        events_rx: &mut mpsc::UnboundedReceiver<ProcessEvent>,
         caller: &Caller,
     ) -> ServiceCommandResult {
         let pending = self.load_reload(services, events_rx).await?;
@@ -3053,7 +3089,7 @@ impl SchedulerRuntime {
     async fn handle_command(
         &mut self,
         services: &mut ServiceMap,
-        events_rx: &mut mpsc::Receiver<ProcessEvent>,
+        events_rx: &mut mpsc::UnboundedReceiver<ProcessEvent>,
         command: Command,
     ) -> Option<Reply> {
         let reply = match command {
@@ -3172,52 +3208,115 @@ impl SchedulerRuntime {
                 return None;
             }
             Command::ResizeAll { cols, rows } => {
-                self.current_pty_size = portable_pty::PtySize {
+                // Each run resizes its own terminal.
+                self.pty_size.send_replace(portable_pty::PtySize {
                     rows,
                     cols,
                     pixel_width: 0,
                     pixel_height: 0,
-                };
-                for (service_id, runtime) in &self.services {
-                    if let Some(running) = &runtime.running {
-                        running.pty.resize(service_id, self.current_pty_size);
-                    }
-                }
+                });
                 return None;
             }
         };
         Some(reply)
     }
 
+    /// Applies a run's health, and acknowledges it, which lets its probe send the next.
     fn handle_health_event(
         &mut self,
         services: &ServiceMap,
-        event: &ProcessEvent,
+        service_id: &ServiceID,
         health: Health,
-        kind: ServiceEventKind,
-        detail: &'static str,
     ) -> bool {
-        let service_id = event.service_id();
         let changed = self
             .services
             .get_mut(service_id)
             .is_some_and(|runtime| runtime.mark_health(health));
         self.sync(services, service_id);
         if changed {
-            self.append_event(service_id, kind, detail);
+            match health {
+                Health::Healthy => self.append_event(
+                    service_id,
+                    ServiceEventKind::Healthy,
+                    "service became healthy",
+                ),
+                Health::Unhealthy | Health::Unknown => self.append_event(
+                    service_id,
+                    ServiceEventKind::Unhealthy,
+                    "service became unhealthy",
+                ),
+            }
         }
-        #[cfg(test)]
-        self.test_events.forward(event.to_test_event());
         true
+    }
+
+    /// Applies the start of the current run's process, and returns whether it made the run
+    /// running, which the scan for services to start gets to see before any later run event.
+    fn handle_started(
+        &mut self,
+        services: &ServiceMap,
+        service_id: &ServiceID,
+        run_id: RunId,
+        pid: Option<u32>,
+        since: tokio::time::Instant,
+        handles: pty::PtyHandles,
+    ) -> bool {
+        let running = self
+            .services
+            .get_mut(service_id)
+            .is_some_and(|runtime| runtime.mark_started(pid, since, handles));
+        self.sync(services, service_id);
+        let mut event = service_event(
+            run_id.get(),
+            ServiceEventKind::Spawned,
+            pid.map_or_else(
+                || "spawned service process".to_string(),
+                |pid| format!("spawned service process with pid {pid}"),
+            ),
+        );
+        event.pid = pid;
+        self.writer.append_event(service_id, event);
+        if running {
+            self.start_unscanned = true;
+            #[cfg(test)]
+            self.test_events.forward(Event::Started {
+                service_id: service_id.clone(),
+            });
+        }
+        running
+    }
+
+    /// Records that the current run failed to start; its run stays until its task reports its
+    /// end.
+    fn handle_launch_failed(
+        &mut self,
+        services: &ServiceMap,
+        service_id: &ServiceID,
+        run_id: RunId,
+        error: &pty::Error,
+    ) {
+        tracing::error!(?error, service_id, "failed to start service");
+        if let Some(runtime) = self.services.get_mut(service_id) {
+            runtime.mark_killed();
+        }
+        self.sync(services, service_id);
+        self.writer.append_event(
+            service_id,
+            service_event(
+                run_id.get(),
+                ServiceEventKind::SpawnFailed,
+                format!("failed to spawn service: {error}"),
+            ),
+        );
     }
 
     fn handle_cleanup_started(
         &mut self,
         services: &ServiceMap,
-        event: &ProcessEvent,
+        service_id: &ServiceID,
+        run_id: RunId,
         exit_code: i32,
     ) {
-        let service_id = event.service_id();
         let command = self.services.get_mut(service_id).and_then(|runtime| {
             runtime.mark_cleanup_started(exit_code);
             runtime
@@ -3230,7 +3329,7 @@ impl SchedulerRuntime {
         self.writer.append_event(
             service_id,
             service_event(
-                event.run_id().get(),
+                run_id.get(),
                 ServiceEventKind::CleanupStarted,
                 command.map_or_else(
                     || "cleanup".to_string(),
@@ -3276,26 +3375,30 @@ impl SchedulerRuntime {
     fn handle_exit_event(
         &mut self,
         services: &ServiceMap,
-        event: &ProcessEvent,
-        exit_code: i32,
-        cleanup: Option<&CleanupOutcome>,
+        service_id: &ServiceID,
+        run_id: RunId,
+        mut end: RunEnd,
     ) -> bool {
-        let service_id = event.service_id();
-        if let Some(cleanup) = cleanup {
-            self.record_cleanup(service_id, event.run_id(), cleanup);
+        if let Some(cleanup) = &end.cleanup {
+            self.record_cleanup(service_id, run_id, cleanup);
         }
+        // A run that failed to start, or started no process, closes like a failed spawn.
+        let (exit_code, detail) = match end.exit_code {
+            Some(exit_code) if !end.launch_failed => (
+                exit_code,
+                format!("service process exited with code {exit_code}"),
+            ),
+            _ if end.launch_failed => (-1, "service spawn failed".to_string()),
+            _ => (-1, "the run stopped before its process started".to_string()),
+        };
         if let Some(service) = services.get(service_id)
             && let Some(runtime) = self.services.get_mut(service_id)
         {
-            runtime.finish_current_run(&service.spec, exit_code);
+            runtime.finish_current_run(&service.spec, exit_code, &mut end);
         }
         self.sync(services, service_id);
-        let generation = event.run_id().get();
-        let mut exited = service_event(
-            generation,
-            ServiceEventKind::Exited,
-            format!("service process exited with code {exit_code}"),
-        );
+        let generation = run_id.get();
+        let mut exited = service_event(generation, ServiceEventKind::Exited, detail);
         exited.exit_code = Some(exit_code);
         self.writer.append_event(service_id, exited);
         if let Some(delay) = self.services.get(service_id).and_then(|runtime| {
@@ -3312,15 +3415,18 @@ impl SchedulerRuntime {
             backoff.delay_ms = u64::try_from(delay.as_millis()).ok();
             self.writer.append_event(service_id, backoff);
         }
-        #[cfg(test)]
-        self.test_events.forward(event.to_test_event());
         true
     }
 
-    fn handle_event(&mut self, services: &ServiceMap, event: &ProcessEvent) -> bool {
+    /// Applies a run's event, and returns whether a scan for services to start is due.
+    ///
+    /// Every event names its run, and an event of a run that is no longer current changes
+    /// nothing, apart from the end of a draining reader and the dropped input of the last run.
+    fn handle_event(&mut self, services: &ServiceMap, event: ProcessEvent) -> bool {
         tracing::debug!(?event, "received process event");
 
         let service_id = event.service_id().clone();
+        let run_id = event.run_id();
         let Some(runtime) = self.services.get(&service_id) else {
             return false;
         };
@@ -3329,71 +3435,71 @@ impl SchedulerRuntime {
             && runtime
                 .draining_log_readers
                 .iter()
-                .any(|draining| draining.run_id == event.run_id());
+                .any(|draining| draining.run_id == run_id);
         let latest_run_input_drop = matches!(event, ProcessEvent::InputDropped { .. })
             && current_run_id.is_none()
-            && runtime.last_run_id == Some(event.run_id());
-        if current_run_id != Some(event.run_id()) && !log_reader_finished && !latest_run_input_drop
-        {
+            && runtime.last_run_id == Some(run_id);
+        if current_run_id != Some(run_id) && !log_reader_finished && !latest_run_input_drop {
             tracing::debug!(
                 service_id,
-                event_run_id = ?event.run_id(),
+                event_run_id = ?run_id,
                 current_run_id = ?current_run_id,
                 "ignoring stale process event"
             );
             return false;
         }
 
-        match event {
-            ProcessEvent::Healthy { .. } => self.handle_health_event(
-                services,
-                event,
-                Health::Healthy,
-                ServiceEventKind::Healthy,
-                "service became healthy",
-            ),
-            ProcessEvent::Unhealthy { .. } => self.handle_health_event(
-                services,
-                event,
-                Health::Unhealthy,
-                ServiceEventKind::Unhealthy,
-                "service became unhealthy",
-            ),
+        #[cfg(test)]
+        let test_event = event.to_test_event();
+        let needs_schedule = match event {
+            ProcessEvent::Started {
+                pid,
+                since,
+                handles,
+                ..
+            } => self.handle_started(services, &service_id, run_id, pid, since, handles),
+            ProcessEvent::LaunchFailed { error, .. } => {
+                self.handle_launch_failed(services, &service_id, run_id, &error);
+                false
+            }
+            ProcessEvent::Health { health, ack, .. } => {
+                let needs_schedule = self.handle_health_event(services, &service_id, health);
+                // A probe that is gone sends no further notice anyway.
+                let _ = ack.send(());
+                needs_schedule
+            }
             ProcessEvent::Killed { .. } => {
                 if let Some(runtime) = self.services.get_mut(&service_id) {
                     runtime.mark_killed();
                 }
                 self.sync(services, &service_id);
-                #[cfg(test)]
-                self.test_events.forward(event.to_test_event());
                 true
             }
             ProcessEvent::CleanupStarted { exit_code, .. } => {
-                self.handle_cleanup_started(services, event, *exit_code);
-                #[cfg(test)]
-                self.test_events.forward(event.to_test_event());
+                self.handle_cleanup_started(services, &service_id, run_id, exit_code);
                 false
             }
-            ProcessEvent::Exited {
-                exit_code, cleanup, ..
-            } => self.handle_exit_event(services, event, *exit_code, cleanup.as_ref()),
-            ProcessEvent::LogReaderFinished { run_id, .. } => {
+            ProcessEvent::Exited { end, .. } => {
+                self.handle_exit_event(services, &service_id, run_id, end)
+            }
+            ProcessEvent::LogReaderFinished { .. } => {
                 if let Some(runtime) = self.services.get_mut(&service_id) {
-                    runtime.finish_log_reader(*run_id);
+                    runtime.finish_log_reader(run_id);
                 }
-                #[cfg(test)]
-                self.test_events.forward(event.to_test_event());
                 false
             }
             ProcessEvent::InputDropped {
                 input_kind, reason, ..
             } => {
-                self.record_input_drop(&service_id, input_kind, reason);
-                #[cfg(test)]
-                self.test_events.forward(event.to_test_event());
+                self.record_input_drop(&service_id, input_kind, &reason);
                 false
             }
+        };
+        #[cfg(test)]
+        if let Some(test_event) = test_event {
+            self.test_events.forward(test_event);
         }
+        needs_schedule
     }
 
     fn next_backoff(&self) -> Option<tokio::time::Instant> {
@@ -3420,17 +3526,17 @@ impl SchedulerRuntime {
         }
     }
 
-    /// Keep the runtime alive after shutdown so per-service termination tasks can finish their
-    /// configured graceful-stop window, forced termination, PTY hangup, and child reap.
+    /// Keep the runtime alive after shutdown so the runs' tasks can finish their configured
+    /// graceful-stop window, forced termination, PTY hangup, and child reap.
     ///
     /// Without this drain the tokio runtime would be dropped the instant the scheduler returns,
-    /// aborting those detached tasks mid-escalation and orphaning any process that ignores
-    /// SIGTERM. Each matching `Exited` event removes the service's run handle, so the drain ends as
-    /// soon as every child has been reaped.
+    /// cutting those tasks short mid-escalation. Each matching `Exited` event removes the
+    /// service's run handle, so the drain ends as soon as every child has been reaped.
+    /// Runs still open at its deadline lose their tasks, see [`Self::abandon_runs`].
     async fn drain_on_shutdown(
         &mut self,
         services: &ServiceMap,
-        events_rx: &mut mpsc::Receiver<ProcessEvent>,
+        events_rx: &mut mpsc::UnboundedReceiver<ProcessEvent>,
     ) {
         if self.running_count() == 0 {
             return;
@@ -3476,12 +3582,38 @@ impl SchedulerRuntime {
                         remaining = self.running_count(),
                         "timed out waiting for services to exit"
                     );
+                    self.abandon_runs().await;
                     break;
                 }
                 event = events_rx.recv() => {
                     let Some(event) = event else { break };
-                    let _ = self.handle_event(services, &event);
+                    let _ = self.handle_event(services, event);
                 }
+            }
+        }
+    }
+
+    /// Ends the tasks of the runs still open, which hands their processes over: a direct one is
+    /// killed, a contained one's shim stops on its own, and either is reaped without a runtime.
+    ///
+    /// No run's task outlives the scheduler then, which an embedding runtime would keep running.
+    /// A task blocked in its teardown's I/O, such as opening its cleanup's log on a hung
+    /// filesystem, ends only once that I/O returns, and holds the shutdown up until then.
+    async fn abandon_runs(&mut self) {
+        let tasks = self
+            .services
+            .values_mut()
+            .filter_map(|runtime| runtime.running.as_mut())
+            .map(|running| {
+                running.task.abort();
+                &mut running.task
+            })
+            .collect::<Vec<_>>();
+        for task in tasks {
+            if let Err(err) = task.await
+                && !err.is_cancelled()
+            {
+                tracing::warn!(?err, "a run's task failed");
             }
         }
     }
@@ -3492,8 +3624,8 @@ pub(crate) struct SchedulerInput {
     pub(crate) reload_config: Option<ReloadConfig>,
     pub(crate) commands_rx: mpsc::Receiver<Command>,
     pub(crate) pty_input_rx: mpsc::Receiver<PreparedPtyInput>,
-    pub(crate) events_rx: mpsc::Receiver<ProcessEvent>,
-    pub(crate) events_tx: mpsc::Sender<ProcessEvent>,
+    pub(crate) events_rx: mpsc::UnboundedReceiver<ProcessEvent>,
+    pub(crate) events_tx: mpsc::UnboundedSender<ProcessEvent>,
     #[cfg(test)]
     pub(crate) test_events_tx: Option<mpsc::Sender<Event>>,
     pub(crate) writer: SessionModelWriter,

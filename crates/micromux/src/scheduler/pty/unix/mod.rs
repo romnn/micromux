@@ -1,11 +1,10 @@
 //! The Unix side of a PTY service: readiness-based PTY I/O that teardown can interrupt, the spawn
-//! on the PTY's slave, and the stop of the service's process tree.
+//! on the PTY's slave, and the owner of the service's process, which waits for it and stops its
+//! process tree.
 
-use std::ffi::{OsStr, OsString};
 use std::io::{self, Read, Write};
 use std::num::NonZeroUsize;
 use std::os::fd::AsRawFd;
-use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -19,6 +18,8 @@ use portable_pty::unix::RawFd;
 
 use super::{Error, LogReaderHandle, PtyWriter};
 
+mod child;
+mod reaper;
 mod spawn;
 mod termination;
 #[cfg(test)]
@@ -35,7 +36,7 @@ cfg_select! {
     }
 }
 
-pub(super) use termination::{LeaderIdentity, ProcessTarget};
+pub(super) use child::{Registrations, RunChild};
 
 const POLL_EVENTS: i16 = POLLIN | POLLHUP | POLLERR;
 
@@ -365,41 +366,84 @@ fn configure_nonblocking_pty(
     Ok(descriptor)
 }
 
-/// Starts `program` as the session leader of the PTY, see [`spawn::spawn`].
-pub(super) fn spawn_child<'a>(
-    pair: &portable_pty::PtyPair,
-    program: &OsStr,
-    args: Vec<OsString>,
-    working_dir: &Path,
-    env: impl IntoIterator<Item = (&'a OsStr, &'a OsStr)>,
-    pending_start: Option<&crate::containment::PendingStart>,
-) -> Result<Box<dyn portable_pty::Child + Send + Sync>, Error> {
-    let slave = pair.master.tty_name().ok_or_else(|| {
-        Error::operation("failed to spawn in pty", "the pty has no slave device path")
-    })?;
-    let child = spawn::spawn(
-        &slave,
+/// The slave side of a run's PTY, which the spawn opens by its path.
+pub(super) struct PtySlave {
+    path: std::path::PathBuf,
+    /// portable-pty's open slave, which the run closes once its child is spawned, so the terminal
+    /// hangs up once the child and what it started are gone.
+    #[expect(
+        dead_code,
+        reason = "held for RAII: the open slave keeps the terminal from hanging up before the spawn"
+    )]
+    device: Box<dyn portable_pty::SlavePty + Send>,
+}
+
+impl PtySlave {
+    pub(super) fn new(
+        device: Box<dyn portable_pty::SlavePty + Send>,
+        master: &(dyn portable_pty::MasterPty + Send),
+    ) -> Result<Self, Error> {
+        let path = master.tty_name().ok_or_else(|| {
+            Error::operation("failed to spawn in pty", "the pty has no slave device path")
+        })?;
+        Ok(Self { path, device })
+    }
+}
+
+/// Starts the launch's program as the session leader of the PTY, see [`spawn::spawn`], and
+/// takes it over at once.
+pub(super) fn spawn_child(slave: &PtySlave, spawn: super::Spawn<'_>) -> Result<RunChild, Error> {
+    let super::Spawn {
         program,
         args,
         working_dir,
         env,
-        pending_start.map(crate::containment::PendingStart::shim_fd),
+        start,
+        registrations,
+        fence,
+        service_id,
+    } = spawn;
+    let child = spawn::spawn(
+        &slave.path,
+        program,
+        args,
+        working_dir,
+        env,
+        start
+            .as_ref()
+            .map(crate::containment::PendingStart::shim_fd),
     )
     .map_err(|err| Error::operation("failed to spawn in pty", err))?;
-    Ok(Box::new(child))
+    Ok(RunChild::new(
+        child,
+        registrations,
+        start,
+        fence,
+        service_id,
+    ))
 }
 
-/// Unix has no job objects: the stop sweeps the service's process tree itself.
-pub(super) struct ProcessJob;
+/// Closes the PTY's master, which on Unix only closes a descriptor, so it needs no thread.
+pub(super) struct MasterCloser;
 
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "attaching the Windows job is fallible; one constructor keeps the caller portable"
-)]
-pub(super) fn attach_job(
-    _child: &(dyn portable_pty::Child + Send + Sync),
-) -> Result<ProcessJob, Error> {
-    Ok(ProcessJob)
+impl MasterCloser {
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "the Windows closer starts a thread, which can fail; one constructor keeps the \
+                  caller portable"
+    )]
+    pub(super) fn start() -> Result<Self, Error> {
+        Ok(Self)
+    }
+
+    #[expect(
+        clippy::unused_self,
+        reason = "the Windows closer hands the master to its thread; one signature keeps the \
+                  caller portable"
+    )]
+    pub(super) fn close(&self, master: Box<dyn portable_pty::MasterPty + Send>) {
+        drop(master);
+    }
 }
 
 #[cfg(test)]
@@ -412,34 +456,5 @@ impl LogReaderHandle {
                 cancel_write: Arc::new(Mutex::new(None)),
             },
         }
-    }
-}
-
-#[cfg(test)]
-impl super::PtyHandles {
-    /// Handles over a fresh PTY with no child attached, for unit tests that need a
-    /// `RunningService` without spawning a process.
-    pub(in crate::scheduler) fn test_dummy() -> Result<Self, Error> {
-        let pair = portable_pty::native_pty_system()
-            .openpty(portable_pty::PtySize {
-                rows: 24,
-                cols: 80,
-                pixel_width: 0,
-                pixel_height: 0,
-            })
-            .map_err(|err| Error::operation("failed to open test pty", err))?;
-        let writer = open_pty_writer(pair.master.as_ref())?;
-        let log_reader = LogReaderHandle::test_dummy();
-        let (events_tx, _events_rx) = tokio::sync::mpsc::channel(1);
-        let (handles, _shutdown) = Self::new(
-            "test".to_string(),
-            super::RunId::new(1),
-            events_tx,
-            pair.master,
-            writer,
-            Arc::new(std::sync::atomic::AtomicU32::new(0)),
-            &log_reader,
-        )?;
-        Ok(handles)
     }
 }

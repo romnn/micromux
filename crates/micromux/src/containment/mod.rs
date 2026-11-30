@@ -80,7 +80,7 @@ cfg_select! {
     }
 }
 
-pub(crate) use lifecycle::{PendingStart, StopHandle};
+pub(crate) use lifecycle::{Lifecycle, PendingStart};
 
 /// The hidden subcommand the shim runs as.
 pub const SHIM_COMMAND: &str = "__shim";
@@ -152,39 +152,40 @@ impl Wrapped {
     }
 }
 
-/// A command to start under the shim, and the supervisor's side of its lifecycle channel.
-#[derive(Debug)]
-pub(crate) struct Contained {
-    pub(crate) shim: Wrapped,
-    /// The channel, whose shim's end the launch passes to the shim; once the shim is spawned,
-    /// [`PendingStart::wait`] reports whether it started the command.
-    pub(crate) start: PendingStart,
+/// The lifecycle channel of a launch under the shim, or `None` when containment is off.
+///
+/// It registers the supervisor's end with the runtime, so it must run inside one, before the
+/// launch spawns anything.
+///
+/// # Errors
+///
+/// Returns an error when the channel cannot be created.
+pub(crate) fn channel() -> std::io::Result<Option<PendingStart>> {
+    executable().map(PendingStart::new).transpose()
 }
 
-/// How to run `program` with `args` under the shim, or `None` when containment is off.
+/// The shim that launches commands, or `None` when containment is off.
+pub(crate) fn executable() -> Option<&'static Path> {
+    SHIM.get().map(PathBuf::as_path)
+}
+
+/// How to run `program` with `args` under the shim, which gets its end of `start`.
 ///
 /// `cleanup` is the service's cleanup, which the shim runs itself should the supervisor die;
 /// probes have none.
 /// `fence` is the fence of the resource the service needs, which the shim locks shared while it
 /// runs.
-///
-/// # Errors
-///
-/// Returns an error when the lifecycle channel cannot be created.
 pub(crate) fn wrap(
     program: &Path,
     args: &[String],
     stop: StopPolicy,
     cleanup: Option<&crate::spec::CleanupSpec>,
     fence: Option<&Path>,
-) -> std::io::Result<Option<Contained>> {
-    let Some(shim) = SHIM.get() else {
-        return Ok(None);
-    };
-    let start = PendingStart::new()?;
-    let mut shim = under(shim, program, args, stop, cleanup, fence);
+    start: &PendingStart,
+) -> Wrapped {
+    let mut shim = under(start.executable(), program, args, stop, cleanup, fence);
     shim.args.extend(start.shim_args());
-    Ok(Some(Contained { shim, start }))
+    shim
 }
 
 /// How to run `cleanup` under a cleanup-only shim, or `None` when containment is off.
