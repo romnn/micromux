@@ -416,10 +416,10 @@ async fn a_launch_taken_past_its_deadline_reports_no_start() -> eyre::Result<()>
     let fixture = Fixture::new()?;
     let pid_file = fixture.path("pid");
     let script = format!("echo $$ > {}; exec sleep 60", pid_file.display());
-    let stall = stalls::stall("late", Stage::Spawned);
+    let stall = stalls::stall("taken-late", Stage::Spawned);
     let deadline = std::time::Instant::now() + Duration::from_secs(1);
     let mut run = run_by(
-        fixture.service("late", &script, "none")?,
+        fixture.service("taken-late", &script, "none")?,
         false,
         deadline.into(),
     );
@@ -461,71 +461,48 @@ async fn a_shim_that_stays_after_its_failure_is_stopped() -> eyre::Result<()> {
     Ok(())
 }
 
-/// A direct run whose task is lost during its stop leaves no descendant that the stop retained,
-/// whether its process still ignores the stop or was reaped already.
+/// A direct run whose task is lost during its stop, while its process still ignores the stop,
+/// leaves no descendant that the stop retained.
 ///
 /// The descendant left the process group and outlived its parent, so neither the group nor a
 /// walk from the process reaches it any more, and only what the stop retained still names it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_lost_direct_run_kills_what_its_stop_retained() -> eyre::Result<()> {
-    for reaped_first in [false, true] {
-        let fixture = Fixture::new()?;
-        std::fs::write(
-            fixture.path("parent.sh"),
-            "set -m; sh helper.sh & echo $$ > parent-pid; wait",
-        )?;
-        std::fs::write(
-            fixture.path("helper.sh"),
-            "trap '' TERM; echo $$ > helper-pid; exec sleep 60",
-        )?;
-        // The process ignores its stop, or exits on it, while its helper's parent always exits.
-        let script = if reaped_first {
-            "bash parent.sh & wait"
-        } else {
-            "bash parent.sh & trap '' TERM; while :; do sleep 0.1; done"
-        };
-        let id = format!("lost-{reaped_first}");
-        let mut service = fixture.service(&id, script, "none")?;
-        // The stop's grace outlasts the loss of a process that ignores it, and ends soon for the
-        // escapee of one that exited.
-        service.spec.stop_grace_period = if reaped_first {
-            Duration::from_secs(1)
-        } else {
-            Duration::from_secs(60)
-        };
-        let mut run = run(service, false);
-        let helper = pid_in(&fixture.path("helper-pid")).await?;
-        let parent = pid_in(&fixture.path("parent-pid")).await?;
+    let fixture = Fixture::new()?;
+    std::fs::write(
+        fixture.path("parent.sh"),
+        "set -m; sh helper.sh & echo $$ > parent-pid; wait",
+    )?;
+    std::fs::write(
+        fixture.path("helper.sh"),
+        "trap '' TERM; echo $$ > helper-pid; exec sleep 60",
+    )?;
+    let mut service = fixture.service(
+        "lost-stopping",
+        "bash parent.sh & trap '' TERM; while :; do sleep 0.1; done",
+        "none",
+    )?;
+    // The stop's grace outlasts the loss of the process, which ignores the stop.
+    service.spec.stop_grace_period = Duration::from_secs(60);
+    let mut run = run(service, false);
+    let helper = pid_in(&fixture.path("helper-pid")).await?;
+    let parent = pid_in(&fixture.path("parent-pid")).await?;
 
-        // The stop retains the helper, which ignores it, while its parent dies of it.
-        run.terminate.cancel();
-        eyre::ensure!(reaped(parent), "the helper's parent outlived the stop");
-        if reaped_first {
-            loop {
-                let event = tokio::time::timeout(Duration::from_secs(10), run.events_rx.recv())
-                    .await?
-                    .ok_or_eyre("the run ended early")?;
-                if matches!(event, ProcessEvent::ProcessExited { .. }) {
-                    break;
-                }
-            }
-        }
-        run.task.abort();
-        let aborted = (&mut run.task).await;
-        let gone = reaped(helper);
-        if !gone {
-            nix::sys::signal::kill(
-                nix::unistd::Pid::from_raw(helper),
-                nix::sys::signal::Signal::SIGKILL,
-            )?;
-        }
-
-        assert!(aborted.is_err_and(|err| err.is_cancelled()));
-        assert!(
-            gone,
-            "reaped first: {reaped_first}: the retained helper outlived its lost run"
-        );
+    // The stop retains the helper, which ignores it, while its parent dies of it.
+    run.terminate.cancel();
+    eyre::ensure!(reaped(parent), "the helper's parent outlived the stop");
+    run.task.abort();
+    let aborted = (&mut run.task).await;
+    let gone = reaped(helper);
+    if !gone {
+        nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(helper),
+            nix::sys::signal::Signal::SIGKILL,
+        )?;
     }
+
+    assert!(aborted.is_err_and(|err| err.is_cancelled()));
+    assert!(gone, "the retained helper outlived its lost run");
     Ok(())
 }
 

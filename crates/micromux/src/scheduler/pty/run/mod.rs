@@ -9,9 +9,7 @@
 //!   the spawn for a direct child, on the shim's report for a contained one;
 //! - stops the process once the run is cancelled, force-kills it past the grace period, and reaps
 //!   it;
-//! - reports the exit at once, then hands the teardown, which kills what the stop retained, ends
-//!   the probe and runs the cleanup, to a thread of its own, and reports the run's end once that
-//!   teardown is done.
+//! - runs the cleanup of a process that started its command, then reports the run's end.
 //!
 //! It never waits for the scheduler: every notice goes to a queue without a bound, of which a run
 //! sends a few, so a scheduler that is held up elsewhere holds up no teardown.
@@ -30,7 +28,6 @@ use super::{
     ChildEvent, Error, HEALTH_TASK_STOP_TIMEOUT, LogReaderHandle, PTY_HANGUP_AFTER_ESCALATION,
     PtyHandles, Registrations, Spawn, Terminal,
 };
-use crate::cleanup::{CleanupOutcome, CleanupTask};
 use crate::containment::PendingStart;
 use crate::model::RunSink;
 use crate::scheduler::{ProcessEvent, RunEnd, RunId, ServiceID};
@@ -123,12 +120,11 @@ impl Notices {
         });
     }
 
-    fn process_exited(&self, exit_code: i32, cleanup: bool) {
-        self.send(ProcessEvent::ProcessExited {
+    fn cleanup_started(&self, exit_code: i32) {
+        self.send(ProcessEvent::CleanupStarted {
             service_id: self.service_id.clone(),
             run_id: self.run_id,
             exit_code,
-            cleanup,
         });
     }
 
@@ -368,7 +364,7 @@ async fn run(params: RunParams) {
             () = super::super::sleep_until_some(stop.as_ref().and_then(|stop| stop.kill_deadline)),
                 if stop.as_ref().is_some_and(|stop| !stop.escalated) =>
             {
-                child.escalate().await;
+                child.escalate();
                 if let Some(stop) = &mut stop {
                     stop.escalated = true;
                 }
@@ -415,12 +411,20 @@ async fn run(params: RunParams) {
 
     // Only a process that started its command has something to clean up, whether or not it
     // started by its deadline.
+    // The cleanup goes to its shim first, so a supervisor that dies during the reap below still
+    // leaves it to run; the fence goes with it.
     let cleanup = service
         .spec
         .cleanup
         .clone()
-        .filter(|_| exec == Exec::Started)
-        .map(|spec| CleanupTask {
+        .filter(|_| exec == Exec::Started);
+    if cleanup.is_some() {
+        // The process is gone, so the run is no longer ready.
+        // The scheduler learns that first, since the cleanup's preparation below can block.
+        notices.cleanup_started(exit_code);
+    }
+    let cleanup = cleanup.map(|spec| {
+        crate::cleanup::CleanupTask {
             spec,
             run_generation: run_id.get(),
             stop_signal: service.spec.stop_signal,
@@ -428,26 +432,23 @@ async fn run(params: RunParams) {
             working_dir,
             sink,
             fence: child.take_fence(),
-        });
-    let cleans_up = cleanup.is_some();
-    // The process is gone, which ends the run's readiness before anything of its teardown can
-    // hold that up.
-    notices.process_exited(exit_code, cleans_up);
+        }
+        .prepare()
+    });
     // Input stops and the master closes, while the reader drains what the terminal still holds.
     terminal.release();
-    let teardown = hand_over(Teardown {
-        service_id: service_id.clone(),
-        run_id,
-        child,
-        stop,
-        health_task,
-        cleanup,
-    });
-    let cleanup = teardown.await.unwrap_or_else(|_closed| {
-        cleans_up.then(|| {
-            CleanupOutcome::failed("the run's teardown ended without an outcome".to_string())
-        })
-    });
+    // The kill must land before `Exited`: that event frees the scheduler to start a replacement
+    // or finish a shutdown drain, and neither may outrun live escapees.
+    if let Some(stop) = &stop {
+        child
+            .reap_escapees(service_id, run_id, stop.kill_deadline)
+            .await;
+    }
+    stop_health_task(service_id, &mut health_task).await;
+    let cleanup = match cleanup {
+        Some(cleanup) => Some(cleanup.run().await),
+        None => None,
+    };
     notices.exited(RunEnd {
         exit_code: Some(exit_code),
         exited_at,
@@ -456,108 +457,12 @@ async fn run(params: RunParams) {
         launch_failed: notices.launch_failed,
         log_reader,
     });
-}
+    // The run has ended, so the resource's fence may go.
+    drop(child.take_fence());
 
-/// What a run leaves to do once its process exited: the kill of what its stop retained, the end
-/// of its probe, and its cleanup.
-struct Teardown {
-    service_id: ServiceID,
-    run_id: RunId,
-    /// The reaped child, which still holds what its stop retained and, without a cleanup, the
-    /// resource's fence.
-    child: RunChild,
-    /// The run's stop, for a run that was stopped.
-    stop: Option<Stop>,
-    health_task: Option<tokio::task::JoinHandle<()>>,
-    /// The cleanup of a process that started its command.
-    cleanup: Option<CleanupTask>,
-}
-
-impl Teardown {
-    /// Tears the run down, and sends the cleanup's outcome to `done` before the best-effort tail.
-    async fn run(self, done: oneshot::Sender<Option<CleanupOutcome>>) {
-        let Self {
-            service_id,
-            run_id,
-            mut child,
-            stop,
-            mut health_task,
-            cleanup,
-        } = self;
-        // The kills come first, so a cleanup whose log blocks holds none of them up.
-        // A contained run's shim swept its descendants itself, so for it this kills nothing, and
-        // its cleanup's shim still starts first.
-        if let Some(stop) = &stop {
-            child
-                .reap_escapees(&service_id, run_id, stop.kill_deadline)
-                .await;
-        }
-        // The cleanup's shim starts before the probe ends, so a supervisor that dies meanwhile
-        // still leaves the cleanup to it.
-        let prepared = cleanup.map(CleanupTask::prepare);
-        stop_health_task(&service_id, &mut health_task).await;
-        let outcome = match prepared {
-            Some(prepared) => Some(prepared.run().await),
-            None => None,
-        };
-        // The run has ended, so the resource's fence may go.
-        drop(child.take_fence());
-        if done.send(outcome).is_err() {
-            tracing::debug!(
-                %service_id,
-                run_id = run_id.get(),
-                "the run's task is gone before its teardown ended"
-            );
-        }
-        // Best-effort tail: the kills themselves already landed before `Exited`, so a teardown
-        // cut short loses only the retry rounds and the leak warning.
-        child.verify_kills(&service_id, run_id).await;
-    }
-}
-
-/// Hands `teardown` to a thread with a runtime of its own, and returns where the cleanup's
-/// outcome arrives.
-///
-/// The teardown reads the process table and opens, writes and spawns for the cleanup, any of
-/// which can block, so it runs where it holds up no thread of the run's runtime.
-/// Neither the run's task nor that runtime owns it, so it ends though either is lost, and a
-/// cleanup runs once whatever happens to the run.
-/// Only when no thread or runtime can be had does it run on the run's runtime instead.
-fn hand_over(teardown: Teardown) -> oneshot::Receiver<Option<CleanupOutcome>> {
-    let (done_tx, done) = oneshot::channel();
-    let work = teardown.run(done_tx);
-    let current = tokio::runtime::Handle::current();
-    // The thread gets the work once it runs, so a thread that cannot start leaves the work here.
-    let (work_tx, work_rx) = std::sync::mpsc::channel();
-    let thread = std::thread::Builder::new()
-        .name("micromux-teardown".to_string())
-        .spawn(move || {
-            let Ok(work) = work_rx.recv() else {
-                return;
-            };
-            match tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            {
-                Ok(runtime) => runtime.block_on(work),
-                Err(err) => {
-                    tracing::warn!(?err, "cannot start a runtime for the run's teardown");
-                    current.spawn(work);
-                }
-            }
-        });
-    let work = match thread {
-        Ok(_thread) => match work_tx.send(work) {
-            Ok(()) => return done,
-            Err(std::sync::mpsc::SendError(work)) => work,
-        },
-        Err(err) => {
-            tracing::warn!(?err, "cannot start a thread for the run's teardown");
-            work
-        }
-    };
-    tokio::spawn(work);
-    done
+    // Best-effort tail: the kills themselves already landed before `Exited`, so a runtime
+    // teardown cutting this short loses only the retry rounds and the leak warning.
+    child.verify_kills(service_id, run_id).await;
 }
 
 /// What a run's probe needs.

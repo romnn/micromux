@@ -29,7 +29,6 @@ const RESTART_BACKOFF_RESET: Duration = RESTART_BACKOFF_MAX;
 
 /// Grace period for tail output before cancellation of a finished run's PTY reader is requested.
 const POST_EXIT_DRAIN_GRACE: Duration = Duration::from_secs(5);
-
 /// Minimum interval between operator-visible input-drop reports for one service.
 const INPUT_DROP_REPORT_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_RETIRED_SERVICES: usize = 8;
@@ -556,11 +555,11 @@ impl ServiceRuntime {
         }
     }
 
-    /// Note that the run's process exited.
+    /// Note that the run's process exited and its cleanup started.
     ///
-    /// The run stays open, reported as stopping, until its teardown and cleanup end; the process
-    /// itself is gone, so the run is no longer ready and reports no pid or uptime.
-    fn mark_process_exited(&mut self, exit_code: i32) {
+    /// The run stays open, reported as stopping, until the cleanup ends; the process itself is
+    /// gone, so the run no longer reports a pid or an uptime.
+    fn mark_cleanup_started(&mut self, exit_code: i32) {
         let Some(running) = &mut self.running else {
             return;
         };
@@ -3311,18 +3310,15 @@ impl SchedulerRuntime {
         );
     }
 
-    /// Applies the exit of the current run's process, and records the start of its cleanup when
-    /// `cleanup` says it started one.
-    fn handle_process_exited(
+    fn handle_cleanup_started(
         &mut self,
         services: &ServiceMap,
         service_id: &ServiceID,
         run_id: RunId,
         exit_code: i32,
-        cleanup: bool,
     ) {
         let command = self.services.get_mut(service_id).and_then(|runtime| {
-            runtime.mark_process_exited(exit_code);
+            runtime.mark_cleanup_started(exit_code);
             runtime
                 .run_config
                 .as_ref()
@@ -3330,9 +3326,6 @@ impl SchedulerRuntime {
                 .map(|cleanup| crate::shell_join(&cleanup.command))
         });
         self.sync(services, service_id);
-        if !cleanup {
-            return;
-        }
         self.writer.append_event(
             service_id,
             service_event(
@@ -3482,10 +3475,8 @@ impl SchedulerRuntime {
                 self.sync(services, &service_id);
                 true
             }
-            ProcessEvent::ProcessExited {
-                exit_code, cleanup, ..
-            } => {
-                self.handle_process_exited(services, &service_id, run_id, exit_code, cleanup);
+            ProcessEvent::CleanupStarted { exit_code, .. } => {
+                self.handle_cleanup_started(services, &service_id, run_id, exit_code);
                 false
             }
             ProcessEvent::Exited { end, .. } => {
@@ -3602,20 +3593,12 @@ impl SchedulerRuntime {
         }
     }
 
-    /// Ends the tasks of the runs still open, which hands their processes over, and returns once
-    /// every kill they owed was issued or left to an owner that outlives the scheduler.
+    /// Ends the tasks of the runs still open, which hands their processes over: a direct one is
+    /// killed, a contained one's shim stops on its own, and either is reaped without a runtime.
     ///
-    /// A run's task blocks on nothing, so it ends at once, and no run's task outlives the
-    /// scheduler, which an embedding runtime would keep running.
-    /// A direct process it loses goes to the reaper, which acknowledges once it killed the
-    /// process's tree; reaping a process stuck in the kernel goes on afterwards.
-    /// A contained one's shim, whose channel closes, stops it on its own.
-    /// A run whose process exited left its kills and cleanup to its teardown's thread, which issues
-    /// the kills first, by their stop's deadline, which a drain that ran out has passed.
-    ///
-    /// A launch still inside its spawn hands its process to the reaper only once the spawn
-    /// returns, which nothing waits for: a process that must not outlive the session needs
-    /// containment, whose shim stops it once the session is gone.
+    /// No run's task outlives the scheduler then, which an embedding runtime would keep running.
+    /// A task blocked in its teardown's I/O, such as opening its cleanup's log on a hung
+    /// filesystem, ends only once that I/O returns, and holds the shutdown up until then.
     async fn abandon_runs(&mut self) {
         let tasks = self
             .services
@@ -3632,11 +3615,6 @@ impl SchedulerRuntime {
             {
                 tracing::warn!(?err, "a run's task failed");
             }
-        }
-        if let Some(killed) = pty::orphans_killed()
-            && killed.await.is_err()
-        {
-            tracing::warn!("the reaper is gone before it killed the abandoned processes");
         }
     }
 }

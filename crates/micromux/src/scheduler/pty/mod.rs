@@ -57,7 +57,6 @@ cfg_select! {
     }
 }
 
-pub(super) use platform::orphans_killed;
 use platform::{
     MasterCloser, PtyCancellation, PtyOutputReader, Registrations, WriterEndpoint, open_pty_writer,
 };

@@ -60,10 +60,6 @@ impl LeaderIdentity {
 /// descendants that escaped the group.
 ///
 /// It signals the leader by its pid, so its owner calls it only while the leader is unreaped.
-///
-/// Its default targets nothing, which is what a run's child keeps once it handed its target to
-/// the reaper.
-#[derive(Default, Clone)]
 pub(super) struct ProcessTarget {
     pub(super) pid: Option<u32>,
     pub(super) process_group_leader_id: Option<i32>,
@@ -126,9 +122,8 @@ impl ProcessTarget {
     /// It escalates a stop past its grace period, and it kills a direct child whose run lost its
     /// owner, which may have forked or escaped the group since its spawn, so neither leaves an
     /// escapee that keeps the PTY open or outlives the run.
-    /// The reaper runs it in both cases, since the walk and the expansion block on the process
-    /// table, and since it reaps a lost child only after every kill asked of it before, so the
-    /// leader's pid still names the leader here.
+    /// Both run it on their own thread while they hold the unreaped leader, so the leader's pid
+    /// still names the leader, though the walk and the expansion block on the process table.
     ///
     /// Converges with [`reap_retained`] on the same final operation: expand the retained stamps
     /// and recorded groups, then SIGKILL the expanded set.

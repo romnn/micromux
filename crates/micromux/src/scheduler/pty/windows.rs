@@ -259,12 +259,6 @@ impl Waiter {
     }
 }
 
-/// Gives a shutdown nothing to wait for before every child whose owner was lost is killed: a lost
-/// owner kills its child as it drops.
-pub(in crate::scheduler) fn orphans_killed() -> Option<oneshot::Receiver<()>> {
-    None
-}
-
 /// A run's child process, from its spawn until its waiter saw it exit.
 pub(super) struct RunChild {
     killer: Box<dyn portable_pty::ChildKiller + Send + Sync>,
@@ -342,9 +336,8 @@ impl RunChild {
         std::future::ready(None)
     }
 
-    pub(super) fn escalate(&mut self) -> Ready<()> {
+    pub(super) fn escalate(&mut self) {
         self.kill();
-        std::future::ready(())
     }
 
     /// Does nothing: the job terminates whatever outlived the process.

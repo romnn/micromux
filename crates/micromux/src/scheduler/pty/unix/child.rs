@@ -197,14 +197,12 @@ impl RunChild {
 
     /// Kills the child's process tree once its stop overstayed the grace period.
     ///
-    /// The reaper sweeps a copy of the target, so an owner lost meanwhile still hands over all
-    /// that its stop retained.
-    pub(in crate::scheduler::pty) async fn escalate(&mut self) {
-        if self.child.is_none() {
-            return;
-        }
-        if let Some(swept) = self.reaper.kill(self.process.clone()).await {
-            self.process = swept;
+    /// The sweep runs on this thread, though it reads the process table: it signals the leader by
+    /// its pid, which names the leader only while this owner holds the unreaped child.
+    /// A sweep on another thread could outlive the owner, whose child the reaper then reaps.
+    pub(in crate::scheduler::pty) fn escalate(&mut self) {
+        if self.child.is_some() {
+            self.process.kill_tree();
         }
     }
 
@@ -242,20 +240,19 @@ impl RunChild {
 impl Drop for RunChild {
     /// Hands an unreaped child to the reaper, since nothing else would reap it.
     ///
-    /// The reaper kills a direct child first, with every descendant its stop retained.
+    /// A direct child is killed first, here, with every descendant its stop retained, so the kill
+    /// is issued before the owner is gone.
     /// A contained one is never signalled: dropping its channel closes it, which the shim reads
     /// as the supervisor's death, so it stops the service and runs the cleanup itself.
     fn drop(&mut self) {
         let Some(child) = self.child.take() else {
             return;
         };
-        let kill = match self.owner {
-            Owner::Direct => Some(std::mem::take(&mut self.process)),
-            Owner::Contained(_) => None,
-        };
+        if let Owner::Direct = self.owner {
+            self.process.kill_tree();
+        }
         self.reaper.adopt(Orphan {
             child,
-            kill,
             fence: self.fence.take(),
         });
     }
