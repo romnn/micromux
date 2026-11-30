@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use indexmap::IndexMap;
 use micromux::{
-    Caller, Command, CommandRejection, HealthAttempt, LogLine, SchedulerStopped, ServiceControl,
+    Caller, Command, CommandRejection, HealthAttempt, LogsSince, SchedulerStopped, ServiceControl,
     ServiceEvent, ServiceID, ServiceSnapshot, SessionChange, SessionModelReader, SessionStatus,
     SessionSummary,
 };
@@ -228,7 +228,8 @@ impl SessionSource {
         }
     }
 
-    pub(crate) fn logs_since(&self, id: &str, after: u64) -> (Option<u64>, Vec<LogLine>) {
+    /// A service's visible log records newer than `after`, or `None` for an unknown service.
+    pub(crate) fn logs_since(&self, id: &str, after: u64) -> Option<LogsSince> {
         match self {
             Self::Local(source) => source.reader.logs_since(id, after),
             Self::Remote(source) => source.logs_since(id, after),

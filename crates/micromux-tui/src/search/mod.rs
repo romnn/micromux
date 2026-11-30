@@ -24,7 +24,7 @@ use ratatui::widgets::{Paragraph, Widget as _, Wrap};
 use unicode_segmentation::UnicodeSegmentation as _;
 
 use crate::App;
-use crate::log_text::{LogText, RecordKey, RecordLine, RemovedLines};
+use crate::log_text::{LogStreams, LogText, RecordKey, RecordLine, RemovedLines};
 use crate::state::{ShownLog, ShownLogs};
 
 #[cfg(test)]
@@ -294,10 +294,11 @@ struct ActiveSearch {
     current: Option<CurrentMatch>,
 }
 
-/// Whose logs, at which rebuild of their text, matches were found in.
+/// Whose logs, read from which streams, at which rebuild of their text, matches were found in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FoundIn {
     shows: ShownLogs,
+    streams: LogStreams,
     text_generation: u64,
 }
 
@@ -364,8 +365,8 @@ impl LogSearch {
     /// stay and only the new lines are searched.
     /// In the same logs the current match follows its text; when its text is gone, the nearest
     /// newer match becomes current, or the newest one when none is newer.
-    /// In other logs, such as another service's, no match is current until `n` or `N` moves to
-    /// one.
+    /// In other logs, such as another service's or the same service's read from a replaced
+    /// stream, no match is current until `n` or `N` moves to one.
     pub(crate) fn refresh(&mut self, shown: ShownLog<'_>) {
         let Some(active) = &mut self.active else {
             return;
@@ -373,15 +374,16 @@ impl LogSearch {
         let log = shown.log;
         let found_in = FoundIn {
             shows: shown.shows(),
+            streams: log.streams().clone(),
             text_generation: log.generation,
         };
         if active.found_in.as_ref() == Some(&found_in) {
             return;
         }
-        let same_logs = active
-            .found_in
-            .as_ref()
-            .is_some_and(|previous| previous.shows == found_in.shows);
+        // Records of a replaced stream are other records under the same sequences.
+        let same_logs = active.found_in.as_ref().is_some_and(|previous| {
+            previous.shows == found_in.shows && previous.streams.continue_in(&found_in.streams)
+        });
         let edit = log.last_edit.as_ref().filter(|edit| {
             same_logs
                 && active

@@ -787,3 +787,103 @@ async fn a_query_with_sound_marks_keeps_the_border_and_prompt_whole() -> eyre::R
     }
     Ok(())
 }
+
+/// An attached app over an offline mirror whose service `svc` logged `lines`, numbered from 1,
+/// showing every service's logs when `all_logs` holds, that has drawn one frame.
+fn attached_app(all_logs: bool, lines: &[&str]) -> eyre::Result<App> {
+    let (source, _forwarding) = crate::RemoteSource::offline();
+    let terminal = source.terminal();
+    let mut app = App::new(
+        SessionSource::Remote(source),
+        Some(terminal),
+        micromux::CancellationToken::new(),
+        ViewOptions::default(),
+    );
+    app.terminal_cols = WIDTH;
+    app.terminal_rows = HEIGHT;
+    mirror_new_stream(&mut app, lines)?;
+    if all_logs {
+        press(&mut app, KeyCode::Char('A'));
+    }
+    draw(&mut app);
+    Ok(app)
+}
+
+/// Makes the mirror's entry of service `svc` anew with `lines`, numbered from 1, as the mirror
+/// does for a replaced session, and applies the changes that announce it.
+fn mirror_new_stream(app: &mut App, lines: &[&str]) -> eyre::Result<()> {
+    let SessionSource::Remote(source) = &app.source else {
+        eyre::bail!("the app is not attached");
+    };
+    source.mirror_service(
+        micromux::ServiceSnapshot::initial(
+            "svc".to_string(),
+            "svc".to_string(),
+            Vec::new(),
+            None,
+            micromux::RestartPolicy::Never,
+            vec!["true".to_string()],
+            None,
+        ),
+        Vec::new(),
+    );
+    source.mirror_logs(
+        "svc",
+        (1..)
+            .zip(lines)
+            .map(|(seq, line)| micromux::LogLine {
+                seq,
+                run_generation: 1,
+                timestamp_unix_ms: 0,
+                line: (*line).to_string(),
+            })
+            .collect(),
+    );
+    let mut resync = false;
+    while let Ok(change) = app.changes.try_recv() {
+        resync |= app.apply_change(&change);
+    }
+    if resync {
+        app.resync();
+    }
+    Ok(())
+}
+
+/// After the service's log stream is replaced, its records reuse the sequences the selection and
+/// the current match point at, so both are dropped, while the query stays and finds the new
+/// records' matches.
+fn a_replaced_stream_drops_the_selection_and_the_current_match(all_logs: bool) -> eyre::Result<()> {
+    let mut app = attached_app(all_logs, &["old needle", "old line"])?;
+    search(&mut app, "needle");
+    let frame = draw(&mut app);
+    assert!(screen(&frame).contains("/needle 1/1"), "{}", screen(&frame));
+    let from = find(&frame, "old line")?;
+    let to = Position::new(from.x + 7, from.y);
+    mouse(&mut app, MouseEventKind::Down(MouseButton::Left), from);
+    mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), to);
+    mouse(&mut app, MouseEventKind::Up(MouseButton::Left), to);
+    assert_eq!(app.selected_text().as_deref(), Some("old line"));
+
+    mirror_new_stream(&mut app, &["new line", "new needle", "new needle again"])?;
+    let frame = draw(&mut app);
+
+    // Nothing the selection pointed at is left, and no match is current until `n` or `N`.
+    assert_eq!(app.selected_text(), None);
+    assert!(
+        screen(&frame).contains("/needle 2 matches"),
+        "{}",
+        screen(&frame)
+    );
+    assert!(is_other_match(&frame, "needle again")?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_replaced_stream_drops_the_panes_selection_and_current_match() -> eyre::Result<()> {
+    a_replaced_stream_drops_the_selection_and_the_current_match(false)
+}
+
+#[tokio::test]
+async fn a_replaced_stream_drops_the_selection_and_current_match_of_all_logs() -> eyre::Result<()> {
+    a_replaced_stream_drops_the_selection_and_the_current_match(true)
+}

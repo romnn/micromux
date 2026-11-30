@@ -77,8 +77,9 @@ pub use model::{
     ChangeKind, CleanupStatus, DependencyFailure, DependencyFailureReason, Desired,
     DiskLogRetention, DynamicServiceInfo, EVENT_HISTORY, Execution, HealthAttempt, HealthLine,
     HealthResult, HealthcheckConfig, LogLimit, LogLine, LogRetention, LogRun, LogRunReadError,
-    LogRunSummary, MemoryLogRetention, OriginKind, RestartState, RetiredReason, ServiceEvent,
-    ServiceEventKind, ServiceSnapshot, SessionChange, SessionModelReader, trim_to_last_bytes,
+    LogRunSummary, LogStreamId, LogsSince, MemoryLogRetention, OriginKind, RestartState,
+    RetiredReason, ServiceEvent, ServiceEventKind, ServiceSnapshot, SessionChange,
+    SessionModelReader, trim_to_last_bytes,
 };
 pub use scheduler::{
     Caller, Command, CommandRejection, DynamicServiceAck, DynamicServiceResult, EnvironmentResult,

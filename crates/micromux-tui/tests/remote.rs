@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use color_eyre::eyre;
+use color_eyre::eyre::{self, OptionExt as _};
 use micromux::CancellationToken;
 use micromux_control::{ControlEndpoint, ControlServer, SessionIdentity, bind};
 use micromux_tui::RemoteSource;
@@ -25,14 +25,6 @@ const SESSION_YAML: &str = indoc::indoc! {r#"
     services:
       svc:
         command: ["sh", "-c", "echo attached-line-$$; sleep 60"]
-"#};
-
-/// A service that keeps emitting so its seq space grows well past a fresh instance's first seqs.
-const TICKER_YAML: &str = indoc::indoc! {r#"
-    version: 1
-    services:
-      svc:
-        command: ["sh", "-c", "echo attached-line-$$; while true; do echo tick; sleep 0.1; done"]
 "#};
 
 /// An interactive service that reports its PTY size after each line it reads.
@@ -139,7 +131,8 @@ async fn remote_source_observes_logs_and_restart_generation() -> eyre::Result<()
     let initial_line = loop {
         if let Some(line) = source
             .logs_since("svc", 0)
-            .1
+            .ok_or_eyre("the service is mirrored")?
+            .lines
             .into_iter()
             .find(|line| line.line.contains("attached-line"))
         {
@@ -159,7 +152,10 @@ async fn remote_source_observes_logs_and_restart_generation() -> eyre::Result<()
         let restarted = source
             .service("svc")
             .is_some_and(|snapshot| snapshot.run_generation > initial_generation);
-        let lines = source.logs_since("svc", 0).1;
+        let lines = source
+            .logs_since("svc", 0)
+            .ok_or_eyre("the service is mirrored")?
+            .lines;
         let replacement_log = lines
             .iter()
             .any(|line| line.line.contains("attached-line") && line.line != initial_line);
@@ -195,7 +191,10 @@ async fn remote_terminal_types_into_and_resizes_the_service() -> eyre::Result<()
         let input = terminal.prepare_input("svc".to_string(), b"ping\r".to_vec())?;
         terminal.try_send(input)?;
         tokio::time::sleep(Duration::from_millis(100)).await;
-        let lines = source.logs_since("svc", 0).1;
+        let lines = source
+            .logs_since("svc", 0)
+            .ok_or_eyre("the service is mirrored")?
+            .lines;
         let echoed = lines.iter().any(|line| line.line.trim() == "got:ping");
         let resized = lines.iter().any(|line| line.line.trim() == "33 120");
         if echoed && resized {
@@ -211,33 +210,19 @@ async fn remote_terminal_types_into_and_resizes_the_service() -> eyre::Result<()
     Ok(())
 }
 
-/// Follow logs exactly the way the render path does: an incremental cursor just below the newest
-/// cached seq, clearing on a `None` retention marker and pruning below a `Some` one.
-async fn follow_until<T>(
+/// Reads the service's mirrored logs until `check` finds what it looks for in them.
+async fn wait_for_logs<T>(
     source: &RemoteSource,
-    cached: &mut Vec<micromux::LogLine>,
     timeout: Duration,
-    check: impl Fn(&[micromux::LogLine]) -> Option<T>,
+    check: impl Fn(&micromux::LogsSince) -> Option<T>,
 ) -> eyre::Result<T> {
     let deadline = Instant::now() + timeout;
     loop {
-        let after = cached.last().map_or(0, |line| line.seq.saturating_sub(1));
-        let (first_retained, new_lines) = source.logs_since("svc", after);
-        match first_retained {
-            None => cached.clear(),
-            Some(first) => cached.retain(|line| line.seq >= first),
-        }
-        for line in new_lines {
-            match cached.last_mut() {
-                Some(cached_line) if cached_line.seq == line.seq => *cached_line = line,
-                _ => cached.push(line),
-            }
-        }
-        if let Some(found) = check(cached) {
+        if let Some(found) = source.logs_since("svc", 0).as_ref().and_then(&check) {
             return Ok(found);
         }
         if Instant::now() >= deadline {
-            eyre::bail!("render-style log cursor did not observe the expected state");
+            eyre::bail!("the mirror did not show the expected logs");
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
@@ -247,7 +232,7 @@ async fn follow_until<T>(
 async fn boot_replacement(dir: &Path) -> eyre::Result<Session> {
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
-        match build_session(dir, TICKER_YAML) {
+        match build_session(dir, SESSION_YAML) {
             Ok(session) => return Ok(session),
             Err(_) if Instant::now() < deadline => {
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -257,40 +242,40 @@ async fn boot_replacement(dir: &Path) -> eyre::Result<Session> {
     }
 }
 
+/// A reconnect to a replaced session mirrors the replacement's logs as a new stream, which holds
+/// none of the old session's lines.
 #[tokio::test]
-async fn replaced_session_instance_recovers_the_render_log_cursor() -> eyre::Result<()> {
+async fn a_replaced_session_instance_is_mirrored_as_a_new_log_stream() -> eyre::Result<()> {
     let dir = unique_dir("replace")?;
-    let session = build_session(dir.path(), TICKER_YAML)?;
+    let session = build_session(dir.path(), SESSION_YAML)?;
     let source = RemoteSource::connect(session.endpoint.clone(), std::env::current_dir()?).await?;
 
-    let mut cached = Vec::new();
-    let initial_line = follow_until(&source, &mut cached, Duration::from_secs(3), |cached| {
-        cached
+    let initial_line = wait_for_logs(&source, Duration::from_secs(3), |logs| {
+        logs.lines
             .iter()
             .find(|line| line.line.contains("attached-line"))
             .map(|line| line.line.clone())
     })
     .await?;
-    // Let the first instance's seq space grow well past the seqs a fresh instance starts with, so
-    // the stale cursor really points beyond everything the replacement serves.
-    follow_until(&source, &mut cached, Duration::from_secs(8), |cached| {
-        (cached.last().map_or(0, |line| line.seq) >= 30).then_some(())
-    })
-    .await?;
+    let stream = source
+        .logs_since("svc", 0)
+        .ok_or_eyre("the service is mirrored")?
+        .stream;
 
     session.shutdown.cancel();
     let replacement = boot_replacement(dir.path()).await?;
 
-    // The frozen-pane regression: streaming must recover through the stale cursor without a
-    // manual restart, and no zombie lines from the dead instance may survive the recovery.
-    follow_until(&source, &mut cached, Duration::from_secs(10), |cached| {
-        cached
-            .iter()
-            .any(|line| line.line.contains("attached-line") && line.line != initial_line)
-            .then_some(())
+    // The replacement's lines arrive under a new stream, without the old session's.
+    let lines = wait_for_logs(&source, Duration::from_secs(10), |logs| {
+        let replaced = logs.stream != stream
+            && logs
+                .lines
+                .iter()
+                .any(|line| line.line.contains("attached-line") && line.line != initial_line);
+        replaced.then(|| logs.lines.clone())
     })
     .await?;
-    assert!(!cached.iter().any(|line| line.line == initial_line));
+    assert!(!lines.iter().any(|line| line.line == initial_line));
 
     source.cancel();
     replacement.shutdown.cancel();
