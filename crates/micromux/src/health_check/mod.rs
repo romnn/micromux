@@ -790,7 +790,7 @@ struct Running {
     process: tokio::process::Child,
     /// A contained probe's channel to its shim, which takes a closed channel for the supervisor's
     /// death and would stop the probe.
-    shim: Option<crate::containment::StopHandle>,
+    shim: Option<crate::containment::Lifecycle>,
     /// The job holding the probe's process tree on Windows, which dropping it kills.
     process_job: Option<platform::ProcessJob>,
 }
@@ -891,10 +891,8 @@ async fn run(
 
     // Under containment a shim starts the probe, so a probe still running when the supervisor
     // dies is cleaned up too.
-    let contained =
-        crate::containment::wrap(std::path::Path::new(prog), args, params.stop, None, None);
-    let contained = match contained {
-        Ok(contained) => contained,
+    let pending_start = match crate::containment::channel() {
+        Ok(pending_start) => pending_start,
         Err(source) => {
             emit_spawn_failed(&params.sink, attempt, &source);
             return Err(Error {
@@ -903,16 +901,20 @@ async fn run(
             });
         }
     };
-    let (mut cmd, carriers, pending_start) = if let Some(contained) = contained {
-        (
-            Command::from(contained.shim.command()),
-            contained.shim.env,
-            Some(contained.start),
-        )
+    let (mut cmd, carriers) = if let Some(pending_start) = &pending_start {
+        let shim = crate::containment::wrap(
+            std::path::Path::new(prog),
+            args,
+            params.stop,
+            None,
+            None,
+            pending_start,
+        );
+        (Command::from(shim.command()), shim.env)
     } else {
         let mut cmd = Command::from(crate::child_process::command(prog));
         cmd.args(args);
-        (cmd, Vec::new(), None)
+        (cmd, Vec::new())
     };
     cmd.envs(params.environment.iter())
         .envs(carriers)
@@ -962,13 +964,8 @@ async fn run(
     // after; a shim that could not start it fails the attempt as a failed spawn would.
     // The wait for that report ends at the deadline or the cancellation, as the probe does.
     if let Some(pending_start) = pending_start {
-        let started = async {
-            let shim = pending_start.stop_handle()?;
-            pending_start.wait().await?;
-            Ok(shim)
-        };
         match until_interrupted(
-            started,
+            pending_start.wait(),
             deadline.as_mut(),
             &params.shutdown,
             &params.terminate,

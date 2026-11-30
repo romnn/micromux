@@ -27,8 +27,6 @@ use nix::libc;
 ///
 /// Besides its stdio, the program inherits only `pass`, a containment shim's end of its lifecycle
 /// channel.
-///
-/// It blocks until the program exec'd.
 pub(super) fn spawn(
     slave: &Path,
     program: &OsStr,

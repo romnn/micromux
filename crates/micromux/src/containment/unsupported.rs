@@ -3,6 +3,7 @@
 
 use std::ffi::OsString;
 use std::io;
+use std::path::Path;
 
 /// Reports that this platform has no shim, and returns the usage error status.
 ///
@@ -18,14 +19,18 @@ pub(super) unsafe fn run_shim(_args: impl Iterator<Item = OsString>) -> i32 {
     2
 }
 
-/// A contained launch's channel before the shim reported, which no launch here has.
+/// A contained launch's channel before the shim's spawn, which no launch here has.
 #[derive(Debug)]
 pub(crate) enum PendingStart {}
 
 impl PendingStart {
     /// Fails, since only Unix runs services under a shim.
-    pub(crate) fn new() -> io::Result<Self> {
+    pub(crate) fn new(_executable: &'static Path) -> io::Result<Self> {
         Err(io::ErrorKind::Unsupported.into())
+    }
+
+    pub(crate) fn executable(&self) -> &'static Path {
+        match *self {}
     }
 
     pub(crate) fn shim_args(&self) -> [OsString; 2] {
@@ -39,21 +44,17 @@ impl PendingStart {
         match *self {}
     }
 
-    pub(crate) fn stop_handle(&self) -> io::Result<StopHandle> {
-        match *self {}
-    }
-
-    pub(crate) fn wait(self) -> std::future::Ready<io::Result<()>> {
+    pub(crate) fn wait(self) -> std::future::Ready<io::Result<Lifecycle>> {
         match self {}
     }
 }
 
-/// A started launch's stop handle, which no launch here has.
+/// The supervisor's end of a contained launch's channel, which no launch here has.
 #[derive(Debug)]
-pub(crate) enum StopHandle {}
+pub(crate) enum Lifecycle {}
 
-impl StopHandle {
-    pub(crate) fn request_stop(&self) {
+impl Lifecycle {
+    pub(crate) fn report_blocking(&mut self) -> io::Result<()> {
         match *self {}
     }
 }

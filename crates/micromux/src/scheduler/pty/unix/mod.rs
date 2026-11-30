@@ -1,11 +1,10 @@
 //! The Unix side of a PTY service: readiness-based PTY I/O that teardown can interrupt, the spawn
-//! on the PTY's slave, and the stop of the service's process tree.
+//! on the PTY's slave, and the owner of the service's process, which waits for it and stops its
+//! process tree.
 
-use std::ffi::{OsStr, OsString};
 use std::io::{self, Read, Write};
 use std::num::NonZeroUsize;
 use std::os::fd::AsRawFd;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -19,6 +18,8 @@ use portable_pty::unix::RawFd;
 
 use super::{Error, LogReaderHandle, PtyWriter};
 
+mod child;
+mod reaper;
 mod spawn;
 mod termination;
 #[cfg(test)]
@@ -35,7 +36,7 @@ cfg_select! {
     }
 }
 
-pub(super) use termination::{LeaderIdentity, ProcessTarget};
+pub(super) use child::{Registrations, RunChild};
 
 const POLL_EVENTS: i16 = POLLIN | POLLHUP | POLLERR;
 
@@ -365,110 +366,43 @@ fn configure_nonblocking_pty(
     Ok(descriptor)
 }
 
-/// The slave side of a run's PTY, which the spawn opens by its device path.
-pub(super) struct PtySlave {
-    path: PathBuf,
-    #[expect(
-        dead_code,
-        reason = "held for RAII: the open slave keeps the master from reading an end of file \
-                  before the process opened the slave itself"
-    )]
-    device: Box<dyn portable_pty::SlavePty + Send>,
-}
-
-impl PtySlave {
-    pub(super) fn new(
-        device: Box<dyn portable_pty::SlavePty + Send>,
-        master: &(dyn portable_pty::MasterPty + Send),
-    ) -> Result<Self, Error> {
-        let path = master.tty_name().ok_or_else(|| {
-            Error::operation("failed to spawn in pty", "the pty has no slave device path")
-        })?;
-        Ok(Self { path, device })
-    }
-}
-
-/// Starts `program` as the session leader of the PTY, see [`spawn::spawn`].
-pub(super) fn spawn_child<'a>(
-    slave: &PtySlave,
-    program: &OsStr,
-    args: Vec<OsString>,
-    working_dir: &Path,
-    env: impl IntoIterator<Item = (&'a OsStr, &'a OsStr)>,
-    pending_start: Option<&crate::containment::PendingStart>,
-) -> Result<SpawnedChild, Error> {
-    let child = spawn::spawn(
-        &slave.path,
+/// Starts the launch's program as the session leader of the PTY, see [`spawn::spawn`], and
+/// takes it over at once.
+pub(super) fn spawn_child(
+    pair: &portable_pty::PtyPair,
+    spawn: super::Spawn<'_>,
+) -> Result<RunChild, Error> {
+    let super::Spawn {
         program,
         args,
         working_dir,
         env,
-        pending_start.map(crate::containment::PendingStart::shim_fd),
+        start,
+        registrations,
+        fence,
+        service_id,
+    } = spawn;
+    let slave = pair.master.tty_name().ok_or_else(|| {
+        Error::operation("failed to spawn in pty", "the pty has no slave device path")
+    })?;
+    let child = spawn::spawn(
+        &slave,
+        program,
+        args,
+        working_dir,
+        env,
+        start
+            .as_ref()
+            .map(crate::containment::PendingStart::shim_fd),
     )
     .map_err(|err| Error::operation("failed to spawn in pty", err))?;
-    Ok(SpawnedChild(Some(child)))
-}
-
-/// A run's spawned process, which is killed and reaped should the run drop it before it waited
-/// for it, so a run that loses its task, such as to a runtime shutdown, leaves no process behind.
-pub(super) struct SpawnedChild(Option<std::process::Child>);
-
-impl SpawnedChild {
-    pub(super) fn pid(&self) -> Option<u32> {
-        self.0.as_ref().map(std::process::Child::id)
-    }
-
-    /// The process tree that the run's stop targets.
-    pub(super) fn target(&self, leader: LeaderIdentity) -> ProcessTarget {
-        ProcessTarget::new(self.pid(), leader)
-    }
-
-    /// Waits on the blocking pool, whose thread stays occupied until the process exited.
-    ///
-    /// The wait owns the process, so a wait that never runs drops it, which kills it.
-    pub(super) fn wait(mut self) -> super::ExitWait {
-        let waiting = tokio::task::spawn_blocking(move || match self.0.as_mut() {
-            Some(child) => child.wait().map(portable_pty::ExitStatus::from),
-            None => Err(io::Error::other("the process was waited for already")),
-        });
-        Box::pin(async move { waiting.await.map_err(io::Error::other)? })
-    }
-}
-
-impl Drop for SpawnedChild {
-    fn drop(&mut self) {
-        let Some(mut child) = self.0.take() else {
-            return;
-        };
-        // A process that exited was reaped by the wait or right here.
-        if !matches!(child.try_wait(), Ok(None)) {
-            return;
-        }
-        // The process leads its own group, so the group's kill takes its children along.
-        if let Ok(pid) = i32::try_from(child.id()) {
-            let _ = nix::sys::signal::killpg(
-                nix::unistd::Pid::from_raw(pid),
-                nix::sys::signal::Signal::SIGKILL,
-            );
-        }
-        if let Err(err) = child.kill() {
-            tracing::debug!(?err, pid = child.id(), "failed to kill a dropped process");
-        }
-        // On macOS an exiting session leader waits until its terminal's output drained, and its
-        // terminal may still be open here, so the reap waits on a thread of its own.
-        std::thread::spawn(move || child.wait());
-    }
-}
-
-/// Unix has no job objects: the stop sweeps the service's process tree itself.
-pub(super) struct ProcessJob;
-
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "attaching the Windows job is fallible; one constructor keeps the caller portable"
-)]
-pub(super) fn attach_job(_child: &SpawnedChild) -> Result<ProcessJob, Error> {
-    Ok(ProcessJob)
+    Ok(RunChild::new(
+        child,
+        registrations,
+        start,
+        fence,
+        service_id,
+    ))
 }
 
 #[cfg(test)]

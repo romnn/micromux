@@ -24,13 +24,21 @@
 
 use std::ffi::OsString;
 use std::io::{self, Read as _, Write as _};
-use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
+use std::os::fd::{AsFd as _, AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::time::Duration;
 
 use nix::libc;
 
 /// The shim flag that names the fd of the shim's end.
 pub(super) const FLAG: &str = "--lifecycle-fd";
+
+/// How long the supervisor waits for the shim's report before it fails the start.
+///
+/// A shim reports within milliseconds, right after it started the command; the bound only keeps a
+/// wedged shim from holding up the scheduler.
+const REPORT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The length of the shim's report: a tag byte and a native-endian `i32` errno.
 const RECORD_LEN: usize = 5;
@@ -46,32 +54,53 @@ const FAILED: u8 = 2;
 enum NoReport {
     #[error("the containment shim exited without reporting whether the command started")]
     Ended,
+    #[error("the containment shim did not report whether the command started within {0:?}")]
+    TimedOut(Duration),
     #[error("the containment shim could not start the command")]
     Unexplained,
     #[error("the containment shim sent a malformed report")]
     Malformed,
 }
 
-/// The supervisor's side of a launch whose shim has not reported yet; it holds the shim's end
-/// too, until the shim was spawned.
+/// A contained launch's channel before the shim's spawn: the supervisor's end, already
+/// registered with the runtime, and the shim's end, which the spawn passes to the shim.
 #[derive(Debug)]
 pub(crate) struct PendingStart {
-    supervisor: UnixStream,
+    supervisor: Lifecycle,
     shim: OwnedFd,
+    /// The shim's executable.
+    executable: &'static Path,
 }
 
 impl PendingStart {
-    /// Creates the channel, both of whose ends are close-on-exec.
+    /// Creates the channel for a shim at `executable`, both of whose ends are close-on-exec.
+    ///
+    /// It registers the supervisor's end with the runtime, so it must run inside one, and before
+    /// the spawn, since a child whose channel failed to register would have nobody to report to.
     ///
     /// macOS sets the flag only after it created the pair, so a fork in another thread right then
     /// inherits both ends, which every child micromux starts closes or marks at once, see
     /// [`crate::child_process`].
-    pub(crate) fn new() -> io::Result<Self> {
+    pub(crate) fn new(executable: &'static Path) -> io::Result<Self> {
         let (supervisor, shim) = UnixStream::pair()?;
+        // Set while both ends are open, since macOS refuses socket options on a socket whose peer
+        // is gone, as it is once a shim exited without a report.
+        supervisor.set_read_timeout(Some(REPORT_TIMEOUT))?;
+        supervisor.set_nonblocking(true)?;
         Ok(Self {
-            supervisor,
+            supervisor: Lifecycle {
+                stream: tokio::net::UnixStream::from_std(supervisor)?,
+                record: [0; RECORD_LEN],
+                filled: 0,
+            },
             shim: shim.into(),
+            executable,
         })
+    }
+
+    /// The shim's executable.
+    pub(crate) fn executable(&self) -> &'static Path {
+        self.executable
     }
 
     /// The shim's arguments that hand it its end.
@@ -94,8 +123,8 @@ impl PendingStart {
     /// inheritable for the duration of the spawn.
     /// Another thread that forks meanwhile inherits the end as well, which every child micromux
     /// starts closes or marks at once, see [`crate::child_process`].
-    /// Until it does, a shim that exits without a report leaves [`Self::wait`] waiting for its
-    /// caller's deadline instead of reading an end of file.
+    /// Until it does, a shim that exits without a report leaves [`Lifecycle::report`] waiting
+    /// instead of reading an end of file.
     pub(crate) fn spawn(
         &self,
         command: &mut tokio::process::Command,
@@ -110,19 +139,51 @@ impl PendingStart {
         spawned
     }
 
-    /// Returns the handle that asks the shim to stop, which works before the shim reported too.
+    /// The supervisor's end, once the supervisor's copy of the shim's end is dropped, so the
+    /// shim's exit can read as an end of file.
     ///
-    /// It is a second descriptor of the supervisor's end, so the channel stays open for the shim
-    /// while either the handle or the [`Self::wait`] for the report lives.
-    pub(crate) fn stop_handle(&self) -> io::Result<StopHandle> {
-        Ok(StopHandle(self.supervisor.try_clone()?))
+    /// Call it once the shim is spawned.
+    pub(crate) fn into_lifecycle(self) -> Lifecycle {
+        let Self {
+            supervisor,
+            shim,
+            executable: _,
+        } = self;
+        drop(shim);
+        supervisor
     }
 
-    /// Waits for the spawned shim's report, without blocking a thread and without a timeout of
-    /// its own, which the caller bounds by dropping the future.
+    /// Waits for the spawned shim's report, without blocking a thread and without a timeout,
+    /// which the caller bounds by dropping the future, and returns the supervisor's end.
     ///
-    /// A report that arrived already is read at the future's first poll, so a caller that also
-    /// waits for something else, such as a cancellation, sees it first if it polls the wait first.
+    /// # Errors
+    ///
+    /// Returns the error with which the shim could not start the command, see
+    /// [`Lifecycle::report`].
+    pub(crate) async fn wait(self) -> io::Result<Lifecycle> {
+        let mut lifecycle = self.into_lifecycle();
+        lifecycle.report().await?;
+        Ok(lifecycle)
+    }
+}
+
+/// The supervisor's end of a contained launch's channel, which reads the shim's report and asks
+/// the shim to stop the service.
+///
+/// The supervisor holds it until it reaped the shim: closing it earlier reads to the shim as the
+/// supervisor's death, after which the shim stops the service and runs its cleanup itself.
+#[derive(Debug)]
+pub(crate) struct Lifecycle {
+    stream: tokio::net::UnixStream,
+    /// The report as far as it arrived, so a read that a caller abandons loses nothing.
+    record: [u8; RECORD_LEN],
+    filled: usize,
+}
+
+impl Lifecycle {
+    /// Waits for the shim's report, and returns whether the shim started the command.
+    ///
+    /// It is cancel safe: a report that arrives across several calls is read whole.
     ///
     /// # Errors
     ///
@@ -130,38 +191,78 @@ impl PendingStart {
     /// [`io::ErrorKind::NotFound`] for a missing program or interpreter, or an error saying that
     /// the shim gave no report.
     /// A shim from before the lifecycle channel rejects [`FLAG`] and exits without one.
-    pub(crate) async fn wait(self) -> io::Result<()> {
-        use tokio::io::AsyncReadExt as _;
-
-        let supervisor = self.into_supervisor();
-        supervisor.set_nonblocking(true)?;
-        let mut record = [0; RECORD_LEN];
-        // Tokio learns that a fresh socket is readable only from its next poll of the system, so
-        // a report that is already there is read without it.
-        // An end of file or an error here comes again from the read below.
-        let read = (&supervisor).read(&mut record).unwrap_or(0);
-        if let Some(rest @ [_, ..]) = record.get_mut(read..) {
-            let mut supervisor = tokio::net::UnixStream::from_std(supervisor)?;
-            supervisor.read_exact(rest).await.map_err(no_report)?;
+    pub(crate) async fn report(&mut self) -> io::Result<()> {
+        while let Some(rest @ [_, ..]) = self.record.get_mut(self.filled..) {
+            self.stream.readable().await?;
+            match self.stream.try_read(rest) {
+                Ok(0) => return Err(io::Error::other(NoReport::Ended)),
+                Ok(read) => self.filled = self.filled.saturating_add(read),
+                // A stale readiness is cleared by the failed read, so the next wait asks the
+                // system again.
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) => {}
+                Err(err) => return Err(err),
+            }
         }
-        started(record)
+        started(self.record)
     }
 
-    /// The supervisor's end, once the supervisor's copy of the shim's end is dropped, so the
-    /// shim's exit can read as an end of file.
-    fn into_supervisor(self) -> UnixStream {
-        let Self { supervisor, shim } = self;
-        drop(shim);
-        supervisor
+    /// Waits for the shim's report like [`Self::report`], blocking the calling thread for up to
+    /// [`REPORT_TIMEOUT`].
+    ///
+    /// # Errors
+    ///
+    /// The same as [`Self::report`], and an error saying that the report did not come in time.
+    pub(crate) fn report_blocking(&mut self) -> io::Result<()> {
+        // The flag belongs to the socket, which a duplicate shares.
+        let mut stream = UnixStream::from(self.stream.as_fd().try_clone_to_owned()?);
+        stream.set_nonblocking(false)?;
+        let read = loop {
+            let Some(rest @ [_, ..]) = self.record.get_mut(self.filled..) else {
+                break Ok(());
+            };
+            match stream.read(rest) {
+                Ok(0) => break Err(io::Error::other(NoReport::Ended)),
+                Ok(read) => self.filled = self.filled.saturating_add(read),
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    break Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        NoReport::TimedOut(REPORT_TIMEOUT),
+                    ));
+                }
+                Err(err) => break Err(err),
+            }
+        };
+        stream.set_nonblocking(true)?;
+        read?;
+        started(self.record)
     }
-}
 
-/// The error for a report that could not be read.
-fn no_report(err: io::Error) -> io::Error {
-    if err.kind() == io::ErrorKind::UnexpectedEof {
-        io::Error::other(NoReport::Ended)
-    } else {
-        err
+    /// Asks the shim to stop the service's processes: their stop signal, the grace period, then
+    /// `SIGKILL`.
+    ///
+    /// It shuts the channel down for writing only, so a report the shim sends later still
+    /// arrives.
+    pub(crate) fn request_stop(&self) {
+        // A shim that already exited has nothing left to stop.
+        // The shutdown belongs to the socket, which a duplicate shares.
+        let shutdown = self
+            .stream
+            .as_fd()
+            .try_clone_to_owned()
+            .and_then(|stream| UnixStream::from(stream).shutdown(std::net::Shutdown::Write));
+        if let Err(err) = shutdown {
+            tracing::debug!(?err, "the containment shim is gone before its stop request");
+        }
     }
 }
 
@@ -176,25 +277,6 @@ fn started(record: [u8; RECORD_LEN]) -> io::Result<()> {
             io::ErrorKind::InvalidData,
             NoReport::Malformed,
         )),
-    }
-}
-
-/// The supervisor's end of a launch's channel, which asks the shim to stop the service.
-///
-/// The supervisor holds it from the shim's spawn until it reaped the shim: closing the channel
-/// earlier reads to the shim as the supervisor's death, after which the shim runs the service's
-/// cleanup itself.
-#[derive(Debug)]
-pub(crate) struct StopHandle(UnixStream);
-
-impl StopHandle {
-    /// Asks the shim to stop the service's processes: their stop signal, the grace period, then
-    /// `SIGKILL`.
-    pub(crate) fn request_stop(&self) {
-        // A shim that already exited has nothing left to stop.
-        if let Err(err) = self.0.shutdown(std::net::Shutdown::Write) {
-            tracing::debug!(?err, "the containment shim is gone before its stop request");
-        }
     }
 }
 
@@ -303,19 +385,10 @@ impl ShimEnd {
 }
 
 #[cfg(test)]
-impl PendingStart {
-    /// A launch whose shim reported already that it could not start the command, with `errno`.
-    pub(crate) fn failed(errno: i32) -> io::Result<Self> {
-        let start = Self::new()?;
-        ShimEnd::new(UnixStream::from(start.shim.try_clone()?))?
-            .report_failure(Some(&io::Error::from_raw_os_error(errno)));
-        Ok(start)
-    }
-}
-
-#[cfg(test)]
 mod tests {
     use std::os::unix::net::UnixStream;
+    use std::path::Path;
+    use std::time::Duration;
 
     use color_eyre::eyre::{self, OptionExt as _};
     use similar_asserts::assert_eq;
@@ -324,7 +397,7 @@ mod tests {
 
     /// A channel and the shim's end of it, as the shim adopts it.
     fn channel() -> eyre::Result<(PendingStart, ShimEnd)> {
-        let start = PendingStart::new()?;
+        let start = PendingStart::new(Path::new("/nonexistent/shim"))?;
         let shim = ShimEnd::new(UnixStream::from(start.shim.try_clone()?))?;
         Ok((start, shim))
     }
@@ -357,20 +430,45 @@ mod tests {
         Ok(())
     }
 
+    /// A report that arrives in pieces, across waits that a caller gave up on in between, is
+    /// read whole.
+    #[tokio::test]
+    async fn a_report_split_across_abandoned_waits_is_read_whole() -> eyre::Result<()> {
+        let (start, shim) = channel()?;
+        let mut lifecycle = start.into_lifecycle();
+        let ShimEnd(stream) = &shim;
+        let mut writer = stream;
+
+        // The first part of a report, then a wait that the caller abandons, as a `select!` that
+        // another branch wins does.
+        let [first, rest @ ..] = nix::libc::ENOENT.to_ne_bytes();
+        std::io::Write::write_all(&mut writer, &[super::FAILED, first])?;
+        let abandoned = tokio::time::timeout(Duration::from_millis(50), lifecycle.report()).await;
+        std::io::Write::write_all(&mut writer, &rest)?;
+        let error = lifecycle
+            .report()
+            .await
+            .err()
+            .ok_or_eyre("the start succeeded")?;
+
+        assert!(abandoned.is_err(), "a part of a report read as a report");
+        assert_eq!(error.raw_os_error(), Some(nix::libc::ENOENT));
+        Ok(())
+    }
+
     /// The shim reads the supervisor's stop request, after which it can still write to the
     /// channel, and tells it from the supervisor's death, which closes the channel.
     #[tokio::test]
     async fn the_shim_tells_a_stop_request_from_the_supervisors_death() -> eyre::Result<()> {
         let (start, shim) = channel()?;
         shim.report_started();
-        let stop = start.stop_handle()?;
-        start.wait().await?;
+        let lifecycle = start.wait().await?;
 
         let requested_before = shim.stop_requested();
-        stop.request_stop();
+        lifecycle.request_stop();
         let requested = shim.stop_requested();
         let closed_after_request = shim.supervisor_closed();
-        drop(stop);
+        drop(lifecycle);
 
         assert!(!requested_before, "a running launch read as stopped");
         assert!(requested, "the stop request was not read");
@@ -379,18 +477,18 @@ mod tests {
         Ok(())
     }
 
-    /// A stop asked for before the shim reported reaches the shim, and giving up on the report
-    /// meanwhile does not read to the shim as the supervisor's death.
+    /// A stop asked for before the shim reported still lets the report through.
     #[tokio::test]
-    async fn the_stop_handle_works_before_the_report() -> eyre::Result<()> {
+    async fn a_report_after_the_stop_request_arrives() -> eyre::Result<()> {
         let (start, shim) = channel()?;
-        let stop = start.stop_handle()?;
-        drop(start);
+        let mut lifecycle = start.into_lifecycle();
 
-        stop.request_stop();
+        lifecycle.request_stop();
+        let requested = shim.stop_requested();
+        shim.report_started();
 
-        assert!(shim.stop_requested(), "the stop request was not read");
-        assert!(!shim.supervisor_closed(), "a stop request read as a death");
+        assert!(requested, "the stop request was not read");
+        lifecycle.report().await?;
         Ok(())
     }
 }

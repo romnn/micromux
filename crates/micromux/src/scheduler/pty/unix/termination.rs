@@ -21,7 +21,7 @@ const REAP_POLL_INTERVAL: Duration = Duration::from_millis(100);
 /// What the stop needs to know about the spawned child besides its pid, observed right after the
 /// spawn.
 #[derive(Clone, Copy)]
-pub(in crate::scheduler::pty) struct LeaderIdentity {
+pub(super) struct LeaderIdentity {
     pub(super) process_group_leader_id: Option<i32>,
     /// Identity of the direct child at spawn time, anchoring pid-reuse-safe descendant
     /// sweeps.
@@ -29,7 +29,7 @@ pub(in crate::scheduler::pty) struct LeaderIdentity {
 }
 
 impl LeaderIdentity {
-    pub(in crate::scheduler::pty) fn observe(pid: Option<u32>, service_id: &ServiceID) -> Self {
+    pub(super) fn observe(pid: Option<u32>, service_id: &ServiceID) -> Self {
         // The pty slave spawn calls `setsid()` in the child before exec, making it a session
         // and process-group leader, so its pgid equals its pid. Deriving the group from the
         // pid avoids `tcgetpgrp` on the master, which reports a sentinel naming no existing
@@ -58,7 +58,9 @@ impl LeaderIdentity {
 
 /// The spawned process tree the supervisor stops: the leader, its process group, and the
 /// descendants that escaped the group.
-pub(in crate::scheduler::pty) struct ProcessTarget {
+///
+/// It signals the leader by its pid, so its owner calls it only while the leader is unreaped.
+pub(super) struct ProcessTarget {
     pub(super) pid: Option<u32>,
     pub(super) process_group_leader_id: Option<i32>,
     /// Identity of the direct child at spawn time, anchoring pid-reuse-safe descendant
@@ -75,7 +77,7 @@ pub(in crate::scheduler::pty) struct ProcessTarget {
 }
 
 impl ProcessTarget {
-    pub(in crate::scheduler::pty) fn new(pid: Option<u32>, leader: LeaderIdentity) -> Self {
+    pub(super) fn new(pid: Option<u32>, leader: LeaderIdentity) -> Self {
         Self {
             pid,
             process_group_leader_id: leader.process_group_leader_id,
@@ -85,17 +87,13 @@ impl ProcessTarget {
         }
     }
 
-    pub(in crate::scheduler::pty) fn log_stop(
-        &self,
-        service_id: &ServiceID,
-        stop_signal: crate::spec::StopSignal,
-    ) {
+    pub(super) fn log_stop(&self, service_id: &ServiceID, stop_signal: crate::spec::StopSignal) {
         tracing::info!(pid = self.pid, service_id, %stop_signal, "killing process");
     }
 
     /// Sends the stop signal to the leader's group and every retained descendant, and returns
     /// the deadline for the force kill.
-    pub(in crate::scheduler::pty) async fn stop(
+    pub(super) async fn stop(
         &mut self,
         force_kill_after: Duration,
         stop_signal: crate::spec::StopSignal,
@@ -117,9 +115,36 @@ impl ProcessTarget {
         Some(now.checked_add(force_kill_after).unwrap_or(now))
     }
 
+    /// Force-kills the leader, its group, and every descendant a synchronous sweep can reach.
+    ///
+    /// Used when a run loses the owner of its child, whose `Drop` may run outside a runtime and
+    /// therefore cannot await: the walk and expansion run inline on the caller's thread.
+    /// The child has been executing since spawn and may already have forked or escaped the group,
+    /// so a non-sweeping shortcut here would leak those descendants.
+    /// Losing an owner is rare enough that blocking the caller for the scans is acceptable; no
+    /// verification tail exists on this path.
+    pub(super) fn force_kill(&mut self) {
+        // Walk before the kill: the walk needs the leader alive to be trustworthy.
+        let retained = self
+            .leader_stamp
+            .map(crate::process_tree::descendants)
+            .unwrap_or_default();
+        self.signal_leader(Signal::SIGKILL);
+        let mut groups: HashSet<u32> = retained
+            .iter()
+            .filter_map(|descendant| descendant.process_group)
+            .collect();
+        groups.extend(self.leader_group());
+        let stamps: Vec<ProcessStamp> =
+            retained.iter().map(|descendant| descendant.stamp).collect();
+        for survivor in crate::process_tree::expand_survivors(&stamps, &groups) {
+            let _ = crate::process_tree::send_signal(survivor.stamp, Signal::SIGKILL);
+        }
+    }
+
     /// Escalates a stop past its grace period: targets the process group plus any descendants
     /// that escaped it, so they cannot survive the leader and keep its PTY open.
-    pub(in crate::scheduler::pty) async fn escalate(&mut self) {
+    pub(super) async fn escalate(&mut self) {
         self.unverified = self.force_kill_swept().await;
     }
 
@@ -171,7 +196,7 @@ impl ProcessTarget {
     /// The stamps it kills are appended to those recorded during escalation, which the
     /// verification tail confirms together.
     /// After an escalation the retained set is empty, so this reap adds nothing.
-    pub(in crate::scheduler::pty) async fn reap_escapees(
+    pub(super) async fn reap_escapees(
         &mut self,
         service_id: &ServiceID,
         run_id: RunId,
@@ -190,11 +215,7 @@ impl ProcessTarget {
     }
 
     /// Confirms the deaths of the force-killed descendants, see [`verify_reaped`].
-    pub(in crate::scheduler::pty) async fn verify_kills(
-        &mut self,
-        service_id: &ServiceID,
-        run_id: RunId,
-    ) {
+    pub(super) async fn verify_kills(&mut self, service_id: &ServiceID, run_id: RunId) {
         let unverified = std::mem::take(&mut self.unverified);
         if !unverified.is_empty() {
             verify_reaped(service_id, run_id, unverified).await;
@@ -245,11 +266,8 @@ impl ProcessTarget {
     /// `killpg` and leave the rest of the group unsignalled during an ordinary stop —
     /// and neither platform can portably distinguish zombie from reaped.
     ///
-    /// The residual is a narrow window: the child's `wait` reaps concurrently on the
-    /// blocking pool, so between a descendant walk and this call the pid could in
-    /// principle be freed and recycled. Both platforms allocate pids cyclically, so
-    /// reuse within milliseconds requires a full pid-space wrap; the risk is accepted,
-    /// as it is by every process-tree killer without kernel containment.
+    /// The pid cannot be recycled meanwhile: only the leader's owner reaps it, and it signals
+    /// only before it did.
     fn signal_leader(&self, signal: Signal) -> LeaderSignal {
         if let Some(pgid) = self.process_group_leader_id {
             match nix::sys::signal::killpg(Pid::from_raw(pgid), signal) {

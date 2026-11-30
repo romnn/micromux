@@ -6,7 +6,10 @@ use nix::{sys::signal::Signal, unistd::Pid};
 use similar_asserts::assert_eq;
 
 use super::super::*;
-use super::termination::{KILL_VERIFICATION_INTERVAL, reap_retained, verify_reaped};
+use super::child::RunChild;
+use super::termination::{
+    KILL_VERIFICATION_INTERVAL, LeaderIdentity, ProcessTarget, reap_retained, verify_reaped,
+};
 use super::*;
 use crate::scheduler::input::{InputBudget, PtyInputKind, PtyInputPrepareError};
 use crate::{MAX_PTY_INPUT_BATCH_BYTES, MAX_PTY_PASTE_BYTES};
@@ -54,19 +57,6 @@ impl Drop for ExitOnDropWriter {
     }
 }
 
-fn target_with_invalid_os_ids() -> TerminationTarget {
-    TerminationTarget {
-        process: ProcessTarget::new(
-            Some(u32::MAX),
-            LeaderIdentity {
-                process_group_leader_id: Some(i32::MAX),
-                stamp: None,
-            },
-        ),
-        shim: None,
-    }
-}
-
 fn test_pty_handles(
     master: Box<dyn portable_pty::MasterPty + Send>,
     writer: Box<dyn Write + Send>,
@@ -83,36 +73,6 @@ fn test_pty_handles(
         size,
         log_reader,
     )
-}
-
-/// A stop signal that reaches no process still leaves the escalation to come.
-#[tokio::test]
-async fn a_missed_stop_signal_does_not_skip_escalation() {
-    let mut target = target_with_invalid_os_ids();
-    let (events_tx, mut events_rx) = mpsc::channel(1);
-    let service_id = "svc".to_string();
-    let run_id = RunId::new(7);
-
-    let started = target
-        .request(
-            &events_tx,
-            &service_id,
-            run_id,
-            crate::spec::DEFAULT_STOP_GRACE_PERIOD,
-            crate::spec::StopSignal::default(),
-        )
-        .await;
-
-    assert!(!started.escalated);
-    assert!(started.kill_deadline.is_some());
-    target.process.escalate().await;
-    assert_matches!(
-        events_rx.recv().await,
-        Some(ProcessEvent::Killed {
-            service_id: killed_service_id,
-            run_id: killed_run_id,
-        }) if killed_service_id == service_id && killed_run_id == run_id
-    );
 }
 
 /// Regression: descendants that move into their own process group (as turborepo
@@ -160,17 +120,14 @@ async fn force_kill_reaps_descendants_that_left_the_process_group() -> eyre::Res
         .filter(|descendant| descendant.process_group != Some(root))
         .count();
 
-    let mut target = TerminationTarget {
-        process: ProcessTarget::new(
-            Some(root),
-            LeaderIdentity {
-                process_group_leader_id: Some(i32::try_from(root)?),
-                stamp: Some(root_stamp),
-            },
-        ),
-        shim: None,
-    };
-    target.process.force_kill_swept().await;
+    let mut target = ProcessTarget::new(
+        Some(root),
+        LeaderIdentity {
+            process_group_leader_id: Some(i32::try_from(root)?),
+            stamp: Some(root_stamp),
+        },
+    );
+    target.force_kill_swept().await;
     // Reap the shell so the leader cannot linger as a zombie during polling.
     // Kill first: if the sweep regressed, `wait` would otherwise block on
     // `sleep 30 & wait` and turn a clean failure into a near-timeout.
@@ -240,25 +197,15 @@ async fn request_delivers_configured_stop_signal() -> eyre::Result<()> {
     }
     let trap_installed = ready.exists();
 
-    let mut target = TerminationTarget {
-        process: ProcessTarget::new(
-            Some(root),
-            LeaderIdentity {
-                process_group_leader_id: Some(i32::try_from(root)?),
-                stamp: crate::process_tree::stamp(root),
-            },
-        ),
-        shim: None,
-    };
-    let (events_tx, _events_rx) = mpsc::channel(1);
+    let mut target = ProcessTarget::new(
+        Some(root),
+        LeaderIdentity {
+            process_group_leader_id: Some(i32::try_from(root)?),
+            stamp: crate::process_tree::stamp(root),
+        },
+    );
     target
-        .request(
-            &events_tx,
-            &"svc".to_string(),
-            RunId::new(9),
-            Duration::from_secs(5),
-            crate::spec::StopSignal::Int,
-        )
+        .stop(Duration::from_secs(5), crate::spec::StopSignal::Int)
         .await;
 
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
@@ -317,28 +264,18 @@ async fn descendants_are_reaped_when_the_leader_exits_first() -> eyre::Result<()
         std::thread::sleep(Duration::from_millis(5));
     }
 
-    let mut target = TerminationTarget {
-        process: ProcessTarget::new(
-            Some(root),
-            LeaderIdentity {
-                process_group_leader_id: Some(i32::try_from(root)?),
-                stamp: Some(root_stamp),
-            },
-        ),
-        shim: None,
-    };
-    let (events_tx, _events_rx) = mpsc::channel(1);
+    let mut target = ProcessTarget::new(
+        Some(root),
+        LeaderIdentity {
+            process_group_leader_id: Some(i32::try_from(root)?),
+            stamp: Some(root_stamp),
+        },
+    );
     target
-        .request(
-            &events_tx,
-            &"svc".to_string(),
-            RunId::new(13),
-            Duration::from_millis(250),
-            crate::spec::StopSignal::Term,
-        )
+        .stop(Duration::from_millis(250), crate::spec::StopSignal::Term)
         .await;
 
-    let escapees = std::mem::take(&mut target.process.retained);
+    let escapees = std::mem::take(&mut target.retained);
     // The leader dies to its own TERM handler, mimicking the loop's wait branch.
     let _ = child.wait();
 
@@ -376,6 +313,68 @@ async fn descendants_are_reaped_when_the_leader_exits_first() -> eyre::Result<()
     eyre::ensure!(
         all_gone,
         "descendant that ignored SIGTERM survived after the leader exited"
+    );
+    Ok(())
+}
+
+/// Dropping the owner of a direct child that was never reaped, as a run that loses its task
+/// does, sweeps the descendants the child forked, including ones that already escaped the
+/// process group, and leaves the child reaped.
+#[tokio::test]
+async fn dropping_an_unreaped_direct_child_sweeps_and_reaps_it() -> eyre::Result<()> {
+    use std::os::unix::process::CommandExt as _;
+
+    let fixture_dir = crate::test_util::unique_tmp_dir("owner-drop-sweep");
+    fs::create_dir_all(&fixture_dir)?;
+    let ready = fixture_dir.join("ready");
+    let escapee_pid_file = fixture_dir.join("escapee-pid");
+    // The escapee moves to its own group (`set -m`), out of the killpg's reach;
+    // only the owner's walk can find it. Everything blocks on bounded sleeps.
+    let script = "set -m; \
+         bash -c 'echo $$ > \"$MICROMUX_ESCAPEE_PID\"; sleep 120 & \
+                  : > \"$MICROMUX_READY\"; wait' & \
+         wait";
+    let registrations = Registrations::new()?;
+    let child = std::process::Command::new("bash")
+        .args(["-c", script])
+        .env("MICROMUX_READY", &ready)
+        .env("MICROMUX_ESCAPEE_PID", &escapee_pid_file)
+        .process_group(0)
+        .spawn()?;
+    let root = i32::try_from(child.id())?;
+    let owner = RunChild::new(child, registrations, None, None, &"svc".to_string());
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !ready.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let escapee_pid: i32 = fs::read_to_string(&escapee_pid_file)?.trim().parse()?;
+
+    drop(owner);
+
+    // The kills are synchronous but the deaths and the reap are not; `ESRCH` proves each
+    // process is fully retired, the child included, which only its reap retires.
+    let gone = |pid: i32| {
+        nix::sys::signal::kill(Pid::from_raw(pid), None) == Err(nix::errno::Errno::ESRCH)
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !(gone(escapee_pid) && gone(root)) && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let escapee_gone = gone(escapee_pid);
+    let child_reaped = gone(root);
+
+    // Best-effort cleanup so a regression does not leak the fixture.
+    let _ = nix::sys::signal::kill(Pid::from_raw(escapee_pid), Signal::SIGKILL);
+    let _ = fs::remove_dir_all(&fixture_dir);
+
+    eyre::ensure!(
+        escapee_gone,
+        "escapee {escapee_pid} survived the sweep of its lost owner"
+    );
+    eyre::ensure!(
+        child_reaped,
+        "the child {root} of a lost owner was not reaped"
     );
     Ok(())
 }
@@ -492,35 +491,44 @@ async fn kill_verification_reaps_surviving_descendants() -> eyre::Result<()> {
 }
 
 #[tokio::test]
-async fn saturated_event_channel_does_not_delay_or_drop_termination_signal() {
-    let mut target = target_with_invalid_os_ids();
+async fn saturated_event_channel_does_not_delay_or_drop_termination_signal() -> eyre::Result<()> {
+    use std::os::unix::process::CommandExt as _;
+
+    let registrations = Registrations::new()?;
+    let child = std::process::Command::new("sleep")
+        .arg("30")
+        .process_group(0)
+        .spawn()?;
+    let mut child = RunChild::new(child, registrations, None, None, &"svc".to_string());
     let (events_tx, mut events_rx) = mpsc::channel(1);
     events_tx
         .send(ProcessEvent::Killed {
             service_id: "occupied".to_string(),
             run_id: RunId::new(1),
         })
-        .await
-        .expect("test channel should accept its first event");
+        .await?;
 
-    let mut started = target
-        .request(
-            &events_tx,
-            &"svc".to_string(),
-            RunId::new(7),
-            Duration::from_secs(1),
-            crate::spec::StopSignal::default(),
-        )
-        .await;
+    let mut started = request_termination(
+        &mut child,
+        &events_tx,
+        &"svc".to_string(),
+        RunId::new(7),
+        Duration::from_secs(1),
+        crate::spec::StopSignal::default(),
+    )
+    .await;
+    // The stop signal landed though the event waited for room.
+    let exit_code = tokio::time::timeout(Duration::from_secs(5), child.wait()).await?;
 
     assert!(started.kill_deadline.is_some());
+    assert_eq!(exit_code, 1);
     assert!(started.pending_notification.is_some());
     assert_matches!(
         events_rx.recv().await,
         Some(ProcessEvent::Killed { service_id, .. }) if service_id == "occupied"
     );
     if let Some(notification) = started.pending_notification.take() {
-        assert!(notification.await.is_ok());
+        notification.await?;
     }
     assert_matches!(
         events_rx.recv().await,
@@ -529,6 +537,7 @@ async fn saturated_event_channel_does_not_delay_or_drop_termination_signal() {
             run_id,
         }) if service_id == "svc" && run_id == RunId::new(7)
     );
+    Ok(())
 }
 
 #[test]
@@ -1198,66 +1207,61 @@ fn dropping_pty_shutdown_cancels_a_blocked_terminal_response() -> eyre::Result<(
     test_result
 }
 
+/// A child that outlives its stop and the escalation, as one whose terminal a descendant in
+/// another session keeps open does, ends once its PTY is hung up, and its exit is reported only
+/// after that.
 #[tokio::test]
 async fn escalation_closes_the_pty_before_reporting_exit() -> eyre::Result<()> {
     let pair = portable_pty::native_pty_system()
         .openpty(portable_pty::PtySize::default())
         .map_err(|err| eyre::eyre!("failed to open test PTY: {err}"))?;
+    let slave = pair
+        .master
+        .tty_name()
+        .ok_or_eyre("the test PTY has no slave path")?;
     let writer = open_pty_writer(pair.master.as_ref())?;
-    let (child_exited_tx, child_exited_rx) = std::sync::mpsc::channel();
-    let writer = ExitOnDropWriter {
-        writer: Some(writer),
-        exited: Some(child_exited_tx),
-        would_block: None,
-    };
     let log_reader = LogReaderHandle::test_dummy();
     let (handles, pty_shutdown) = test_pty_handles(
         pair.master,
-        Box::new(writer),
+        writer,
         Arc::new(AtomicU32::new(0)),
         &log_reader,
     )?;
     let _slave = pair.slave;
 
+    // The child leads its session on the PTY, so only the terminal's hangup ends it: its owner
+    // signals nothing.
+    let registrations = Registrations::new()?;
+    let child = spawn::spawn(
+        &slave,
+        "cat".as_ref(),
+        std::iter::empty::<&str>(),
+        std::path::Path::new("/"),
+        std::iter::empty::<(&str, &str)>(),
+        None,
+    )?;
+    let child = RunChild::unsignalled(child, registrations);
     let (events_tx, mut events_rx) = mpsc::channel(4);
     let shutdown = CancellationToken::new();
     let terminate = CancellationToken::new();
-    tokio::spawn(supervise(
+    spawn_termination_task_with_timing(
         TerminationTaskArgs {
             service_id: "svc".to_string(),
             run_id: RunId::new(7),
             events_tx,
             shutdown,
             terminate: terminate.clone(),
-            process: ProcessTarget::new(
-                None,
-                LeaderIdentity {
-                    process_group_leader_id: None,
-                    stamp: None,
-                },
-            ),
-            pid: None,
             stop_signal: crate::spec::StopSignal::default(),
-            shim: None,
             pty_shutdown,
-            // The child is gone once the PTY shutdown dropped its writer.
-            exit: Box::pin(async move {
-                tokio::task::spawn_blocking(move || child_exited_rx.recv())
-                    .await
-                    .map_err(io::Error::other)?
-                    .map_err(io::Error::other)?;
-                Ok(portable_pty::ExitStatus::with_exit_code(0))
-            }),
+            child,
             health_task: None,
             cleanup: None,
-            fence: None,
-            process_job: ProcessJob,
         },
         TerminationTiming {
             force_kill_after: Duration::from_millis(10),
             pty_hangup_after: Duration::from_millis(10),
         },
-    ));
+    );
 
     terminate.cancel();
     let killed = tokio::time::timeout(Duration::from_secs(1), events_rx.recv())
@@ -1265,14 +1269,11 @@ async fn escalation_closes_the_pty_before_reporting_exit() -> eyre::Result<()> {
         .ok_or_eyre("termination task ended without a killed event")?;
     assert_matches!(killed, ProcessEvent::Killed { .. });
 
-    // The fake child has no process to signal, and finishes only when PTY shutdown drops its
-    // writer.
-    //
     // Receiving `Exited` therefore exercises the escalation deadline and close path.
-    let exited = tokio::time::timeout(Duration::from_secs(1), events_rx.recv())
+    let exited = tokio::time::timeout(Duration::from_secs(5), events_rx.recv())
         .await?
         .ok_or_eyre("termination task ended without an exit event")?;
-    assert_matches!(exited, ProcessEvent::Exited { exit_code: 0, .. });
+    assert_matches!(exited, ProcessEvent::Exited { .. });
     assert!(handles.write_queue.lock().is_none());
     assert!(handles.master.lock().is_none());
     Ok(())
