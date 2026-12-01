@@ -345,8 +345,8 @@ enum Watch {
 /// channel does not pass.
 /// A shim whose supervisor offered it the service's cleanup also runs the cleanup, see
 /// [`finish_owned`].
-/// A probe's shim, which runs without a terminal, also stops what its command left behind once
-/// the command exited on its own.
+/// Any other shim kills what its command left in its process group once the command exited on
+/// its own, see [`kill_group_members`].
 fn run(args: &ShimArgs, lifecycle: Option<ShimEnd>) -> i32 {
     let (sender, signals) = mpsc::channel();
     let mut supervisor = match lifecycle {
@@ -370,10 +370,8 @@ fn run(args: &ShimArgs, lifecycle: Option<ShimEnd>) -> i32 {
         Ok(started) => started,
         Err(status) => return status,
     };
-    // Only a service runs on a terminal, which hangs up; a probe runs without one.
-    let terminal = std::io::stdin().is_terminal();
     let mut ended = None;
-    let watch = watch(args, &mut supervisor, terminal, child, &signals, &mut ended);
+    let watch = watch(args, &mut supervisor, child, &signals, &mut ended);
     // A natural exit and a stop reach the same cleanup.
     if let Supervisor::Offered(offer) = &mut supervisor {
         return finish_owned(args, offer, lock.as_ref(), child, &mut ended);
@@ -382,15 +380,7 @@ fn run(args: &ShimArgs, lifecycle: Option<ShimEnd>) -> i32 {
         Watch::Stop { supervisor_gone } => {
             stop(args, &supervisor, supervisor_gone, child, &mut ended);
         }
-        // A probe's attempt is over once its command exited, and its service's cleanup may come
-        // next, so nothing of it may stay, a descendant that left the probe's process group
-        // included, which only the shim reaches.
-        // It goes at once, as what a finished cleanup leaves does: a probe that ended has nothing
-        // left to finish.
-        Watch::Exited if !terminal => {
-            clean_up(args.stop_signal, Duration::ZERO, None, child, &mut ended);
-        }
-        Watch::Exited => {}
+        Watch::Exited => kill_group_members(child, &mut ended),
     }
     status(ended)
 }
@@ -400,11 +390,12 @@ fn run(args: &ShimArgs, lifecycle: Option<ShimEnd>) -> i32 {
 fn watch(
     args: &ShimArgs,
     supervisor: &mut Supervisor,
-    terminal: bool,
     child: Workload,
     signals: &mpsc::Receiver<Received>,
     ended: &mut Option<Ended>,
 ) -> Watch {
+    // Only a terminal hangs up; healthchecks run without one.
+    let terminal = std::io::stdin().is_terminal();
     let own_pid = i32::try_from(std::process::id()).ok();
     let hung_up = || terminal && hung_up(std::io::stdin().as_fd());
 
@@ -1064,6 +1055,36 @@ fn exit_of(status: WaitStatus) -> Option<Ended> {
         .exit_status()
         .map(Ended::Exited)
         .or_else(|| status.terminating_signal().map(Ended::Signaled))
+}
+
+/// Kills what the command left in its process group once it exited on its own: every member of
+/// the group but the shim, with `SIGKILL` at once, until none is left.
+///
+/// It is the boundary of what the owner of a direct run kills once its leader exited (ADR 9, D5),
+/// so a process that left the group, such as one in a session of its own, is left alone.
+/// The command shares the group the shim leads, whose number the live shim keeps, and the members
+/// are found in the process table, which spares the shim; without one nothing is killed.
+fn kill_group_members(child: Workload, ended: &mut Option<Ended>) {
+    let Some(group) = child.group else {
+        return;
+    };
+    let groups = std::iter::once(group).collect();
+    for _ in 0..1000 {
+        // The table's read leaves the shim out, and the filter the members' descendants in other
+        // groups.
+        let members = process_tree::expand_survivors(&[], &groups)
+            .into_iter()
+            .filter(|found| found.process_group == Some(group))
+            .collect::<Vec<_>>();
+        if members.is_empty() {
+            return;
+        }
+        for member in members {
+            let _ = process_tree::send_signal(member.stamp, Signal::SIGKILL);
+        }
+        let _ = reap(child.pid, ended);
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// Stops every descendant and every member of the command's group: `stop_signal`, unless a

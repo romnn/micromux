@@ -26,13 +26,14 @@
 //! A terminal-generated signal reaches the foreground group directly.
 //! Only a signal another process sends to the shim, the pid Micromux shows for the service, is
 //! forwarded to the command.
-//! When the command exits on its own, the shim exits with the same status.
+//! When the command exits on its own, the shim kills what the command left in its process group at
+//! once, as the owner of a direct run does, and exits with the command's status; what moved to a
+//! session of its own is left alone.
 //!
 //! A probe's shim runs without a terminal, and its probe gets no grace period.
 //! The probe's task stops it by closing its end of the channel, on a cancellation, a timeout or a
-//! failed start, and waits until the shim stopped the probe's processes and exited.
-//! A probe whose command exits on its own has what it left behind stopped as well, so nothing of
-//! a probe outlives its attempt.
+//! failed start, and waits until the shim stopped the probe's processes, those outside the
+//! probe's group included, and exited.
 //!
 //! A shim started without the channel serves a supervisor from before it, which on macOS can
 //! start a newer shim after an upgrade, since it runs the shim from its binary's path.

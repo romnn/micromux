@@ -1045,8 +1045,8 @@ impl Process {
         }
     }
 
-    /// Waits for the probe's end, once its owner stopped what the probe left behind and reaped
-    /// it, and returns how the probe's command ended.
+    /// Waits for the probe's end, once its owner killed what the probe left in its process group
+    /// and reaped it, and returns how the probe's command ended.
     ///
     /// It is cancel safe.
     async fn exited(&mut self) -> io::Result<ExitStatus> {

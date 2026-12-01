@@ -29,7 +29,9 @@ The class of bug is the one [ADR 9](0009-the-owner-of-a-runs-processes-finishes-
 - **A contained probe's stop is its channel's end of file.**
   On a cancellation, a timeout or a failed start report, the probe's task closes its end and waits until the shim exited and is reaped.
   A probe's shim gets no grace period, and the supervisor never signals it.
-- **A probe's shim stops what the probe left once the probe's command exited on its own**, at once, as what a finished cleanup leaves is stopped.
+- **Every shim kills what its command left in its process group once the command exited on its own**, at once, a probe's and a service's without a cleanup alike, as the owner of a direct run kills what its leader left in its group ([ADR 9](0009-the-owner-of-a-runs-processes-finishes-its-teardown.md), D5).
+  What left the group, such as a process in a session of its own, is left alone; only a stop reaches it.
+  A shim that owns the cleanup keeps stopping what the service left with the service's grace period, before the cleanup.
 - **The run waits for its probe without a deadline** before it ends its requests, which releases the cleanup; the shutdown's drain still bounds a shutdown.
 - **The cleanup-only shim's go is the end of its stdin**, which the supervisor closes, and which a supervisor or a run's task that is gone closes too.
 
@@ -47,12 +49,13 @@ The class of bug is the one [ADR 9](0009-the-owner-of-a-runs-processes-finishes-
 - *Supersedes* C5 of ADR 8 for probes: a probe no longer keeps the supervisor's kill of its shim's group, nor a deadline of the supervisor's on its stop.
 - *Consequence:* a probe's shim that wedges holds its run's cleanup back, as a service's shim holds its run.
 
-### D3. The terminal tells a probe's shim from a service's
+### D3. One rule for a natural exit: the command's group, killed at once
 
-- *Why:* a probe's shim and that of a service without a cleanup get the same arguments, and a service's processes that outlive its command on a natural exit stay, as they do on a direct run.
-  Only a service runs on a terminal.
-- *Rejected:* a flag for probes, a mode that an older shim rejects; stopping what any shim's command leaves on a natural exit, which changes services.
-- *Revisit* if a service runs without a terminal, or once services stop what their command leaves on a natural exit too.
+- *Why:* a probe's shim and that of a service without a cleanup get the same arguments, so one rule serves both without telling them apart.
+  What a command leaves in its group once it exited on its own is not meant to run on, and a direct run ends it the same way.
+- *How:* the shim leads the group the command shares, so it kills each member but itself with `SIGKILL`, as it finds them in the process table, rather than the group by its number; the live shim keeps that number from naming another group.
+- *Rejected:* telling a probe's shim by its missing terminal, or by a flag for probes, which is a mode an older shim rejects; sweeping a probe's descendants outside its group on every natural exit, which reaches beyond what a direct run's owner kills.
+- *Consequence:* a service without a cleanup that leaves a process in its group when it exits on its own, one that ignores the terminal's hangup included, has that process killed.
 
 ### D4. Not built
 
@@ -61,10 +64,11 @@ A launcher for every child, a thread per contained attempt, a new lifecycle mess
 ## Limits
 
 - On macOS a descendant that was orphaned outside the shim's tree and group before the stop escapes.
-- Where the process table cannot be read, the shim's stop reaches only the probe's process group.
+- Where the process table cannot be read, the shim's stop reaches only the probe's process group, and a natural exit kills nothing, since the shim cannot spare itself in the group it leads.
+- A probe's descendant outside the probe's group outlives a probe whose command exits on its own, even one that exits just as its cancellation arrives.
 - When the run's task is lost or the supervisor dies, the probe's stop and the cleanup can overlap, as ADR 8's C2 accepts.
 - `session/git.rs` still runs `git` and `gh` through Tokio, so a registration that fails after their fork leaves them without an owner.
-- A shim from before this decision, which only a downgrade on macOS starts, leaves what a finished probe left in its process group.
+- A shim from before this decision, which only a downgrade on macOS starts, leaves what a finished command left in its process group.
 
 ## References
 

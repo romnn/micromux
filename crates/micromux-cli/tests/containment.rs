@@ -1960,22 +1960,25 @@ fn an_owning_shim_stops_what_a_service_leaves_before_the_cleanup() -> eyre::Resu
     Ok(())
 }
 
-/// A probe's shim, which runs without a terminal, stops what its command left behind once the
-/// command exited on its own, a worker that detached into a session of its own included, so
-/// nothing of a finished probe outlives it.
-///
-/// Linux keeps the orphaned worker within the shim's reach, which is a subreaper.
-#[cfg(target_os = "linux")]
+/// A shim whose command exits on its own kills what the command left in its process group, a
+/// member that ignores the hangup included, and leaves alone what moved to a session of its own,
+/// as the owner of a direct run does.
 #[test]
-fn a_probes_shim_stops_what_its_command_leaves_behind() -> eyre::Result<()> {
+fn a_shim_kills_what_its_command_leaves_in_its_group() -> eyre::Result<()> {
     let directory = tempfile::tempdir()?;
-    std::fs::write(directory.path().join("worker.pl"), WORKER)?;
+    // `perl` stands in for `setsid(1)`, which stock macOS lacks.
     let mut channel = channel_shim(
         directory.path(),
         &[
             "sh",
             "-c",
-            "perl -MPOSIX ./worker.pl TERM & while [ ! -s worker.pid ]; do sleep 0.01; done",
+            indoc::indoc! {r#"
+                trap '' HUP
+                sleep 60 &
+                echo $! > member.pid
+                perl -MPOSIX -e 'POSIX::setsid(); open(my $f, ">", $ARGV[0]); print $f $$; close $f; exec "sleep", "60"' outsider.pid &
+                while [ ! -s outsider.pid ]; do sleep 0.01; done
+            "#},
         ],
         &[],
         &[],
@@ -1984,18 +1987,62 @@ fn a_probes_shim_stops_what_its_command_leaves_behind() -> eyre::Result<()> {
 
     let started = channel.report()?;
     let exited = exit_status(&mut channel.shim.0, Duration::from_secs(30));
-    let worker = read_pid(
-        &directory.path().join("worker.pid"),
-        Instant::now() + Duration::from_secs(1),
-    )?;
-    let survivors = survivors_after(&[worker], Duration::from_secs(1));
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let member = read_pid(&directory.path().join("member.pid"), deadline)?;
+    let outsider = read_pid(&directory.path().join("outsider.pid"), deadline)?;
+    let outsider_alive = alive(outsider);
+    let survivors = survivors_after(&[member, outsider], Duration::from_secs(1));
 
     assert_eq!(started.tag, tag::STARTED);
     assert!(exited?.success());
+    assert!(
+        outsider_alive,
+        "the kill reached beyond the command's group"
+    );
+    assert_eq!(
+        survivors,
+        [outsider],
+        "the group's member outlived the command"
+    );
+    Ok(())
+}
+
+/// A service without a cleanup whose command exits on its own has what it left in its process
+/// group killed, which the terminal's hangup does not end.
+#[test]
+fn a_service_that_exits_on_its_own_leaves_nothing_in_its_group() -> eyre::Result<()> {
+    let directory = tempfile::tempdir()?;
+    std::fs::write(
+        directory.path().join("micromux.yaml"),
+        indoc::indoc! {r#"
+            version: 1
+            services:
+              svc:
+                command: ["sh", "-c", "trap '' HUP; sleep 300 & echo $! > left.pid; exit 0"]
+        "#},
+    )?;
+    let mut supervisor = serve(Path::new(MICROMUX), directory.path())?;
+    let pids = read_pids(directory.path(), &["left.pid"], &mut supervisor)?;
+
+    let exited = common::micromux(directory.path())
+        .args(["ctl", "wait", "svc", "--exit", "--timeout", "20s"])
+        .current_dir(directory.path())
+        .output();
+    let survivors = survivors_after(&pids, Duration::from_secs(5));
+    supervisor.kill()?;
+    supervisor.wait()?;
+
+    let exited = exited?;
+    assert!(
+        matches!(exited.status.code(), Some(0 | 3)),
+        "{:?}: {}",
+        exited.status,
+        String::from_utf8_lossy(&exited.stderr)
+    );
     assert_eq!(
         survivors,
         Vec::<i32>::new(),
-        "the probe's worker survived it"
+        "the service's leftover survived it"
     );
     Ok(())
 }

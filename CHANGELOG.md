@@ -2,8 +2,11 @@
 
 ## Unreleased
 
-- **A health probe no longer leaves processes running once it ends, is cancelled or times out.**
-  Its containment shim now stops what it started before the service's `cleanup` runs.
+- **A service without a `cleanup`, or a health probe, that exits on its own no longer leaves
+  processes running in its process group.** A daemon it moved into a session of its own, such as
+  with `setsid`, keeps running.
+- **A health probe that is cancelled or times out no longer leaves processes running.** Its
+  containment shim stops what it started before the service's `cleanup` runs.
 - **Shutdown no longer blocks on a service's teardown, and the teardown no longer ends with
   micromux.** Past the shutdown's deadline micromux exits, while the containment shim finishes
   stopping the service and running its `cleanup`.

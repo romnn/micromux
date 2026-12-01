@@ -69,7 +69,8 @@ impl ContainedProbe {
         Ok(())
     }
 
-    /// Waits until the shim exited, once it stopped what the probe left behind, and reaps it.
+    /// Waits until the shim exited, once it killed what the probe left in its process group, and
+    /// reaps it.
     ///
     /// It is cancel safe.
     pub(super) async fn exited(&mut self) -> io::Result<ExitStatus> {
