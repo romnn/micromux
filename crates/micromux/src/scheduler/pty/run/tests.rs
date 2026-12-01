@@ -1394,7 +1394,8 @@ async fn a_leader_that_exits_on_its_own_has_only_its_group_killed() -> eyre::Res
     let member = pid_in(&fixture.path("member-pid")).await?;
     let outsider = pid_in(&fixture.path("outsider-pid")).await?;
     let member_gone = reaped(member);
-    let outsider_alive = alive(outsider);
+    // A zombie counts as gone, as one the kill reached would be until it is reaped.
+    let outsider_alive = crate::process_tree::stamp(u32::try_from(outsider)?).is_some();
     for (pid, left) in [(member, !member_gone), (outsider, outsider_alive)] {
         if left {
             nix::sys::signal::kill(

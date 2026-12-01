@@ -642,6 +642,8 @@ mod tests {
     /// portable-pty's `try_wait` takes for a process that still runs.
     #[test]
     fn a_process_that_exits_with_259_ends() -> eyre::Result<()> {
+        use std::io::Write as _;
+
         // portable-pty's errors come from anyhow, which this crate does not name.
         let pty = |err| eyre::eyre!("{err:#}");
         let pair = portable_pty::native_pty_system()
@@ -650,10 +652,14 @@ mod tests {
         // Nothing the pseudoconsole writes may hold up the process.
         let mut output = pair.master.try_clone_reader().map_err(pty)?;
         std::thread::spawn(move || std::io::copy(&mut output, &mut std::io::sink()));
+        let mut input = pair.master.take_writer().map_err(pty)?;
+        // The process exits only once it read a line, so it is still there for the job to hold.
         let mut command = portable_pty::CommandBuilder::new("cmd");
-        command.args(["/C", "exit 259"]);
+        command.args(["/C", "set", "/p", "line=", "&", "exit", "259"]);
         let child = pair.slave.spawn_command(command).map_err(pty)?;
         let job = attach_job(child.as_ref())?;
+        input.write_all(b"\r\n")?;
+        input.flush()?;
         let super::super::owner::Channel { handle, owner } =
             super::super::owner::channel(child.process_id());
         let mut handle = RunChild(handle);
