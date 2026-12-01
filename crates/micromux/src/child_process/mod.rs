@@ -34,7 +34,7 @@ cfg_select! {
     unix => {
         mod unix;
         use unix as platform;
-        pub(crate) use unix::{close_inherited_fds, pass_fd};
+        pub(crate) use unix::{close_inherited_fds, has_exited, pass_fd};
     }
     windows => {
         mod windows;

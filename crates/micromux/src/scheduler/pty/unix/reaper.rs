@@ -1,5 +1,5 @@
-//! The reaper of the children whose run lost its owner, such as to an aborted run task or to a
-//! runtime that shut down.
+//! The reaper of the containment shims whose run lost its task, such as to an aborted run task or
+//! to a runtime that shut down; a direct child's owner reaps its child itself.
 //!
 //! It is one thread that needs no runtime, started before a run spawns its first child, so handing
 //! a child over can never fail for want of a thread.
@@ -20,7 +20,7 @@ const POLL_INTERVAL: Duration = Duration::from_millis(100);
 /// The reaper, once a launch started it.
 static REAPER: Mutex<Option<Reaper>> = Mutex::new(None);
 
-/// A child whose owner was lost.
+/// A shim whose run's task was lost.
 pub(super) struct Orphan {
     pub(super) child: Child,
     /// The locked fence of the resource the run needed, which keeps the next holder out until the

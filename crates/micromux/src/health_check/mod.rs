@@ -998,8 +998,8 @@ async fn run(
 
     // Under containment a shim starts the probe, so a probe still running when the supervisor
     // dies is cleaned up too.
-    let pending_start = match crate::containment::channel() {
-        Ok(pending_start) => pending_start,
+    let (lifecycle, pending_start) = match crate::containment::channel() {
+        Ok(channel) => channel.unzip(),
         Err(source) => {
             emit_spawn_failed(&params.sink, attempt, &source);
             return Err(Error {
@@ -1034,7 +1034,9 @@ async fn run(
         cmd.current_dir(dir);
     }
 
-    let spawned = match &pending_start {
+    // The shim keeps its own copy of its end, so the launch's copy goes with this match, and the
+    // shim's exit reads as an end of file from now on.
+    let spawned = match pending_start {
         Some(pending_start) => pending_start.spawn(&mut cmd),
         None => cmd.spawn(),
     };
@@ -1070,9 +1072,9 @@ async fn run(
     // A contained probe has started once its shim started the command, which it reports right
     // after; a shim that could not start it fails the attempt as a failed spawn would.
     // The wait for that report ends at the deadline or the cancellation, as the probe does.
-    if let Some(pending_start) = pending_start {
+    if let Some(lifecycle) = lifecycle {
         match until_interrupted(
-            pending_start.wait(),
+            lifecycle.wait_for_start(),
             deadline.as_mut(),
             &params.shutdown,
             &params.terminate,

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **Shutdown no longer blocks on a service's teardown, and the teardown no longer ends with
+  micromux.** Past the shutdown's deadline micromux exits, while the containment shim finishes
+  stopping the service and running its `cleanup`.
 - **A service's cleanup is no longer lost when micromux dies as the service ends.** The
   service's containment shim now runs the `cleanup` itself, and a restarted session waits for it.
 - **A `setsid` wrapper around the `command` or `cleanup` of a service with a cleanup now exits at

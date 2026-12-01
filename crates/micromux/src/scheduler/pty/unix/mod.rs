@@ -1,6 +1,6 @@
 //! The Unix side of a PTY service: readiness-based PTY I/O that teardown can interrupt, the spawn
-//! on the PTY's slave, and the owner of the service's process, which waits for it and stops its
-//! process tree.
+//! on the PTY's slave, the owner of a direct run's process, which stops its process tree, reaps
+//! it and cleans up after it, and the run's handle on its process.
 
 use std::io::{self, Read, Write};
 use std::num::NonZeroUsize;
@@ -19,6 +19,7 @@ use portable_pty::unix::RawFd;
 use super::{Error, LogReaderHandle, PtyWriter};
 
 mod child;
+mod owner;
 mod reaper;
 mod spawn;
 mod termination;
@@ -37,6 +38,7 @@ cfg_select! {
 }
 
 pub(super) use child::{Registrations, RunChild};
+pub(super) use owner::Owner;
 
 const POLL_EVENTS: i16 = POLLIN | POLLHUP | POLLERR;
 
@@ -391,8 +393,12 @@ impl PtySlave {
 }
 
 /// Starts the launch's program as the session leader of the PTY, see [`spawn::spawn`], and
-/// takes it over at once.
-pub(super) fn spawn_child(slave: &PtySlave, spawn: super::Spawn<'_>) -> Result<RunChild, Error> {
+/// takes it over at once: a direct child goes to an owner that stays on the launch's thread, and
+/// a containment shim to the run's task.
+pub(super) fn spawn_child(
+    slave: &PtySlave,
+    spawn: super::Spawn<'_>,
+) -> Result<super::SpawnedChild, Error> {
     let super::Spawn {
         program,
         args,
@@ -401,7 +407,9 @@ pub(super) fn spawn_child(slave: &PtySlave, spawn: super::Spawn<'_>) -> Result<R
         start,
         registrations,
         fence,
+        cleanup,
         service_id,
+        run_id,
     } = spawn;
     let child = spawn::spawn(
         &slave.path,
@@ -414,13 +422,31 @@ pub(super) fn spawn_child(slave: &PtySlave, spawn: super::Spawn<'_>) -> Result<R
             .map(crate::containment::PendingStart::shim_fd),
     )
     .map_err(|err| Error::operation("failed to spawn in pty", err))?;
-    Ok(RunChild::new(
-        child,
-        registrations,
-        start,
-        fence,
-        service_id,
-    ))
+    if start.is_some() {
+        // The shim got its own copy of its end of the channel, so the launch's copy goes, and the
+        // shim's exit reads as an end of file.
+        drop(start);
+        return Ok(super::SpawnedChild {
+            child: RunChild::contained(child, registrations, fence),
+            owner: None,
+        });
+    }
+    let (requests_tx, requests) = std::sync::mpsc::channel();
+    let (reports, reports_rx) = tokio::sync::mpsc::unbounded_channel();
+    Ok(super::SpawnedChild {
+        child: RunChild::direct(child.id(), registrations, requests_tx, reports_rx),
+        owner: Some(Owner::new(owner::OwnerParams {
+            child,
+            requests,
+            finish: super::owner::Finish {
+                cleanup,
+                fence,
+                reports,
+            },
+            service_id,
+            run_id,
+        })),
+    })
 }
 
 /// Closes the PTY's master, which on Unix only closes a descriptor, so it needs no thread.

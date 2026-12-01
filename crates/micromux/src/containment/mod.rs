@@ -106,10 +106,15 @@ pub(crate) use lifecycle::{Lifecycle, PendingStart};
 #[cfg(all(test, unix))]
 pub(crate) use lifecycle::{Request, ShimEnd};
 
-/// What the shim of a contained launch reports over its lifecycle channel, beyond a failed start.
+/// What the owner of a run's processes reports: the shim of a contained launch over its lifecycle
+/// channel, beyond a failed start, or the thread that owns a direct launch's process, all but the
+/// start.
 #[cfg_attr(
     not(unix),
-    expect(dead_code, reason = "only Unix launches are contained, which report")
+    expect(
+        dead_code,
+        reason = "only Unix launches are contained, whose shims report their start"
+    )
 )]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Report {
@@ -118,8 +123,8 @@ pub(crate) enum Report {
     /// `owns_cleanup` says that it accepted the supervisor's offer: it runs the service's cleanup
     /// itself, and reports the rest of this list.
     Started { owns_cleanup: bool },
-    /// The service's processes are gone, with this exit code; the shim waits for the end of the
-    /// supervisor's requests before it runs the cleanup.
+    /// The service's processes are gone, with this exit code; the owner waits for the end of the
+    /// run's requests before it runs the cleanup.
     ServiceEnded { exit_code: i32 },
     /// The cleanup's log holds its header, `header_len` bytes long, which the cleanup's output
     /// follows.
@@ -198,7 +203,8 @@ impl Wrapped {
     }
 }
 
-/// The lifecycle channel of a launch under the shim, or `None` when containment is off.
+/// The lifecycle channel of a launch under the shim, the supervisor's end and the shim's, or
+/// `None` when containment is off.
 ///
 /// It registers the supervisor's end with the runtime, so it must run inside one, before the
 /// launch spawns anything.
@@ -206,7 +212,7 @@ impl Wrapped {
 /// # Errors
 ///
 /// Returns an error when the channel cannot be created.
-pub(crate) fn channel() -> std::io::Result<Option<PendingStart>> {
+pub(crate) fn channel() -> std::io::Result<Option<(Lifecycle, PendingStart)>> {
     executable().map(PendingStart::new).transpose()
 }
 
@@ -234,22 +240,13 @@ pub(crate) fn wrap(
     shim
 }
 
-/// How to run `cleanup` under a cleanup-only shim, or `None` when containment is off.
+/// How to run `cleanup` under a cleanup-only shim at `shim`, the shim of the run it follows.
 ///
 /// The shim starts the cleanup once it reads a byte from its stdin or the stdin closes, and
 /// enforces the cleanup's timeout itself.
 /// For a service that needs a resource, the supervisor passes the locked fence as the shim's
 /// stdout, see [`crate::cleanup::CleanupTask`].
 pub(crate) fn wrap_cleanup(
-    cleanup: &crate::spec::CleanupSpec,
-    stop_signal: crate::spec::StopSignal,
-) -> Option<Wrapped> {
-    SHIM.get()
-        .map(|shim| cleanup_under(shim, cleanup, stop_signal))
-}
-
-/// The command line that runs `cleanup` under a cleanup-only shim at `shim`.
-fn cleanup_under(
     shim: &Path,
     cleanup: &crate::spec::CleanupSpec,
     stop_signal: crate::spec::StopSignal,

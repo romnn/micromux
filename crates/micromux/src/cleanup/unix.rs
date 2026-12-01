@@ -4,7 +4,7 @@
 use std::fs::File;
 use std::io::Write as _;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::{CLEANUP_LOCK_SLACK, CLEANUP_STOP_GRACE};
 use crate::spec::StopSignal;
@@ -82,6 +82,14 @@ pub(super) fn kill_group(child: &tokio::process::Child) {
     }
 }
 
+/// Makes a direct cleanup lead a process group of its own, which holds what it starts, outside the
+/// terminal's foreground group.
+pub(super) fn lead_own_group(command: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt as _;
+
+    command.process_group(0);
+}
+
 /// Unix needs no job object: a direct cleanup's processes are reached through its process group.
 pub(super) struct ProcessJob;
 
@@ -89,39 +97,74 @@ pub(super) struct ProcessJob;
     clippy::unnecessary_wraps,
     reason = "attaching the Windows job is fallible; one constructor keeps the caller portable"
 )]
-pub(super) fn attach_job(_child: &tokio::process::Child) -> Result<ProcessJob, String> {
+pub(super) fn attach_job(_child: &std::process::Child) -> Result<ProcessJob, String> {
     Ok(ProcessJob)
 }
 
-/// Waits for a directly run cleanup, stopping it once it runs past `timeout`, and returns its
-/// status and whether it timed out.
+/// Waits for a directly run cleanup, stopping its process group once it runs past `timeout`.
 ///
-/// Whatever the cleanup leaves in its process group is killed once it exits.
-pub(super) async fn wait_direct(
-    child: &mut tokio::process::Child,
+/// Whatever the cleanup leaves in its process group is killed once it exited, before it is
+/// reaped, while its pid still names the group.
+pub(super) fn wait_direct(
+    child: &mut std::process::Child,
     timeout: Duration,
     stop_signal: StopSignal,
     _job: ProcessJob,
-) -> (std::io::Result<std::process::ExitStatus>, bool) {
-    use crate::health_check::wait_for_probe_status;
+) -> super::DirectExit {
     use nix::sys::signal::Signal;
 
-    let signal_group = |child: &tokio::process::Child, signal: Signal| {
-        // The leader is not reaped yet, so its pid still names its group.
-        if let Some(pid) = child.id().and_then(|pid| i32::try_from(pid).ok()) {
-            let _ = nix::sys::signal::killpg(nix::unistd::Pid::from_raw(pid), signal);
+    let pid = child.id();
+    let signal_group = |signal: Signal| {
+        let Ok(group) = i32::try_from(pid) else {
+            return;
+        };
+        if let Err(err) = nix::sys::signal::killpg(nix::unistd::Pid::from_raw(group), signal) {
+            tracing::debug!(
+                ?err,
+                ?signal,
+                group,
+                "cannot signal the cleanup's process group"
+            );
         }
     };
-    if let Ok(status) = tokio::time::timeout(timeout, wait_for_probe_status(child)).await {
-        return (status, false);
+    // Whether the cleanup exited by `deadline`, or ever without one.
+    let exited_by = |deadline: Option<Instant>| -> std::io::Result<bool> {
+        loop {
+            if crate::child_process::has_exited(pid)? {
+                return Ok(true);
+            }
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                return Ok(false);
+            }
+            std::thread::sleep(super::EXIT_POLL_INTERVAL);
+        }
+    };
+    let timed_out = exited_by(Instant::now().checked_add(timeout)).and_then(|exited| {
+        if exited {
+            return Ok(false);
+        }
+        signal_group(stop_signal.to_nix());
+        if !exited_by(Instant::now().checked_add(CLEANUP_STOP_GRACE))? {
+            signal_group(Signal::SIGKILL);
+            exited_by(None)?;
+        }
+        Ok(true)
+    });
+    match timed_out {
+        Ok(timed_out) => {
+            signal_group(Signal::SIGKILL);
+            super::DirectExit {
+                status: child.wait(),
+                timed_out,
+            }
+        }
+        // Another waiter took the cleanup's status, so its pid may name another process by now,
+        // and its group is never signalled again.
+        Err(err) => super::DirectExit {
+            status: Err(err),
+            timed_out: false,
+        },
     }
-    signal_group(child, stop_signal.to_nix());
-    if let Ok(status) = tokio::time::timeout(CLEANUP_STOP_GRACE, wait_for_probe_status(child)).await
-    {
-        return (status, true);
-    }
-    signal_group(child, Signal::SIGKILL);
-    (wait_for_probe_status(child).await, true)
 }
 
 /// The name of the signal that killed a cleanup, if one did.

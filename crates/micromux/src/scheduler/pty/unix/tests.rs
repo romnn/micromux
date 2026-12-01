@@ -6,7 +6,6 @@ use nix::{sys::signal::Signal, unistd::Pid};
 use similar_asserts::assert_eq;
 
 use super::super::*;
-use super::child::RunChild;
 use super::termination::{
     KILL_VERIFICATION_INTERVAL, LeaderIdentity, ProcessTarget, reap_retained, verify_reaped,
 };
@@ -169,8 +168,8 @@ fn force_kill_reaps_descendants_that_left_the_process_group() -> eyre::Result<()
 /// The graceful stop request must deliver the configured signal: an INT trap
 /// writes a marker file, which SIGTERM, SIGHUP, SIGQUIT, or SIGKILL would all
 /// fail to run.
-#[tokio::test]
-async fn request_delivers_configured_stop_signal() -> eyre::Result<()> {
+#[test]
+fn request_delivers_configured_stop_signal() -> eyre::Result<()> {
     use std::os::unix::process::CommandExt as _;
 
     let fixture_dir = crate::test_util::unique_tmp_dir("stop-signal");
@@ -206,9 +205,7 @@ async fn request_delivers_configured_stop_signal() -> eyre::Result<()> {
             stamp: crate::process_tree::stamp(root),
         },
     );
-    target
-        .stop(Duration::from_secs(5), crate::spec::StopSignal::Int)
-        .await;
+    target.stop(crate::spec::StopSignal::Int);
 
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while !marker.exists() && std::time::Instant::now() < deadline {
@@ -236,8 +233,8 @@ async fn request_delivers_configured_stop_signal() -> eyre::Result<()> {
 /// The leader's exit ends the termination loop and reparents its descendants,
 /// so nothing can rediscover them afterwards. Only the snapshot retained from
 /// the graceful pass can still reach the escapee.
-#[tokio::test]
-async fn descendants_are_reaped_when_the_leader_exits_first() -> eyre::Result<()> {
+#[test]
+fn descendants_are_reaped_when_the_leader_exits_first() -> eyre::Result<()> {
     use std::os::unix::process::CommandExt as _;
 
     let fixture_dir = crate::test_util::unique_tmp_dir("leader-exits-first");
@@ -273,9 +270,7 @@ async fn descendants_are_reaped_when_the_leader_exits_first() -> eyre::Result<()
             stamp: Some(root_stamp),
         },
     );
-    target
-        .stop(Duration::from_millis(250), crate::spec::StopSignal::Term)
-        .await;
+    target.stop(crate::spec::StopSignal::Term);
 
     let escapees = std::mem::take(&mut target.retained);
     // The leader dies to its own TERM handler, mimicking the loop's wait branch.
@@ -286,9 +281,8 @@ async fn descendants_are_reaped_when_the_leader_exits_first() -> eyre::Result<()
         RunId::new(13),
         escapees.clone(),
         None,
-        Some(tokio::time::Instant::now() + Duration::from_millis(250)),
-    )
-    .await;
+        Some(std::time::Instant::now() + Duration::from_millis(250)),
+    );
 
     // SIGKILL delivery is asynchronous; give the kernel a moment to reap.
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -299,7 +293,7 @@ async fn descendants_are_reaped_when_the_leader_exits_first() -> eyre::Result<()
         if all_gone || std::time::Instant::now() >= deadline {
             break all_gone;
         }
-        tokio::time::sleep(Duration::from_millis(25)).await;
+        std::thread::sleep(Duration::from_millis(25));
     };
 
     // Best-effort cleanup so a regression does not leak the fixture.
@@ -319,11 +313,11 @@ async fn descendants_are_reaped_when_the_leader_exits_first() -> eyre::Result<()
     Ok(())
 }
 
-/// Dropping the owner of a direct child that was never reaped, as a run that loses its task
-/// does, sweeps the descendants the child forked, including ones that already escaped the
-/// process group, and leaves the child reaped.
-#[tokio::test]
-async fn dropping_an_unreaped_direct_child_sweeps_and_reaps_it() -> eyre::Result<()> {
+/// The owner of a direct child whose run's task is gone, as when a shutdown abandons the run,
+/// sweeps the descendants the child forked, including ones that already escaped the process
+/// group, and reaps the child.
+#[test]
+fn an_owner_whose_task_is_gone_sweeps_and_reaps_its_child() -> eyre::Result<()> {
     use std::os::unix::process::CommandExt as _;
 
     let fixture_dir = crate::test_util::unique_tmp_dir("owner-drop-sweep");
@@ -336,7 +330,6 @@ async fn dropping_an_unreaped_direct_child_sweeps_and_reaps_it() -> eyre::Result
          bash -c 'echo $$ > \"$MICROMUX_ESCAPEE_PID\"; sleep 120 & \
                   : > \"$MICROMUX_READY\"; wait' & \
          wait";
-    let registrations = Registrations::new()?;
     let child = std::process::Command::new("bash")
         .args(["-c", script])
         .env("MICROMUX_READY", &ready)
@@ -344,7 +337,20 @@ async fn dropping_an_unreaped_direct_child_sweeps_and_reaps_it() -> eyre::Result
         .process_group(0)
         .spawn()?;
     let root = i32::try_from(child.id())?;
-    let owner = RunChild::new(child, registrations, None, None, &"svc".to_string());
+    // The run's task is gone from the start: nobody sends a request.
+    let (_, requests) = std::sync::mpsc::channel();
+    let (reports, _) = tokio::sync::mpsc::unbounded_channel();
+    let owner = super::owner::Owner::new(super::owner::OwnerParams {
+        child,
+        requests,
+        finish: super::super::owner::Finish {
+            cleanup: None,
+            fence: None,
+            reports,
+        },
+        service_id: &"svc".to_string(),
+        run_id: RunId::new(1),
+    });
 
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while !ready.exists() && std::time::Instant::now() < deadline {
@@ -352,7 +358,7 @@ async fn dropping_an_unreaped_direct_child_sweeps_and_reaps_it() -> eyre::Result
     }
     let escapee_pid: i32 = fs::read_to_string(&escapee_pid_file)?.trim().parse()?;
 
-    drop(owner);
+    let owning = std::thread::spawn(move || owner.run());
 
     // The kills are synchronous but the deaths and the reap are not; `ESRCH` proves each
     // process is fully retired, the child included, which only its reap retires.
@@ -361,7 +367,7 @@ async fn dropping_an_unreaped_direct_child_sweeps_and_reaps_it() -> eyre::Result
     };
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while !(gone(escapee_pid) && gone(root)) && std::time::Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(25)).await;
+        std::thread::sleep(Duration::from_millis(25));
     }
     let escapee_gone = gone(escapee_pid);
     let child_reaped = gone(root);
@@ -369,14 +375,17 @@ async fn dropping_an_unreaped_direct_child_sweeps_and_reaps_it() -> eyre::Result
     // Best-effort cleanup so a regression does not leak the fixture.
     let _ = nix::sys::signal::kill(Pid::from_raw(escapee_pid), Signal::SIGKILL);
     let _ = fs::remove_dir_all(&fixture_dir);
+    owning
+        .join()
+        .map_err(|_| eyre::eyre!("the owner's thread panicked"))?;
 
     eyre::ensure!(
         escapee_gone,
-        "escapee {escapee_pid} survived the sweep of its lost owner"
+        "escapee {escapee_pid} survived the sweep of a run whose task is gone"
     );
     eyre::ensure!(
         child_reaped,
-        "the child {root} of a lost owner was not reaped"
+        "the child {root} of a run whose task is gone was not reaped"
     );
     Ok(())
 }
@@ -390,8 +399,8 @@ async fn dropping_an_unreaped_direct_child_sweeps_and_reaps_it() -> eyre::Result
 /// SIGTERM pass unnoticed. Its single background sleep is forked before the
 /// readiness handshake, so the expansion observes it deterministically; the
 /// sleep itself bounds the fixture should a failing run leave it behind.
-#[tokio::test]
-async fn kill_verification_reaps_surviving_descendants() -> eyre::Result<()> {
+#[test]
+fn kill_verification_reaps_surviving_descendants() -> eyre::Result<()> {
     use std::os::unix::process::ExitStatusExt as _;
 
     let fixture_dir = crate::test_util::unique_tmp_dir("kill-verification");
@@ -430,8 +439,7 @@ async fn kill_verification_reaps_surviving_descendants() -> eyre::Result<()> {
         }],
         None,
         None,
-    )
-    .await;
+    );
     let worker_swept = survivors.iter().any(|survivor| survivor.pid == worker_pid);
 
     // The child is ours, so its death is observable via try_wait. The deadline
@@ -441,11 +449,11 @@ async fn kill_verification_reaps_surviving_descendants() -> eyre::Result<()> {
     let mut status = None;
     while status.is_none() && std::time::Instant::now() < deadline {
         status = child.try_wait()?;
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        std::thread::sleep(Duration::from_millis(50));
     }
 
     // The verification tail must observe the deaths and return without incident.
-    verify_reaped(&"svc".to_string(), RunId::new(11), survivors).await;
+    verify_reaped(&"svc".to_string(), RunId::new(11), survivors);
 
     // The worker reparented on the fixture's death; wait for the kernel to
     // fully retire it. `kill -0` is used rather than a stamp read: it keeps
@@ -461,7 +469,7 @@ async fn kill_verification_reaps_surviving_descendants() -> eyre::Result<()> {
                 if gone || std::time::Instant::now() >= deadline {
                     break gone;
                 }
-                tokio::time::sleep(Duration::from_millis(25)).await;
+                std::thread::sleep(Duration::from_millis(25));
             }
         }
         Err(_) => false,

@@ -1,4 +1,4 @@
-//! A run's task, which owns the run from its admission until its process was reaped.
+//! A run's task, which observes the run from its admission until the owner of its processes ended.
 //!
 //! The scheduler admits a run and spawns its task, which:
 //!
@@ -7,11 +7,17 @@
 //!   executed its program;
 //! - reports the start once the process started its command, by the launch deadline: right after
 //!   the spawn for a direct child, on the shim's report for a contained one;
-//! - stops the process once the run is cancelled, force-kills it past the grace period, and reaps
-//!   it;
-//! - for a process that started its command, runs the cleanup, or under a shim that owns the
-//!   cleanup ends the probe before the shim's cleanup and mirrors the cleanup's log;
+//! - asks the owner of the run's processes to stop them once the run is cancelled;
+//! - ends the probe once the service's processes are gone, before the owner's cleanup, and
+//!   mirrors the cleanup's log;
 //! - reports the run's end.
+//!
+//! The task owns no teardown: the process tree is stopped, reaped and cleaned up after by its
+//! owner, a contained run's shim or the launch's thread for a direct one.
+//! A shutdown that stops waiting for the run, or a runtime that ends, takes only the task, and the
+//! owner finishes the teardown on its own.
+//! A contained run's legacy cleanup, for a shim from before the offer, is the one exception, which
+//! the task still starts under a cleanup-only shim.
 //!
 //! It never waits for the scheduler: every notice goes to a queue without a bound, of which a run
 //! sends a few, so a scheduler that is held up elsewhere holds up no teardown.
@@ -25,12 +31,12 @@ use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::{CancellationToken, DropGuard};
 
-use super::platform::{PtySlave, RunChild};
+use super::platform::PtySlave;
 use super::{
-    ChildEvent, Error, HEALTH_TASK_STOP_TIMEOUT, LogReaderHandle, PTY_HANGUP_AFTER_ESCALATION,
-    PtyHandles, Registrations, Spawn, Terminal,
+    ChildEvent, Error, HEALTH_TASK_STOP_TIMEOUT, LogReaderHandle, Owner, PtyHandles, Registrations,
+    RunChild, Spawn, Terminal,
 };
-use crate::cleanup::{CleanupOutcome, LogTail};
+use crate::cleanup::{CleanupOutcome, LogMirror};
 use crate::containment::{PendingStart, Report};
 use crate::model::RunSink;
 use crate::scheduler::{ProcessEvent, RunEnd, RunId, ServiceID};
@@ -43,10 +49,6 @@ use crate::service::{Service, SpawnWorkingDirectory};
 /// host or a wedged shim as a failed start, while the run still owns whatever the launch starts
 /// late.
 pub(in crate::scheduler) const LAUNCH_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// The margin a shim that owns the cleanup gets for the forced sweep after a timed-out cleanup
-/// and for its exit, see [`owned_cleanup_budget`].
-const OWNED_CLEANUP_MARGIN: Duration = Duration::from_secs(5);
 
 /// Where a run locks the fence of the resource its service needs.
 pub(in crate::scheduler) struct FenceSource {
@@ -162,10 +164,10 @@ impl Notices {
 enum Exec {
     /// A contained run's shim has not reported yet.
     Pending,
-    /// The command started, under a shim that reported owning the run's cleanup when
-    /// `shim_owns_cleanup` says so.
+    /// The command started, and the owner of the run's processes, a shim that reported owning the
+    /// cleanup or a direct child's owner, runs the run's cleanup when `owner_cleans_up` says so.
     Started {
-        shim_owns_cleanup: bool,
+        owner_cleans_up: bool,
     },
     Failed,
 }
@@ -175,19 +177,11 @@ impl Exec {
         matches!(self, Self::Started { .. })
     }
 
-    fn shim_owns_cleanup(self) -> bool {
+    fn owner_cleans_up(self) -> bool {
         self == Self::Started {
-            shim_owns_cleanup: true,
+            owner_cleans_up: true,
         }
     }
-}
-
-/// A stop the run asked for.
-struct Stop {
-    /// When the stop is overdue, which force-kills a process unless its shim may own the cleanup.
-    kill_deadline: Option<tokio::time::Instant>,
-    /// Whether the deadline passed, or the stop was forceful already.
-    overdue: bool,
 }
 
 #[expect(
@@ -217,22 +211,23 @@ async fn run(params: RunParams) {
 
     // Every registration with the runtime comes before the launch spawns anything, since one that
     // failed after the spawn would leave the child without an owner.
+    // The task keeps the supervisor's end of a contained run's channel, so losing the task closes
+    // it at once, whatever the launch's thread is doing; the launch gets only the shim's end.
     // The shim of a service with a cleanup finds the offer of it as it starts.
-    let offered = shim.is_some() && service.spec.cleanup.is_some();
     let registered = shim
         .map(|shim| {
-            let start = PendingStart::new(shim)?;
-            if offered {
-                start.offer_cleanup(run_id.get())?;
+            let (lifecycle, start) = PendingStart::new(shim)?;
+            if service.spec.cleanup.is_some() {
+                lifecycle.offer_cleanup(run_id.get())?;
             }
-            Ok(start)
+            Ok((lifecycle, start))
         })
         .transpose()
         .map_err(|err: std::io::Error| {
             Error::operation("failed to create the containment channel", err)
         })
-        .and_then(|start| Ok((start, Registrations::new()?)));
-    let (start, registrations) = match registered {
+        .and_then(|channel| Ok((channel, Registrations::new()?)));
+    let (channel, registrations) = match registered {
         Ok(registered) => registered,
         Err(err) => {
             notices.fail_launch(err);
@@ -240,9 +235,12 @@ async fn run(params: RunParams) {
             return;
         }
     };
+    let (lifecycle, start) = channel.unzip();
 
     // The launch blocks, so it runs on a thread of its own, and the task only waits for its
     // result.
+    // The thread stays the owner of a direct child: it stops it as the task asks, reaps it, and
+    // runs its cleanup, whether or not the task still waits.
     let (launched_tx, mut launched_rx) = oneshot::channel();
     let launch = Launch {
         service: service.clone(),
@@ -259,11 +257,14 @@ async fn run(params: RunParams) {
     let thread = std::thread::Builder::new()
         .name("micromux-launch".to_string())
         .spawn(move || {
-            let launched = launch.run(&launched_tx);
-            // A run whose task is gone drops what its launch started, which hands a child to the
-            // reaper.
-            if launched_tx.send(launched).is_err() {
+            let Launched { result, owner } = launch.run(&launched_tx);
+            // A run whose task is gone drops what its launch started: a shim reads its closed
+            // channel as the stop, and a direct child's owner its closed requests.
+            if launched_tx.send(result).is_err() {
                 tracing::debug!("the run's task is gone before its launch ended");
+            }
+            if let Some(owner) = owner {
+                owner.run();
             }
         });
     if let Err(err) = thread {
@@ -323,13 +324,16 @@ async fn run(params: RunParams) {
     let pid = child.pid();
     let mut handles = Some(handles);
     let mut probe = None;
-    // The start, which a direct child made once its spawn returned.
-    let mut exec = if child.lifecycle().is_some() {
-        Exec::Pending
-    } else {
-        Exec::Started {
-            shim_owns_cleanup: false,
+    // The start, which a direct child made once its spawn returned; the thread that owns a
+    // direct child runs its cleanup.
+    let mut exec = match lifecycle {
+        Some(lifecycle) => {
+            child.attach(lifecycle);
+            Exec::Pending
         }
+        None => Exec::Started {
+            owner_cleans_up: service.spec.cleanup.is_some(),
+        },
     };
     // The shim's reports are read until its start, and from a shim that owns the cleanup until
     // its last.
@@ -341,17 +345,9 @@ async fn run(params: RunParams) {
         .as_ref()
         .and_then(|cleanup| cleanup.files.as_ref())
         .map(|files| files.log.clone());
-    // A shim that was offered the cleanup may own it, until it reports a start without it or a
-    // failure.
-    // Such a shim enforces the service's and the cleanup's timeouts itself, and killing it would
-    // lose the cleanup, so its stop's watchdog only reports an overrun.
-    let may_own_cleanup =
-        |exec: Exec| offered && (exec == Exec::Pending || exec.shim_owns_cleanup());
-    let mut stop: Option<Stop> = None;
+    let mut stopped = false;
     let mut hangup_at: Option<tokio::time::Instant> = None;
     let mut size_open = true;
-    let mut tail_ticks = tokio::time::interval(crate::cleanup::TAIL_INTERVAL);
-    tail_ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let stopping = || shutdown.is_cancelled() || terminate.is_cancelled();
     // Reports the start of a process that started its command, and returns whether it did.
     // A run reports its start only while nothing stops it, and only by its launch deadline: the
@@ -390,28 +386,27 @@ async fn run(params: RunParams) {
                     if exec == Exec::Pending =>
                 {
                     exec = Exec::Started {
-                        shim_owns_cleanup: owns_cleanup,
+                        owner_cleans_up: owns_cleanup,
                     };
                     reading = owns_cleanup;
                 }
                 ChildEvent::Reported(Ok(report)) => {
-                    if let Some(exit_code) = owned.take(report, cleanup_log.as_deref()) {
-                        // The process is gone, so the run is no longer ready.
-                        notices.cleanup_started(exit_code);
-                        // The shim runs the cleanup once the probe ended, on the end of the
-                        // supervisor's requests.
-                        stop_health_task(service_id, &mut probe).await;
-                        if let Some(lifecycle) = child.lifecycle() {
-                            lifecycle.end_requests();
+                    if let Some(exit_code) = owned.take(report, cleanup_log.as_deref(), &sink) {
+                        // The process is gone, so a run with a cleanup is no longer ready.
+                        if service.spec.cleanup.is_some() {
+                            notices.cleanup_started(exit_code);
                         }
+                        // The owner runs the cleanup once the probe ended, on the end of the
+                        // run's requests.
+                        stop_health_task(service_id, &mut probe).await;
+                        child.end_requests();
                     }
                 }
                 ChildEvent::Reported(Err(err)) if exec == Exec::Pending => {
                     exec = Exec::Failed;
                     reading = false;
                     notices.fail_launch(Error::operation("failed to spawn in pty", err));
-                    // A shim that stays after its failure is stopped like any other, so the run
-                    // cannot stay stopping.
+                    // A shim that stays after its failure is asked to stop like any other.
                     terminate.cancel();
                 }
                 // The shim sent all it ever will, or a report it should not have.
@@ -425,55 +420,25 @@ async fn run(params: RunParams) {
                     () = shutdown.cancelled() => {}
                     () = terminate.cancelled() => {}
                 }
-            }, if stop.is_none() && owned.service_end.is_none() => {
-                // The overrun of a shim that may own the cleanup counts from the end of the
-                // cleanup's budget too.
-                let budget = service
-                    .spec
-                    .cleanup
-                    .as_ref()
-                    .filter(|_| may_own_cleanup(exec))
-                    .map_or(Duration::ZERO, |cleanup| owned_cleanup_budget(cleanup.timeout));
-                let kill_deadline = child
-                    .stop(
-                        service_id,
-                        service.spec.stop_grace_period.saturating_add(budget),
-                        service.spec.stop_signal,
-                        exec.shim_owns_cleanup(),
-                    )
-                    .await;
+            }, if !stopped && owned.service_end.is_none() => {
+                // The owner of the run's processes stops them, and the task waits for its
+                // reports without a deadline of its own.
+                hangup_at = child.stop(
+                    service_id,
+                    service.spec.stop_grace_period,
+                    service.spec.stop_signal,
+                    exec.owner_cleans_up(),
+                );
                 notices.killed();
-                // A stop without a force-kill deadline was forceful already.
-                let overdue = kill_deadline.is_none();
-                if overdue {
-                    hangup_at = Some(tokio::time::Instant::now() + PTY_HANGUP_AFTER_ESCALATION);
-                }
-                stop = Some(Stop { kill_deadline, overdue });
+                stopped = true;
             }
             () = &mut deadline, if exec == Exec::Pending && !notices.launch_failed => {
                 notices.fail_launch(Error::LaunchTimedOut(LAUNCH_TIMEOUT));
                 terminate.cancel();
             }
-            () = super::super::sleep_until_some(stop.as_ref().and_then(|stop| stop.kill_deadline)),
-                if stop.as_ref().is_some_and(|stop| !stop.overdue) =>
+            () = super::super::sleep_until_some(hangup_at),
+                if hangup_at.is_some() && owned.service_end.is_none() =>
             {
-                if may_own_cleanup(exec) {
-                    tracing::warn!(
-                        ?pid,
-                        %service_id,
-                        run_id = run_id.get(),
-                        "the containment shim overran its stop and cleanup's budget; it may own \
-                         the cleanup, so it is left to finish"
-                    );
-                } else {
-                    child.escalate();
-                    hangup_at = Some(tokio::time::Instant::now() + PTY_HANGUP_AFTER_ESCALATION);
-                }
-                if let Some(stop) = &mut stop {
-                    stop.overdue = true;
-                }
-            }
-            () = super::super::sleep_until_some(hangup_at), if hangup_at.is_some() => {
                 // A descendant in another session can keep the terminal open past the
                 // escalation, which can keep the child's exit from completing.
                 tracing::warn!(
@@ -489,11 +454,6 @@ async fn run(params: RunParams) {
                 Ok(()) => terminal.resize(*pty_size.borrow_and_update()),
                 Err(_closed) => size_open = false,
             },
-            _ = tail_ticks.tick(), if owned.tail.is_some() => {
-                if let Some(tail) = &mut owned.tail {
-                    tail.poll(&sink);
-                }
-            }
         }
     };
     let reaped_at = tokio::time::Instant::now();
@@ -503,12 +463,12 @@ async fn run(params: RunParams) {
         match child.report_after_exit() {
             Some(Ok(Report::Started { owns_cleanup })) if exec == Exec::Pending => {
                 exec = Exec::Started {
-                    shim_owns_cleanup: owns_cleanup,
+                    owner_cleans_up: owns_cleanup,
                 };
                 reading = owns_cleanup;
             }
             Some(Ok(report)) => {
-                if let Some(exit_code) = owned.take(report, cleanup_log.as_deref()) {
+                if let Some(exit_code) = owned.take(report, cleanup_log.as_deref(), &sink) {
                     notices.cleanup_started(exit_code);
                 }
             }
@@ -520,7 +480,7 @@ async fn run(params: RunParams) {
             Some(Err(_)) | None => reading = false,
         }
     }
-    // The service's end, as the shim that owns the cleanup reported it, or the reap.
+    // The service's end, as the owner that runs the cleanup reported it, or the reap.
     let (exit_code, exited_at) = match &owned.service_end {
         Some(ServiceEnd { exit_code, at }) => (*exit_code, *at),
         None => (exit_code, reaped_at),
@@ -535,28 +495,32 @@ async fn run(params: RunParams) {
 
     // Only a process that started its command has something to clean up, whether or not it
     // started by its deadline.
-    // A shim that owns the cleanup ran it already.
-    // Otherwise the cleanup goes to its shim first, so a supervisor that dies during the reap
-    // below still leaves it to run; the fence goes with it.
+    // An owner that runs the cleanup ran it already.
+    // Otherwise, under a shim from before the offer, the cleanup goes to a cleanup-only shim, so
+    // a supervisor that dies meanwhile still leaves it to run; the fence goes with it.
     let prepared = service
         .spec
         .cleanup
         .clone()
+        .zip(shim)
         .filter(|_| {
             exec == Exec::Started {
-                shim_owns_cleanup: false,
+                owner_cleans_up: false,
             }
         })
-        .map(|spec| {
+        .map(|(spec, shim)| {
             // The process is gone, so the run is no longer ready.
             // The scheduler learns that first, since the cleanup's preparation below can block.
             notices.cleanup_started(exit_code);
             crate::cleanup::CleanupTask {
-                spec,
-                run_generation: run_id.get(),
-                stop_signal: service.spec.stop_signal,
-                environment,
-                working_dir,
+                cleanup: crate::cleanup::Cleanup {
+                    spec,
+                    run_generation: run_id.get(),
+                    stop_signal: service.spec.stop_signal,
+                    environment,
+                    working_dir,
+                },
+                shim,
                 sink: sink.clone(),
                 fence: child.take_fence(),
             }
@@ -564,26 +528,19 @@ async fn run(params: RunParams) {
         });
     // Input stops and the master closes, while the reader drains what the terminal still holds.
     terminal.release();
-    // The kill must land before `Exited`: that event frees the scheduler to start a replacement
-    // or finish a shutdown drain, and neither may outrun live escapees.
-    if let Some(stop) = &stop {
-        child
-            .reap_escapees(service_id, run_id, stop.kill_deadline)
-            .await;
-    }
     stop_health_task(service_id, &mut probe).await;
     let cleanup = if let Some(prepared) = prepared {
         Some(prepared.run().await)
-    } else if exec.shim_owns_cleanup() {
+    } else if exec.owner_cleans_up() {
         // The log is mirrored whole before `Exited`.
-        if let Some(tail) = owned.tail.take() {
-            tail.finish(&sink);
+        if let Some(mirror) = owned.mirror.take() {
+            mirror.finish().await;
         }
-        // A cleanup whose end the shim did not report may have done its work, so it never runs
+        // A cleanup whose end the owner did not report may have done its work, so it never runs
         // again.
         Some(owned.outcome.take().unwrap_or_else(|| {
             CleanupOutcome::failed(
-                "the containment shim ended before it reported how the cleanup ended".to_string(),
+                "the cleanup's owner ended before it reported how the cleanup ended".to_string(),
             )
         }))
     } else {
@@ -599,34 +556,20 @@ async fn run(params: RunParams) {
     });
     // The run has ended, so the resource's fence may go.
     drop(child.take_fence());
-
-    // Best-effort tail: the kills themselves already landed before `Exited`, so a runtime
-    // teardown cutting this short loses only the retry rounds and the leak warning.
-    child.verify_kills(service_id, run_id).await;
 }
 
-/// How long a shim that owns the cleanup may take once the service's processes are gone, before
-/// the supervisor reports the overrun: the probe's stop, the cleanup's timeout, the stop of a
-/// cleanup past it, and a margin for the forced sweep and the shim's exit.
-fn owned_cleanup_budget(timeout: Duration) -> Duration {
-    HEALTH_TASK_STOP_TIMEOUT
-        .saturating_add(timeout)
-        .saturating_add(crate::cleanup::CLEANUP_STOP_GRACE)
-        .saturating_add(OWNED_CLEANUP_MARGIN)
-}
-
-/// When the service's processes were gone, as a shim that owns the cleanup reported.
+/// When the service's processes were gone, as their owner reported.
 struct ServiceEnd {
     exit_code: i32,
     at: tokio::time::Instant,
 }
 
-/// What a shim that owns the run's cleanup reported after its start.
+/// What the owner of the run's processes reported after the start, when it runs the cleanup.
 #[derive(Default)]
 struct OwnedCleanup {
     service_end: Option<ServiceEnd>,
-    /// The mirror of the cleanup's log, from the header on that the shim wrote.
-    tail: Option<LogTail>,
+    /// The mirror of the cleanup's log, from the header on that the owner wrote.
+    mirror: Option<LogMirror>,
     outcome: Option<CleanupOutcome>,
 }
 
@@ -634,9 +577,9 @@ impl OwnedCleanup {
     /// Takes in `report`, and returns the service's exit code when it is the first report of the
     /// service's end.
     ///
-    /// `log` is the cleanup's log, which is mirrored once the shim wrote its header, and never
-    /// opened before, when it still holds the previous cleanup's output.
-    fn take(&mut self, report: Report, log: Option<&Path>) -> Option<i32> {
+    /// `log` is the cleanup's log, which is mirrored into `sink` once the owner wrote its header,
+    /// and never opened before, when it still holds the previous cleanup's output.
+    fn take(&mut self, report: Report, log: Option<&Path>, sink: &RunSink) -> Option<i32> {
         match report {
             Report::ServiceEnded { exit_code } if self.service_end.is_none() => {
                 self.service_end = Some(ServiceEnd {
@@ -646,8 +589,8 @@ impl OwnedCleanup {
                 Some(exit_code)
             }
             Report::LogReady { header_len } => {
-                self.tail = log.and_then(|log| {
-                    LogTail::attach(log, header_len)
+                self.mirror = log.and_then(|log| {
+                    LogMirror::start(log.to_path_buf(), header_len, sink.clone())
                         .inspect_err(|err| {
                             let path = log.display();
                             tracing::warn!(?err, %path, "cannot mirror the cleanup log");
@@ -753,11 +696,18 @@ struct Launch {
     events_tx: mpsc::UnboundedSender<ProcessEvent>,
     size: portable_pty::PtySize,
     fence: Option<FenceSource>,
-    /// The lifecycle channel of a contained launch.
+    /// The shim's end of a contained launch's channel.
     start: Option<PendingStart>,
     registrations: Registrations,
     shutdown: CancellationToken,
     terminate: CancellationToken,
+}
+
+/// What a launch's thread hands the run's task, and what it keeps.
+struct Launched {
+    result: LaunchResult,
+    /// The owner of a direct child, which the thread runs once it handed the result over.
+    owner: Option<Owner>,
 }
 
 /// What a launch ended with.
@@ -781,21 +731,26 @@ struct Spawned {
 
 impl Launch {
     /// Launches the run, unless it was stopped or its task, which waits on `task`, is gone.
-    fn run(self, task: &oneshot::Sender<LaunchResult>) -> LaunchResult {
+    fn run(self, task: &oneshot::Sender<LaunchResult>) -> Launched {
         let mut log_reader = None;
-        let spawned = self.spawn(task, &mut log_reader);
-        LaunchResult {
-            log_reader,
-            spawned,
+        let mut owner = None;
+        let spawned = self.spawn(task, &mut log_reader, &mut owner);
+        Launched {
+            result: LaunchResult {
+                log_reader,
+                spawned,
+            },
+            owner,
         }
     }
 
     /// Spawns the run's process, after it opened the terminal and its reader, whose handle goes
-    /// to `log_reader`.
+    /// to `log_reader`, and hands a direct child's owner to `owner`.
     fn spawn(
         self,
         task: &oneshot::Sender<LaunchResult>,
         log_reader: &mut Option<LogReaderHandle>,
+        owner: &mut Option<Owner>,
     ) -> Result<Option<Spawned>, Error> {
         let Self {
             service,
@@ -867,13 +822,15 @@ impl Launch {
 
         let leader = SessionLeader::of(LeaderParams {
             service: &service,
+            run_id,
             program,
             args,
             environment: &environment,
+            working_dir: &working_dir,
             fence: fence_path.as_deref(),
             start: start.as_ref(),
         });
-        let child = super::platform::spawn_child(
+        let spawned = super::platform::spawn_child(
             &slave,
             Spawn {
                 program: leader.program.as_os_str(),
@@ -883,16 +840,19 @@ impl Launch {
                 start,
                 registrations,
                 fence: fence_lock,
+                cleanup: leader.cleanup,
                 service_id: &service.id,
+                run_id,
             },
         )?;
+        *owner = spawned.owner;
         // The terminal hangs up once the child and what it started are gone, which needs the
         // supervisor's slave closed.
         drop(slave);
         #[cfg(all(test, unix))]
         stalls::wait(&service.id, stalls::Stage::Spawned);
         Ok(Some(Spawned {
-            child,
+            child: spawned.child,
             terminal: connected.terminal,
             handles: connected.handles,
             working_dir,
@@ -904,23 +864,28 @@ impl Launch {
 #[cfg(all(test, unix))]
 mod tests;
 
-/// What the PTY's session leader runs.
+/// What the PTY's session leader runs, and what runs after it.
 struct SessionLeader {
     program: std::path::PathBuf,
     args: Vec<OsString>,
     /// The service's environment, and under containment the variables that carry the command to
     /// its shim.
     env: Vec<(OsString, OsString)>,
+    /// The cleanup of a direct launch, which the leader's owner runs once the leader is gone; a
+    /// contained launch's shim runs its own.
+    cleanup: Option<crate::cleanup::Cleanup>,
 }
 
 /// What [`SessionLeader::of`] needs.
 struct LeaderParams<'a> {
     service: &'a Service,
+    run_id: RunId,
     program: std::path::PathBuf,
     args: &'a [String],
     environment: &'a HashMap<String, String>,
+    working_dir: &'a SpawnWorkingDirectory,
     fence: Option<&'a Path>,
-    /// The lifecycle channel of a contained launch.
+    /// The shim's end of a contained launch's channel.
     start: Option<&'a PendingStart>,
 }
 
@@ -929,12 +894,26 @@ impl SessionLeader {
     fn of(params: LeaderParams<'_>) -> Self {
         let LeaderParams {
             service,
+            run_id,
             program,
             args,
             environment,
+            working_dir,
             fence,
             start,
         } = params;
+        let cleanup = service
+            .spec
+            .cleanup
+            .clone()
+            .filter(|_| start.is_none())
+            .map(|spec| crate::cleanup::Cleanup {
+                spec,
+                run_generation: run_id.get(),
+                stop_signal: service.spec.stop_signal,
+                environment: environment.clone(),
+                working_dir: working_dir.clone(),
+            });
         let (program, args, carriers) = match start {
             Some(start) => {
                 let shim = crate::containment::wrap(
@@ -962,12 +941,17 @@ impl SessionLeader {
                     .map(|(name, value)| (OsString::from(name), value)),
             )
             .collect();
-        Self { program, args, env }
+        Self {
+            program,
+            args,
+            env,
+            cleanup,
+        }
     }
 }
 
-/// Launches that a test holds up on their thread, and runs that it holds up in their task, at a
-/// stage of its choice.
+/// Launches and direct children's owners that a test holds up on their thread, and runs that it
+/// holds up in their task, at a stage of its choice.
 #[cfg(all(test, unix))]
 pub(in crate::scheduler) mod stalls {
     use parking_lot::{Condvar, Mutex};
@@ -982,6 +966,9 @@ pub(in crate::scheduler) mod stalls {
         Spawned,
         /// Once the run's probe ended, so the run's next step waits.
         ProbeStopped,
+        /// Once a direct run's process exited, so its owner neither kills what the stop left
+        /// behind nor reaps the process yet.
+        Teardown,
     }
 
     static STALLED: Mutex<Vec<(String, Stage)>> = Mutex::new(Vec::new());
@@ -1025,8 +1012,8 @@ pub(in crate::scheduler) mod stalls {
         }
     }
 
-    /// Blocks while the launches of `service_id` are held up at `stage`.
-    pub(super) fn wait(service_id: &str, stage: Stage) {
+    /// Blocks while the launches or owners of `service_id` are held up at `stage`.
+    pub(in crate::scheduler) fn wait(service_id: &str, stage: Stage) {
         let mut stalled = STALLED.lock();
         while stalled
             .iter()

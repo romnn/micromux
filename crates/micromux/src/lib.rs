@@ -773,6 +773,22 @@ impl Micromux {
     /// moved into the runner future and never leaves the core, so adapters can only read the model
     /// or send commands. `Arc<Self>` makes the future `'static`, so the caller can `tokio::spawn` it
     /// while holding the handles.
+    ///
+    /// # Shutdown
+    ///
+    /// Cancelling `shutdown` stops every run, and the runner returns once every run ended, its
+    /// processes stopped and its cleanup done, or once a deadline passed, which the longest stop
+    /// grace period and cleanup timeout of the running services bound.
+    /// The deadline ends only the wait: the runner owns no teardown, which goes on with the owner
+    /// of each run's processes.
+    ///
+    /// - Under containment, see [`containment::enable`], the owner is the service's shim, a
+    ///   process of its own, which stops the service and runs its cleanup even once the host
+    ///   process exited.
+    /// - Without it, the owner is a thread of the host process, which goes on once the runner
+    ///   returned and the runtime was dropped, but not past the host process's exit.
+    ///   A host that exits at once can leave a service's processes running and its cleanup
+    ///   undone, a process whose spawn returned just before the exit included.
     pub fn start(
         self: Arc<Self>,
         shutdown: CancellationToken,

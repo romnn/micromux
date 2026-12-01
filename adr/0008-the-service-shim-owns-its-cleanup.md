@@ -1,6 +1,6 @@
 # 8. The service's shim owns its cleanup from the command's start, and the supervisor only observes it
 
-**Status:** accepted · **Date:** 2026-12-01 · supersedes A10 of [ADR 6](0006-shared-resource-reservations.md), as [ADR 7](0007-reservations-are-requests-to-run.md) carries it over, for launches whose shim owns the cleanup
+**Status:** accepted · **Date:** 2026-12-01 · supersedes A10 of [ADR 6](0006-shared-resource-reservations.md), as [ADR 7](0007-reservations-are-requests-to-run.md) carries it over, for launches whose shim owns the cleanup · the watchdog, in its decision below, C3, and C5 for services without a cleanup, is superseded by [ADR 9](0009-the-owner-of-a-runs-processes-finishes-its-teardown.md)
 
 ## Context
 
@@ -101,8 +101,8 @@ A better liveness check, or an acknowledged handoff, still leaves a moment in wh
 
 - `crates/micromux/src/containment/lifecycle.rs`: the records, `PendingStart::offer_cleanup`, `Lifecycle::request_stop`, `Lifecycle::end_requests`, `ShimEnd::next_request`
 - `crates/micromux/src/containment/shim/mod.rs`: `run`, `start`, `lock_owned_cleanup`, `finish_owned`, `wait_for_the_end_of_requests`, `Placement`, `clean_up`, `stop_group`
-- `crates/micromux/src/scheduler/pty/run/mod.rs`: the offer, `OwnedCleanup`, the diagnostic watchdog, `Probe`
+- `crates/micromux/src/scheduler/pty/run/mod.rs`: the offer, `OwnedCleanup`, `Probe`
 - `crates/micromux/src/health_check/mod.rs`: `run_loop`'s check before a probe
-- `crates/micromux/src/cleanup/mod.rs`: `LogTail::attach`; `crates/micromux/src/cleanup/unix.rs`: `try_lock`, `record_deadline`
+- `crates/micromux/src/cleanup/mod.rs`: `LogMirror`; `crates/micromux/src/cleanup/unix.rs`: `try_lock`, `record_deadline`
 - `crates/micromux-cli/tests/containment.rs` and `crates/micromux/src/scheduler/pty/run/tests.rs`
 - Issues #138 and #147
