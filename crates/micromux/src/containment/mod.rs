@@ -46,6 +46,8 @@
 //!   for (see [`crate::wait_for_previous_cleanups`]); a shim that cannot take it starts nothing.
 //! - It runs the command in a process group of its own, which on the terminal is the foreground
 //!   group, so no stop of the command signals the shim.
+//!   A `Ctrl-Z` typed into the terminal stops that group, unlike the shim's orphaned one, so the
+//!   shim continues it.
 //! - Once the command's processes are gone, stopped or on their own, it reports their end and
 //!   waits until the supervisor ends its requests by shutting its end down for writing, which it
 //!   does once the run's probe ended; a closed channel ends them too.

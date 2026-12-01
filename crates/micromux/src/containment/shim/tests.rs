@@ -463,3 +463,43 @@ fn stop_a_worker_re_parented_away() -> eyre::Result<()> {
     assert!(worker_gone, "the worker outlived the stop");
     Ok(())
 }
+
+/// A command that `SIGTSTP` stopped, as a `Ctrl-Z` typed into its terminal does, is continued:
+/// in a group of its own the signal stops it, where in the shim's group it never did.
+#[test]
+fn a_command_stopped_from_its_terminal_is_continued() -> eyre::Result<()> {
+    let status = in_own_process("continue_a_command_stopped_from_its_terminal")?;
+
+    assert!(status.success(), "the command stayed stopped: {status}");
+    Ok(())
+}
+
+/// Starts a command in a group of its own that stops itself with `SIGTSTP`, and reaps it until it
+/// exits.
+///
+/// It runs only in the process of [`a_command_stopped_from_its_terminal_is_continued`].
+#[test]
+fn continue_a_command_stopped_from_its_terminal() -> eyre::Result<()> {
+    if std::env::var_os(IN_OWN_PROCESS).is_none() {
+        return Ok(());
+    }
+    let directory = tempfile::tempdir()?;
+    let mut command = std::process::Command::new("sh");
+    command
+        .args(["-c", "kill -TSTP $$; echo continued > continued"])
+        .current_dir(directory.path());
+    let child = spawn(&mut command, Placement::OwnGroup)?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut ended = None;
+    while ended.is_none() && Instant::now() < deadline {
+        reap(child.pid, &mut ended);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    assert!(matches!(ended, Some(Ended::Exited(0))), "{ended:?}");
+    assert_eq!(
+        std::fs::read_to_string(directory.path().join("continued"))?,
+        "continued\n"
+    );
+    Ok(())
+}

@@ -35,6 +35,7 @@ A better liveness check, or an acknowledged handoff, still leaves a moment in wh
   It stays lethal for confirmed legacy starts and confirmed exec failures.
   The shim enforces the service's and the cleanup's timeouts itself.
 - **Workloads run in process groups of their own.** The service leads a group of its own, which is the terminal's foreground group, so the terminal's signals reach it as before.
+  Unlike the shim's group, that group is not orphaned, so a `Ctrl-Z` typed into the terminal stops the service; the shim continues it with its group at once, as nothing else would.
   The cleanup leads a session of its own, so it runs without a terminal, as a cleanup always has: in the shim's session it could open the service's terminal and stop on reading it.
   The shim's sweeps, graceful and forced, and its fallback without a process table target those groups, never the shim's.
 - **The lock fails the launch.** A shim that cannot take the cleanup lock reports a failed start and runs nothing.

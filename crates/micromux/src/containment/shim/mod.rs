@@ -1030,10 +1030,21 @@ fn hung_up(fd: BorrowedFd<'_>) -> bool {
 /// child is left, which on Linux also covers adopted orphans.
 ///
 /// It waits for any child, whatever its process group, as a command in a group of its own is.
+/// A child that `SIGTSTP` stopped, as a `Ctrl-Z` typed into the service's terminal does, is
+/// continued with its group: nothing else would continue it, and in the shim's own group the
+/// signal never stopped a command.
 fn reap(child: Option<Pid>, ended: &mut Option<Ended>) -> bool {
     loop {
-        match rustix::process::wait(WaitOptions::NOHANG) {
+        match rustix::process::wait(WaitOptions::NOHANG | WaitOptions::UNTRACED) {
             Ok(Some((pid, status))) => {
+                if status.stopping_signal() == Some(Signal::SIGTSTP as i32)
+                    && let Ok(group) = rustix::process::getpgid(Some(pid))
+                {
+                    let _ = nix::sys::signal::killpg(
+                        nix::unistd::Pid::from_raw(group.as_raw_nonzero().get()),
+                        Signal::SIGCONT,
+                    );
+                }
                 if Some(pid) == child {
                     *ended = exit_of(status).or(*ended);
                 }
