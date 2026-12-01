@@ -445,6 +445,23 @@ const WORKER: &str = indoc::indoc! {r#"
     until (-e "release") { select(undef, undef, undef, 0.05); }
 "#};
 
+/// A script for `perl` that notes each delivery of the signal its argument names in `signals`,
+/// starts [`WORKER`], writes its pid to `svc.pid`, and exits once `release` exists.
+///
+/// A shell script could miss the stop on macOS, whose `sh` is bash 3.2.
+/// The shim signals the shell's running `sleep` before the shell, since the process table there
+/// lists the newest process first.
+/// A trapped SIGINT that reaches bash 3.2 after it reaped that `sleep`, but before its wait
+/// returned, never runs the trap.
+const SERVICE: &str = indoc::indoc! {r#"
+    my $signal = $ARGV[0];
+    $SIG{$signal} = sub { open(my $f, ">>", "signals"); print $f "$signal\n"; close $f; };
+    my $worker = fork() // die "cannot fork: $!";
+    exec("perl", "-MPOSIX", "./worker.pl", $signal) if $worker == 0;
+    open(my $f, ">", "svc.pid"); print $f $$; close $f;
+    until (-e "release") { select(undef, undef, undef, 0.05); }
+"#};
+
 /// Stops a service whose stop signal is `signal`, and kills the supervisor once the shim
 /// delivered that stop to the service and to a worker that detached into a session of its own,
 /// so the supervisor's death and the terminal's hangup reach the shim during the stop.
@@ -455,22 +472,14 @@ const WORKER: &str = indoc::indoc! {r#"
 fn stop_then_kill_the_supervisor(signal: &str) -> eyre::Result<()> {
     let directory = tempfile::tempdir()?;
     std::fs::write(directory.path().join("worker.pl"), WORKER)?;
-    std::fs::write(
-        directory.path().join("graceful.sh"),
-        indoc::formatdoc! {"
-            trap 'echo {signal} >> signals' {signal}
-            perl -MPOSIX ./worker.pl {signal} &
-            echo $$ > svc.pid
-            while [ ! -e release ]; do sleep 0.05; done
-        "},
-    )?;
+    std::fs::write(directory.path().join("service.pl"), SERVICE)?;
     std::fs::write(
         directory.path().join("micromux.yaml"),
         indoc::formatdoc! {r#"
             version: 1
             services:
               svc:
-                command: ["sh", "./graceful.sh"]
+                command: ["perl", "./service.pl", "{signal}"]
                 stop_signal: SIG{signal}
                 stop_grace_period: 60s
         "#},
