@@ -49,8 +49,8 @@
 //! - Once the command's processes are gone, stopped or on their own, it reports their end and
 //!   waits until the supervisor ends its requests by shutting its end down for writing, which it
 //!   does once the run's probe ended; a closed channel ends them too.
-//!   Then it runs the cleanup in a group of its own, frames the cleanup's log, and reports how
-//!   the cleanup ended, before it lets go of the lock.
+//!   Then it runs the cleanup in a session of its own, without the service's terminal, frames the
+//!   cleanup's log, and reports how the cleanup ended, before it lets go of the lock.
 //!
 //! A shim offered nothing, as by a supervisor from before the offer, runs the cleanup only once
 //! it stopped the service's processes after the supervisor died.

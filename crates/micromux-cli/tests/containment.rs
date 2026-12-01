@@ -978,6 +978,7 @@ fn shims_hold_the_cleanup_lock_through_the_whole_teardown() -> eyre::Result<()> 
 
 /// A service stopped while its supervisor lives is cleaned up exactly once, by its shim once the
 /// supervisor ended its requests, before the run reads as exited.
+/// The cleanup runs without a terminal, though the service ran on one.
 #[test]
 fn a_stopped_services_cleanup_runs_once_by_the_live_supervisor() -> eyre::Result<()> {
     let directory = tempfile::tempdir()?;
@@ -989,7 +990,10 @@ fn a_stopped_services_cleanup_runs_once_by_the_live_supervisor() -> eyre::Result
               svc:
                 command: ["sh", "-c", "echo $$ > svc.pid; exec sleep 300"]
                 cleanup:
-                  command: ["sh", "-c", "echo cleaned >> cleanups"]
+                  command:
+                    - sh
+                    - -c
+                    - if (true < /dev/tty) 2> /dev/null; then echo on a terminal; else echo cleaned; fi >> cleanups
         "#},
     )?;
     let state = CleanupState::of(directory.path())?;

@@ -34,7 +34,8 @@ A better liveness check, or an acknowledged handoff, still leaves a moment in wh
 - **The watchdog reports, and kills only what owns no cleanup.** From the moment an offered shim could own the cleanup, that is an offered launch with no confirmed start without it and no confirmed failure, the supervisor's stop watchdog only logs an overrun of the whole budget.
   It stays lethal for confirmed legacy starts and confirmed exec failures.
   The shim enforces the service's and the cleanup's timeouts itself.
-- **Workloads run in process groups of their own.** The service and the cleanup each lead a group of their own, and the service's group is the terminal's foreground group, so the terminal's signals reach it as before.
+- **Workloads run in process groups of their own.** The service leads a group of its own, which is the terminal's foreground group, so the terminal's signals reach it as before.
+  The cleanup leads a session of its own, so it runs without a terminal, as a cleanup always has: in the shim's session it could open the service's terminal and stop on reading it.
   The shim's sweeps, graceful and forced, and its fallback without a process table target those groups, never the shim's.
 - **The lock fails the launch.** A shim that cannot take the cleanup lock reports a failed start and runs nothing.
   A wait for a busy lock gives up on the supervisor's stop or death.

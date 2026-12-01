@@ -466,16 +466,21 @@ enum Placement {
     /// cleanup that follows.
     /// On the shim's terminal it is the foreground group, which the terminal's signals reach.
     OwnGroup,
+    /// In a session of its own, and so in a group of its own, without a controlling terminal, as
+    /// the cleanup that the shim owns runs: the service's terminal cannot stop it.
+    OwnSession,
 }
 
 /// Spawns `command` where `placement` says.
 fn spawn(command: &mut std::process::Command, placement: Placement) -> std::io::Result<Workload> {
-    if let Placement::OwnGroup = placement {
-        lead_own_group(command);
+    match placement {
+        Placement::SharedGroup => {}
+        Placement::OwnGroup => lead_own_group(command),
+        Placement::OwnSession => lead_own_session(command),
     }
     let child = command.spawn()?;
     let group = match placement {
-        Placement::OwnGroup => Some(child.id()),
+        Placement::OwnGroup | Placement::OwnSession => Some(child.id()),
         // The shim's group is the command's only when the shim leads it, as the session leader
         // of a PTY or a probe in a group of its own does; otherwise it is the caller's.
         Placement::SharedGroup => (rustix::process::getpgrp() == rustix::process::getpid())
@@ -517,6 +522,21 @@ fn lead_own_group(command: &mut std::process::Command) {
     )]
     unsafe {
         std::os::unix::process::CommandExt::pre_exec(command, hook);
+    }
+}
+
+/// Has `command` lead a session of its own, which leaves it without a controlling terminal.
+fn lead_own_session(command: &mut std::process::Command) {
+    #[expect(
+        unsafe_code,
+        reason = "the hook makes one async-signal-safe call and allocates nothing, as code between \
+                  fork and exec must while the shim's signal thread runs"
+    )]
+    unsafe {
+        std::os::unix::process::CommandExt::pre_exec(command, || {
+            rustix::process::setsid()?;
+            Ok(())
+        });
     }
 }
 
@@ -737,7 +757,7 @@ fn finish_owned(
         args.stop_signal,
         &args.carriers,
         log,
-        Placement::OwnGroup,
+        Placement::OwnSession,
     );
     lifecycle.report_cleanup(&ending);
     status(*ended)
