@@ -521,8 +521,20 @@ impl App {
         }
     }
 
+    /// Whether `anchor` names a log record whose stream was replaced.
+    fn anchor_replaced(&self, pane: TextPane, anchor: TextAnchor) -> bool {
+        let LineKey::Record(record_line) = anchor.line else {
+            return false;
+        };
+        pane == TextPane::Logs
+            && self
+                .state
+                .shown_log()
+                .is_some_and(|shown| shown.log.is_replaced(record_line.record))
+    }
+
     /// The selection placed on the rows its pane draws now, in text order, or `None` when its
-    /// pane no longer shows the text it was made in.
+    /// pane no longer shows the text it was made in or a replaced stream left nothing of it.
     fn placed(&self) -> Option<(&Selection, Placed)> {
         let selection = self.mouse.selection.as_ref()?;
         let pane = selection.context.pane;
@@ -549,12 +561,22 @@ impl App {
                 col: END_OF_LINE,
             })
         };
+        let empty = selection.caret || end.is_none_or(|end| end < start);
+        // Gone with its stream, a selection ends, and so does a drag making it, rather than
+        // going on over the new records.
+        if empty
+            && [selection.anchor, selection.head]
+                .into_iter()
+                .any(|end| self.anchor_replaced(pane, end))
+        {
+            return None;
+        }
         Some((
             selection,
             Placed {
                 start,
                 end: end.unwrap_or(start),
-                empty: selection.caret || end.is_none_or(|end| end < start),
+                empty,
             },
         ))
     }

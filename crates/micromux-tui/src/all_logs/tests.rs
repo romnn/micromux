@@ -772,11 +772,12 @@ fn a_record_is_found_by_its_service_and_sequence_however_the_roster_changes() ->
 #[test]
 fn a_dropped_record_gives_way_to_the_next_record_in_the_shown_order() -> eyre::Result<()> {
     let services = [service("api"), service("web")];
+    // web's stream is made first, so the order of the streams is not that of the IDs.
     let mut all_logs = built(
         &services,
         &[
-            ("api", &[(5, 100, "a5")]),
             ("web", &[(2, 100, "w2"), (3, 100, "w3")]),
+            ("api", &[(5, 100, "a5")]),
         ],
     );
     assert_eq!(lines(&all_logs), ["api │ a5", "web │ w2", "web │ w3"]);
@@ -1068,5 +1069,35 @@ async fn a_selection_copies_tagged_lines_and_stays_while_another_service_is_sele
             api │ api first
             web │ web second"})
     );
+    Ok(())
+}
+
+/// What pointed at a record of a service that left moves to the record now in its place in the
+/// order the pane showed it, by the service's ID.
+#[test]
+fn a_record_of_a_service_that_left_gives_way_to_the_next_record_in_the_shown_order()
+-> eyre::Result<()> {
+    let services = [service("api"), service("web"), service("zzz")];
+    let mut all_logs = built(
+        &services,
+        &[
+            ("api", &[(1, 100, "a1")]),
+            ("web", &[(2, 100, "w2")]),
+            ("zzz", &[(3, 100, "z3")]),
+        ],
+    );
+    let w2 = all_logs
+        .log
+        .record_line(1)
+        .ok_or_eyre("the text has no second line")?;
+
+    // web leaves the roster.
+    let services = [service("api"), service("zzz")];
+    all_logs.retain_services(|id| id != "web");
+    all_logs.render_text(&services, false, 80);
+    assert_eq!(lines(&all_logs), ["api │ a1", "zzz │ z3"]);
+
+    // z3, which went after w2, takes its place.
+    assert_eq!(all_logs.log.find_record_line(w2), Err(1));
     Ok(())
 }

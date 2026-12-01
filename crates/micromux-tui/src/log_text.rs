@@ -54,14 +54,15 @@ impl RecordKey {
     }
 }
 
-/// A service whose records a text shows.
+/// A service whose records a text shows, or showed.
 #[derive(Debug)]
 pub(crate) struct TextService {
     /// The service's ID, which orders its records among those other services captured at the
     /// same time.
     pub id: String,
-    /// The stream the service's records were read from.
-    pub stream: LogStreamId,
+    /// The stream the service's records were read from, or `None` while it shows none, as after
+    /// it left.
+    pub stream: Option<LogStreamId>,
 }
 
 /// Where a record goes among the records of a text: by capture time, then by service ID, then by
@@ -71,6 +72,17 @@ pub(crate) struct Order<'a> {
     timestamp_unix_ms: u64,
     service: &'a str,
     seq: u64,
+}
+
+impl<'a> Order<'a> {
+    /// Where `key` of the service with ID `service` goes.
+    pub(crate) fn of(key: RecordKey, service: &'a str) -> Self {
+        Self {
+            timestamp_unix_ms: key.timestamp_unix_ms,
+            service,
+            seq: key.id.seq,
+        }
+    }
 }
 
 /// Where a record starts in the text.
@@ -135,7 +147,7 @@ pub(crate) struct LogText {
     /// The ordinal of each record.
     ordinals: HashMap<RecordId, u64>,
     /// The services the records come from, by the number their keys name them by, including
-    /// services that have no records.
+    /// services that have no records and those that left, whose records still have a place.
     services: HashMap<u32, TextService>,
     next_ordinal: u64,
     pub line_index: RenderedLineIndex,
@@ -222,28 +234,20 @@ impl LogText {
     }
 
     /// Where `key` goes among the text's records.
-    ///
-    /// A record of a replaced stream goes before the records its service captured at the same
-    /// time, since its sequence counts in another stream.
     pub(crate) fn order(&self, key: RecordKey) -> Order<'_> {
-        Order {
-            timestamp_unix_ms: key.timestamp_unix_ms,
-            service: self
-                .services
-                .get(&key.id.service)
-                .map_or("", |service| service.id.as_str()),
-            seq: if self.is_replaced(key) { 0 } else { key.id.seq },
-        }
+        let service = self.services.get(&key.id.service);
+        Order::of(key, service.map_or("", |service| service.id.as_str()))
     }
 
     /// Whether the stream `key`'s record was read from was replaced, as when the attached session
     /// is, so the text shows another stream of its service.
     ///
-    /// A service the text no longer shows replaced nothing; its records were only dropped.
+    /// A service that left replaced nothing; its records were only dropped.
     pub(crate) fn is_replaced(&self, key: RecordKey) -> bool {
         self.services
             .get(&key.id.service)
-            .is_some_and(|service| service.stream != key.id.stream)
+            .and_then(|service| service.stream)
+            .is_some_and(|stream| stream != key.id.stream)
     }
 
     /// Whether the text was laid out, as building it does.
@@ -285,12 +289,7 @@ impl LogText {
         wrap: bool,
         width: u16,
     ) {
-        self.rebuild_lines(
-            records.into_iter().map(|record| tagged_lines(&record)),
-            services,
-            wrap,
-            width,
-        );
+        self.rebuild_lines(records.into_iter().map(tagged_lines), services, wrap, width);
     }
 
     /// Cuts out the records `keep` rejects and appends `records`, each line led by its record's
@@ -302,10 +301,7 @@ impl LogText {
         keep: impl Fn(RecordKey) -> bool,
         records: impl IntoIterator<Item = TaggedRecord<'a>>,
     ) {
-        self.edit_lines(
-            keep,
-            records.into_iter().map(|record| tagged_lines(&record)),
-        );
+        self.edit_lines(keep, records.into_iter().map(tagged_lines));
     }
 
     /// Appends `records`, each line led by its record's tag, laying out only the new lines.
@@ -315,7 +311,7 @@ impl LogText {
         &mut self,
         records: impl IntoIterator<Item = TaggedRecord<'a>>,
     ) {
-        self.extend_lines(records.into_iter().map(|record| tagged_lines(&record)));
+        self.extend_lines(records.into_iter().map(tagged_lines));
     }
 
     /// Cuts out the records `keep` rejects, with their lines and rows, and returns the lines cut
@@ -460,7 +456,16 @@ impl LogText {
                 (start.first_line + key.line).min(end.saturating_sub(1).max(start.first_line))
             );
         }
-        let place = self.order(key.record);
+        // A record of a replaced stream goes before the records its service captured at the same
+        // time, since its sequence counts in another stream.
+        let place = Order {
+            seq: if self.is_replaced(key.record) {
+                0
+            } else {
+                key.record.id.seq
+            },
+            ..self.order(key.record)
+        };
         let record = self
             .record_starts
             .partition_point(|start| self.order(start.key) < place);
@@ -543,8 +548,8 @@ fn next_generation() -> u64 {
 ///
 /// Each record is parsed on its own, so a color one record leaves set never bleeds into the
 /// next, which may come from another service.
-fn tagged_lines(record: &TaggedRecord<'_>) -> (RecordKey, Vec<Line<'static>>) {
-    let &TaggedRecord { key, text, tag } = record;
+fn tagged_lines(record: TaggedRecord<'_>) -> (RecordKey, Vec<Line<'static>>) {
+    let TaggedRecord { key, text, tag } = record;
     let mut lines = parse_ansi(text).lines;
     if lines.is_empty() {
         lines.push(Line::default());

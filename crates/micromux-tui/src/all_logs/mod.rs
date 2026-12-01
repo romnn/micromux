@@ -26,7 +26,7 @@ use ratatui::style::{Color, Stylize as _};
 use ratatui::text::Span;
 
 use crate::cells::{Keep, str_cells, take_cells};
-use crate::log_text::{LogText, RecordId, RecordKey, TaggedRecord, TextService};
+use crate::log_text::{LogText, Order, RecordId, RecordKey, TaggedRecord, TextService};
 use crate::state::{CachedLine, Service, ServiceLog};
 
 /// Widest service name a tag shows in full; a longer one is cut short, so the tags leave the
@@ -181,13 +181,14 @@ impl AllLogs {
         let records = merge(sources(&self.logs, services, numbers, |_| 0)).collect::<Vec<_>>();
         self.last = records.last().map(|record| record.key);
         let tags = &self.tags;
-        let text_services = services
+        // Services that left keep their IDs, which still place what pointed at their records.
+        let text_services = self
+            .numbers
             .iter()
-            .zip(numbers)
-            .filter_map(|(service, number)| {
-                let id = service.snapshot.id.clone();
-                let stream = self.logs.get(&id)?.stream()?;
-                Some((*number, TextService { id, stream }))
+            .map(|(id, number)| {
+                let stream = self.logs.get(id).and_then(ServiceLog::stream);
+                let id = id.clone();
+                (*number, TextService { id, stream })
             })
             .collect();
         self.log.rebuild_tagged(
@@ -416,7 +417,7 @@ fn sources<'a>(
 /// own order.
 ///
 /// The model stamps a service's records with capture times that never go back, so the merged
-/// records come in [`Order`](crate::log_text::Order).
+/// records come in [`Order`].
 fn merge(mut sources: Vec<Source<'_>>) -> impl Iterator<Item = MergedRecord<'_>> {
     std::iter::from_fn(move || {
         // A sidebar holds few services, so the next record is the least of their next ones.
@@ -424,7 +425,7 @@ fn merge(mut sources: Vec<Source<'_>>) -> impl Iterator<Item = MergedRecord<'_>>
             .iter_mut()
             .enumerate()
             .filter_map(|(index, source)| Some((index, source.next_key()?, source.name)))
-            .min_by_key(|(_, key, name)| (key.timestamp_unix_ms, *name, key.id.seq))?;
+            .min_by_key(|(_, key, name)| Order::of(*key, name))?;
         let line = sources.get_mut(index)?.lines.next()?;
         Some(MergedRecord {
             key,

@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
 use micromux::{LogLine, LogStreamId};
 use ratatui::style::Style;
@@ -380,13 +380,11 @@ impl ServicePane {
             carry = left_set;
             Some((RecordKey::of_seq(stream, cached.seq), lines))
         });
-        let services = stream
-            .map(|stream| {
-                let id = self.id.clone();
-                (0, TextService { id, stream })
-            })
-            .into_iter()
-            .collect();
+        let service = TextService {
+            id: self.id.clone(),
+            stream,
+        };
+        let services = HashMap::from([(0, service)]);
         self.text.rebuild_lines(records, services, wrap, wrap_width);
         self.carry_end = carry;
         self.carry_before_last = carry_before_last;

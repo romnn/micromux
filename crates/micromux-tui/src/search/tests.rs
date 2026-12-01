@@ -801,7 +801,7 @@ fn attached_app(all_logs: bool, lines: &[impl AsRef<str>]) -> eyre::Result<App> 
     );
     app.terminal_cols = WIDTH;
     app.terminal_rows = HEIGHT;
-    mirror_new_stream(&mut app, "svc", lines)?;
+    mirror_new_stream(&mut app, "svc", 0, lines)?;
     if all_logs {
         press(&mut app, KeyCode::Char('A'));
     }
@@ -809,10 +809,15 @@ fn attached_app(all_logs: bool, lines: &[impl AsRef<str>]) -> eyre::Result<App> 
     Ok(app)
 }
 
-/// Makes the mirror's entry of service `id` anew with `lines`, numbered from 1, as the mirror
-/// does for a replaced session or a service that joins, and applies the changes that announce
-/// it.
-fn mirror_new_stream(app: &mut App, id: &str, lines: &[impl AsRef<str>]) -> eyre::Result<()> {
+/// Makes the mirror's entry of service `id` anew with `lines`, numbered from 1 and captured at
+/// `timestamp_unix_ms`, as the mirror does for a replaced session or a service that joins, and
+/// applies the changes that announce it.
+fn mirror_new_stream(
+    app: &mut App,
+    id: &str,
+    timestamp_unix_ms: u64,
+    lines: &[impl AsRef<str>],
+) -> eyre::Result<()> {
     let SessionSource::Remote(source) = &app.source else {
         eyre::bail!("the app is not attached");
     };
@@ -835,7 +840,7 @@ fn mirror_new_stream(app: &mut App, id: &str, lines: &[impl AsRef<str>]) -> eyre
             .map(|(seq, line)| micromux::LogLine {
                 seq,
                 run_generation: 1,
-                timestamp_unix_ms: 0,
+                timestamp_unix_ms,
                 line: line.as_ref().to_string(),
             })
             .collect(),
@@ -868,6 +873,7 @@ fn a_replaced_stream_drops_the_selection_and_the_current_match(all_logs: bool) -
     mirror_new_stream(
         &mut app,
         "svc",
+        0,
         &["new line", "new needle", "new needle again"],
     )?;
     let frame = draw(&mut app);
@@ -901,14 +907,17 @@ fn a_paused_view_of_a_replaced_stream_goes_to_the_top(all_logs: bool) -> eyre::R
             .map(|seq| format!("{name} line {seq:03}"))
             .collect::<Vec<_>>()
     };
-    let mut app = attached_app(all_logs, &numbered("old"))?;
+    // The new session's clock reads earlier than the old one's, as after a clock rollback.
+    let mut app = attached_app(all_logs, &[] as &[&str])?;
+    mirror_new_stream(&mut app, "svc", 2_000, &numbered("old"))?;
+    draw(&mut app);
     app.log_view.follow_tail = false;
     app.log_view.scroll_offset = 50;
     let frame = draw(&mut app);
     let top = crate::render::log_view::text_area(app.hits.logs).y;
     assert!(row_text(&frame, top).contains("old line 051"));
 
-    mirror_new_stream(&mut app, "svc", &numbered("new"))?;
+    mirror_new_stream(&mut app, "svc", 1_000, &numbered("new"))?;
     let frame = draw(&mut app);
 
     // The view shows the new first record at its top and still waits for the user to follow.
@@ -947,7 +956,7 @@ async fn a_drag_into_a_replaced_stream_of_all_logs_stops_where_it_was() -> eyre:
 
     // While the drag goes on, `web` joins with lines that go after `svc`'s, and the drag reaches
     // them.
-    mirror_new_stream(&mut app, "web", &["web old one", "web old two"])?;
+    mirror_new_stream(&mut app, "web", 0, &["web old one", "web old two"])?;
     let frame = draw(&mut app);
     let to = find(&frame, "web old two")?;
     let to = Position::new(to.x + 10, to.y);
@@ -964,7 +973,7 @@ async fn a_drag_into_a_replaced_stream_of_all_logs_stops_where_it_was() -> eyre:
 
     // `web` is replaced while `svc` keeps its stream, so the selection keeps `svc`'s lines and
     // ends before the new records of `web`.
-    mirror_new_stream(&mut app, "web", &["web new one", "web new two"])?;
+    mirror_new_stream(&mut app, "web", 0, &["web new one", "web new two"])?;
     draw(&mut app);
     assert_eq!(
         app.selected_text().as_deref(),
@@ -980,7 +989,7 @@ async fn a_drag_into_a_replaced_stream_of_all_logs_stops_where_it_was() -> eyre:
 #[tokio::test]
 async fn a_selection_in_all_logs_holds_while_another_stream_is_replaced() -> eyre::Result<()> {
     let mut app = attached_app(true, &["svc one", "svc two"])?;
-    mirror_new_stream(&mut app, "web", &["web old one"])?;
+    mirror_new_stream(&mut app, "web", 0, &["web old one"])?;
     let frame = draw(&mut app);
     let from = find(&frame, "svc two")?;
     let to = Position::new(from.x + 6, from.y);
@@ -989,8 +998,37 @@ async fn a_selection_in_all_logs_holds_while_another_stream_is_replaced() -> eyr
     mouse(&mut app, MouseEventKind::Up(MouseButton::Left), to);
     assert_eq!(app.selected_text().as_deref(), Some("svc two"));
 
-    mirror_new_stream(&mut app, "web", &["web new one"])?;
+    mirror_new_stream(&mut app, "web", 0, &["web new one"])?;
     draw(&mut app);
     assert_eq!(app.selected_text().as_deref(), Some("svc two"));
+    Ok(())
+}
+
+/// A drag held while its service's stream is replaced ends with the records it was over, so
+/// going on over the new records selects nothing, and the next `Esc` clears the search rather
+/// than a selection that is gone.
+#[tokio::test]
+async fn a_drag_held_across_a_replaced_stream_ends_with_it() -> eyre::Result<()> {
+    let mut app = attached_app(false, &["old one", "old two"])?;
+    search(&mut app, "old");
+    let frame = draw(&mut app);
+    let from = find(&frame, "old two")?;
+    mouse(&mut app, MouseEventKind::Down(MouseButton::Left), from);
+    mouse(
+        &mut app,
+        MouseEventKind::Drag(MouseButton::Left),
+        Position::new(from.x + 3, from.y),
+    );
+
+    mirror_new_stream(&mut app, "svc", 0, &["new one", "new two"])?;
+    let frame = draw(&mut app);
+    let over = find(&frame, "new two")?;
+    let over = Position::new(over.x + 6, over.y);
+    mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), over);
+    mouse(&mut app, MouseEventKind::Up(MouseButton::Left), over);
+    assert_eq!(app.selected_text(), None);
+
+    press(&mut app, KeyCode::Esc);
+    assert_eq!(app.search.status(), None);
     Ok(())
 }
