@@ -314,7 +314,7 @@ impl RunChild {
         reason = "the Unix child of a contained run reads its shim's report; one signature keeps \
                   the caller portable"
     )]
-    pub(super) fn report_after_exit(&mut self) -> Option<io::Result<()>> {
+    pub(super) fn report_after_exit(&mut self) -> Option<io::Result<crate::containment::Report>> {
         None
     }
 
@@ -328,6 +328,7 @@ impl RunChild {
         service_id: &ServiceID,
         _force_kill_after: Duration,
         _stop_signal: crate::spec::StopSignal,
+        _shim_owns_cleanup: bool,
     ) -> Ready<Option<tokio::time::Instant>> {
         // Windows terminates through the backend, so naming a signal here would report
         // one that is never delivered.

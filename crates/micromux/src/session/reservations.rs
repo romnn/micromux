@@ -22,16 +22,19 @@
 //!
 //! A waiter is promoted only when nothing holds the fence at that instant.
 //! The supervisor locks the fence shared before it starts a run of a service that names the
-//! resource and keeps it until the run exited; the run's shim locks it too, through its teardown
-//! after its supervisor died, and the supervisor hands its locked descriptor to the cleanup-only
-//! shim of the run's cleanup, which keeps it until the cleanup ended.
+//! resource and keeps it until the run exited; the run's shim locks it too, for as long as it
+//! runs, which for a shim that owns the run's cleanup lasts until the cleanup ended.
+//! For a shim from before it owned the cleanup, the supervisor hands its locked descriptor to the
+//! cleanup-only shim of the run's cleanup, which keeps it until the cleanup ended.
 //! So the next holder starts only once the previous holder's processes and cleanups are gone,
 //! even when the previous holder died without stopping them.
 //! Reservations need containment, so a config that names a resource is refused where micromux
 //! has none.
 //!
 //! The decisions behind this design are recorded in
-//! [ADR 7](https://github.com/romnn/micromux/blob/main/adr/0007-reservations-are-requests-to-run.md).
+//! [ADR 7](https://github.com/romnn/micromux/blob/main/adr/0007-reservations-are-requests-to-run.md),
+//! and the shim's ownership of the cleanup in
+//! [ADR 8](https://github.com/romnn/micromux/blob/main/adr/0008-the-service-shim-owns-its-cleanup.md).
 //!
 //! A session instance is live while it holds its instance lock and its port record still names
 //! the instance's token, so a restart of the same config does not inherit the old instance's

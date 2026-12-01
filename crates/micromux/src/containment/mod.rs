@@ -37,31 +37,52 @@
 //! The shim first closes every fd from 3 up that it inherited, but its end of the channel, so
 //! neither it nor its commands hold an fd the supervisor leaked, see [`crate::child_process`].
 //!
-//! A service with a `cleanup` command also hands that command to its shim, which runs it once
-//! it has stopped the service's processes after the supervisor died.
-//! While the supervisor lives, the supervisor runs every cleanup through a second, cleanup-only
-//! shim (`--cleanup-only`).
-//! That shim starts as soon as a run's process exited, waits for the supervisor's go on its
-//! stdin, and finishes the cleanup even if the supervisor dies meanwhile, since a closed stdin
-//! means go as well.
-//! Either shim holds the cleanup lock while it cleans up, so a restarted session can wait for it
-//! (see [`crate::wait_for_previous_cleanups`]).
+//! A service with a `cleanup` command hands that command to its shim, and the supervisor offers
+//! the shim the cleanup over the lifecycle channel before the shim starts.
+//! A shim that accepts owns the cleanup from the command's start on, so the cleanup has exactly
+//! one owner whatever happens to the supervisor or the run's task:
+//!
+//! - Before it starts the command, it takes the cleanup lock, which a restarted session waits
+//!   for (see [`crate::wait_for_previous_cleanups`]); a shim that cannot take it starts nothing.
+//! - It runs the command in a process group of its own, which on the terminal is the foreground
+//!   group, so no stop of the command signals the shim.
+//!   A `Ctrl-Z` typed into the terminal suspends that group, unlike the shim's orphaned one, and
+//!   a restart of the service recovers it.
+//! - Once the command's processes are gone, stopped or on their own, it reports their end and
+//!   waits until the supervisor ends its requests by shutting its end down for writing, which it
+//!   does once the run's probe ended; a closed channel ends them too.
+//!   Then it runs the cleanup in a session of its own, without the service's terminal, frames the
+//!   cleanup's log, and reports how the cleanup ended, before it lets go of the lock.
+//!
+//! A shim offered nothing, as by a supervisor from before the offer, runs the cleanup only once
+//! it stopped the service's processes after the supervisor died.
+//! Such a supervisor runs the cleanup of a live run through a second, cleanup-only shim
+//! (`--cleanup-only`), as a newer supervisor does for a shim from before the offer, which reports
+//! a start without the cleanup.
+//! The cleanup-only shim starts as soon as a run's process exited, waits for the supervisor's go
+//! on its stdin, and finishes the cleanup even if the supervisor dies meanwhile, since a closed
+//! stdin means go as well.
+//! It holds the cleanup lock while it cleans up, as the service shim does after its supervisor
+//! died.
+//! A shim from before the lifecycle channel rejects the channel's flag and starts nothing, which
+//! fails the launch for good: an end of file alone cannot tell that the command did not run.
 //!
 //! For a service that needs a shared resource, the supervisor locks the resource's fence shared
 //! for the whole run, and the service shim locks it too (`--fence`) for as long as it runs,
 //! before it first checks the supervisor, so it never starts the command once a dead
 //! supervisor's resource passed on.
-//! The cleanup-only shim inherits the supervisor's locked fence as its stdout, so the lock
-//! holds until the cleanup ended even when the supervisor dies first.
+//! A shim that owns the cleanup runs until the cleanup ended.
+//! The cleanup-only shim inherits the supervisor's locked fence as its stdout instead, so the
+//! lock holds until the cleanup ended even when the supervisor dies first.
 //! The handoff contract is in the reservation store's documentation.
 //!
 //! What stays outside: a process that detaches in the milliseconds between a forced stop's last
 //! process walk and its group kill, if the supervisor dies right then, and descendants that a
 //! probe detached before it ended.
 //! Where the process table cannot be read, as in a PID namespace whose `/proc` is the host's, the
-//! shim's stop reaches only its own process group.
-//! Its forced step then kills the shim's whole group, the shim included, so a cleanup after it
-//! does not run.
+//! shim's stop reaches only the command's process group.
+//! For a command that shares the shim's group, as without an offer, its forced step then kills
+//! the shim too, so a cleanup after it does not run.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -81,6 +102,31 @@ cfg_select! {
 }
 
 pub(crate) use lifecycle::{Lifecycle, PendingStart};
+/// The shim's end of the lifecycle channel, through which the run's tests stand in for a shim.
+#[cfg(all(test, unix))]
+pub(crate) use lifecycle::{Request, ShimEnd};
+
+/// What the shim of a contained launch reports over its lifecycle channel, beyond a failed start.
+#[cfg_attr(
+    not(unix),
+    expect(dead_code, reason = "only Unix launches are contained, which report")
+)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Report {
+    /// The shim started the command.
+    ///
+    /// `owns_cleanup` says that it accepted the supervisor's offer: it runs the service's cleanup
+    /// itself, and reports the rest of this list.
+    Started { owns_cleanup: bool },
+    /// The service's processes are gone, with this exit code; the shim waits for the end of the
+    /// supervisor's requests before it runs the cleanup.
+    ServiceEnded { exit_code: i32 },
+    /// The cleanup's log holds its header, `header_len` bytes long, which the cleanup's output
+    /// follows.
+    LogReady { header_len: u64 },
+    /// The cleanup ended.
+    CleanupEnded(crate::cleanup::CleanupOutcome),
+}
 
 /// The hidden subcommand the shim runs as.
 pub const SHIM_COMMAND: &str = "__shim";
@@ -171,8 +217,8 @@ pub(crate) fn executable() -> Option<&'static Path> {
 
 /// How to run `program` with `args` under the shim, which gets its end of `start`.
 ///
-/// `cleanup` is the service's cleanup, which the shim runs itself should the supervisor die;
-/// probes have none.
+/// `cleanup` is the service's cleanup, which the shim runs itself once the supervisor offered it
+/// over `start`, or should the supervisor die; probes have none.
 /// `fence` is the fence of the resource the service needs, which the shim locks shared while it
 /// runs.
 pub(crate) fn wrap(

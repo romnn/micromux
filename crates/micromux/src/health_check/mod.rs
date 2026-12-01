@@ -474,6 +474,44 @@ mod tests {
         Ok(())
     }
 
+    /// A probe whose run ended before the probe's task first ran spawns nothing, as when the run's
+    /// task is lost right after it started the probe.
+    #[tokio::test]
+    async fn a_probe_cancelled_before_it_runs_spawns_nothing() -> eyre::Result<()> {
+        let hc = crate::HealthcheckSpec {
+            test: vec!["true".to_string()],
+            timeout: std::time::Duration::from_secs(5),
+            ..crate::HealthcheckSpec::default()
+        };
+        let (events_tx, _events_rx) = mpsc::unbounded_channel();
+        let terminate = CancellationToken::new();
+        terminate.cancel();
+        let (reader, sink) = run_sink("svc", 1);
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            run_loop(
+                hc,
+                RunLoopParams {
+                    service_id: "svc".to_string(),
+                    run_id: RunId::new(1),
+                    sink,
+                    working_dir: None,
+                    environment: std::collections::HashMap::new(),
+                    events_tx,
+                    shutdown: CancellationToken::new(),
+                    terminate,
+                    stop: crate::containment::StopPolicy::default(),
+                },
+            ),
+        )
+        .await?;
+
+        // A probe that started would have left its attempt, cancelled or not.
+        assert_eq!(reader.healthchecks("svc").len(), 0);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn retries_is_number_of_failures_before_unhealthy() -> eyre::Result<()> {
         assert_eq!(started_attempts_before_unhealthy(1).await?, 1);
@@ -654,6 +692,11 @@ pub async fn run_loop(health_check: crate::HealthcheckSpec, params: RunLoopParam
     // Run one probe at a time so a slow command cannot accumulate overlapping descendants.
     // `HealthcheckSpec::retries` documents the resulting worst-case transition latency.
     loop {
+        // A probe whose run ended before the probe's task first ran, as a run whose task was lost
+        // right after it started the probe, spawns nothing.
+        if params.shutdown.is_cancelled() || params.terminate.is_cancelled() {
+            return;
+        }
         attempt_id = attempt_id.wrapping_add(1);
 
         let res = run(

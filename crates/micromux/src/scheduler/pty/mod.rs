@@ -1246,12 +1246,13 @@ fn spawn_log_reader_thread(args: LogReaderArgs) {
 
 /// What happened to a run's child.
 enum ChildEvent {
-    /// The shim of a contained run reported whether it started the command.
+    /// The shim of a contained run reported whether it started the command, or, for a shim that
+    /// owns the cleanup, how the service and the cleanup went on.
     #[cfg_attr(
         not(unix),
         expect(dead_code, reason = "only Unix launches are contained, which report")
     )]
-    Reported(std::io::Result<()>),
+    Reported(std::io::Result<crate::containment::Report>),
     /// The child exited with this exit code and was reaped.
     Exited(i32),
 }

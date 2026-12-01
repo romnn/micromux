@@ -86,10 +86,11 @@ dotenvy = "0.15"
 jsonschema = { version = "0", default-features = false }
 serde_yaml = "0"
 similar-asserts.workspace = true
+tracing-subscriber = { version = "0", default-features = false, features = ["fmt"] }
 
 [target.'cfg(unix)'.dependencies]
 nix = { workspace = true, features = ["event", "signal", "user"] }
-rustix = { workspace = true, features = ["fs", "net", "process", "stdio"] }
+rustix = { workspace = true, features = ["fs", "net", "process", "stdio", "termios"] }
 signal-hook = { version = "0.4.4", features = ["extended-siginfo"] }
 
 [target.'cfg(unix)'.dev-dependencies]

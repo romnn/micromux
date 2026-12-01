@@ -29,6 +29,10 @@ impl PendingStart {
         Err(io::ErrorKind::Unsupported.into())
     }
 
+    pub(crate) fn offer_cleanup(&self, _run_generation: u64) -> io::Result<()> {
+        match *self {}
+    }
+
     pub(crate) fn executable(&self) -> &'static Path {
         match *self {}
     }
@@ -52,3 +56,9 @@ impl PendingStart {
 /// The supervisor's end of a contained launch's channel, which no launch here has.
 #[derive(Debug)]
 pub(crate) enum Lifecycle {}
+
+impl Lifecycle {
+    pub(crate) fn end_requests(&self) {
+        match *self {}
+    }
+}

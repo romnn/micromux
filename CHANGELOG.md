@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **A service's cleanup is no longer lost when micromux dies as the service ends.** The
+  service's containment shim now runs the `cleanup` itself, and a restarted session waits for it.
+- **A `setsid` wrapper around the `command` or `cleanup` of a service with a cleanup now exits at
+  once, and what it started is stopped.** Use `setsid --wait`.
 - **An attached TUI no longer mixes a restarted session's old log lines with the new session's
   lines.**
 - **A TUI log pane scrolled up no longer jumps to an unrelated line when the attached session is
