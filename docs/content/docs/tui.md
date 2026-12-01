@@ -220,6 +220,8 @@ The logs pane's top-right corner names any active filter, such as `level ≥ INF
 
 Some processes want input — a REPL, a prompt, a dev server waiting on a keypress. Press `a` to enter **input mode**: keystrokes are forwarded to the selected service's PTY until you leave input mode with `Ctrl+]`.
 
+A `Ctrl-Z` typed in input mode suspends nothing for long: nothing in the pane could resume the service, so micromux continues it at once, together with every process in its process group, including one you stopped yourself with `SIGSTOP`.
+
 ## Disabling on the fly
 
 Press `d` to disable the selected service: micromux stops it and its row turns gray, while its captured logs remain for inspection. The log pane turns gray with it: every color becomes your theme's light or dark gray by its brightness, so a progress bar or a highlighted row keeps its shape while nothing looks live. Press `d` again to re-enable and start it.
