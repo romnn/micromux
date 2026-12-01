@@ -1344,8 +1344,8 @@ async fn a_lost_launch_kills_what_its_exited_leader_left_in_its_group() -> eyre:
     let fixture = Fixture::new()?;
     let id = "exited-in-launch";
     // The worker stays in the leader's group, and ignores the hangup that the leader's exit sends
-    // it as the terminal's session leader.
-    let script = "(trap '' HUP; exec sleep 60) & echo $! > worker-pid; echo $$ > leader-pid";
+    // it as the terminal's session leader, as the leader ignored it before the fork.
+    let script = "trap '' HUP; sleep 60 & echo $! > worker-pid; echo $$ > leader-pid";
     let mut service = fixture.service(id, script, "none")?;
     service.spec.cleanup = None;
     let stall = stalls::stall(id, Stage::Spawned);
@@ -1372,28 +1372,41 @@ async fn a_lost_launch_kills_what_its_exited_leader_left_in_its_group() -> eyre:
 }
 
 /// A direct run whose leader exits on its own has what the leader left in its group killed, though
-/// nothing stopped the run.
+/// nothing stopped the run, and nothing outside that group: the kill goes to the group's number,
+/// not through the process table to its members' descendants.
 #[tokio::test]
-async fn a_leader_that_exits_on_its_own_leaves_nothing_in_its_group() -> eyre::Result<()> {
+async fn a_leader_that_exits_on_its_own_has_only_its_group_killed() -> eyre::Result<()> {
     let fixture = Fixture::new()?;
-    // The worker stays in the leader's group, and ignores the hangup that the leader's exit sends
-    // it as the terminal's session leader.
-    let script = "(trap '' HUP; exec sleep 60) & echo $! > worker-pid";
+    // The member stays in the leader's group, and ignores the hangup that the leader's exit sends
+    // it as the terminal's session leader, as the leader ignored it before the fork.
+    // The member's child, the outsider, runs in a group of its own, which bash's job control
+    // gives it where a subshell of dash's would not.
+    let script = indoc::indoc! {"
+        trap '' HUP
+        bash -c 'set -m; sleep 60 & echo $! > outsider-pid; exec sleep 60' &
+        echo $! > member-pid
+        while [ ! -s outsider-pid ]; do sleep 0.01; done
+    "};
     let mut service = fixture.service("exits-on-its-own", script, "none")?;
     service.spec.cleanup = None;
     let mut run = run(service, false);
     let (events, end) = until_end(&mut run).await?;
-    let worker = pid_in(&fixture.path("worker-pid")).await?;
-    let worker_gone = reaped(worker);
-    if !worker_gone {
-        nix::sys::signal::kill(
-            nix::unistd::Pid::from_raw(worker),
-            nix::sys::signal::Signal::SIGKILL,
-        )?;
+    let member = pid_in(&fixture.path("member-pid")).await?;
+    let outsider = pid_in(&fixture.path("outsider-pid")).await?;
+    let member_gone = reaped(member);
+    let outsider_alive = alive(outsider);
+    for (pid, left) in [(member, !member_gone), (outsider, outsider_alive)] {
+        if left {
+            nix::sys::signal::kill(
+                nix::unistd::Pid::from_raw(pid),
+                nix::sys::signal::Signal::SIGKILL,
+            )?;
+        }
     }
 
     assert!(!events.iter().any(is_killed), "{events:?}");
-    assert!(worker_gone, "the worker outlived its leader's run");
+    assert!(member_gone, "the group's member outlived its leader's run");
+    assert!(outsider_alive, "the kill reached beyond the leader's group");
     assert_eq!(end.exit_code, Some(0));
     Ok(())
 }

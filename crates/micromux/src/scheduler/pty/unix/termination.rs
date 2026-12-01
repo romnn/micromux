@@ -164,16 +164,22 @@ impl ProcessTarget {
     /// The leader's owner calls it before it reaps the leader: the leader's group can be swept
     /// by its number only while the unreaped leader keeps that number from naming another group.
     /// The kill must land before `Exited`, see [`reap_retained`].
-    /// It comes once `kill_deadline`, the end of a stop's grace period, passed, or at once without
-    /// one.
-    /// The stamps it kills are appended to those recorded during escalation, which the
-    /// verification tail confirms together.
+    /// While a stop's grace period runs until `kill_deadline`, or the stop retained descendants,
+    /// the process table finds what to kill once the grace period is over, and the stamps it kills
+    /// are appended to those recorded during escalation, which the verification tail confirms
+    /// together.
+    /// Otherwise the group's number alone reaches what is left, with or without a process table.
     pub(super) fn reap_escapees(
         &mut self,
         service_id: &ServiceID,
         run_id: RunId,
         kill_deadline: Option<Instant>,
     ) {
+        let grace_left = kill_deadline.is_some_and(|deadline| Instant::now() < deadline);
+        if self.retained.is_empty() && !grace_left {
+            self.signal_leader(Signal::SIGKILL);
+            return;
+        }
         let remaining = std::mem::take(&mut self.retained);
         let reaped = reap_retained(
             service_id,
