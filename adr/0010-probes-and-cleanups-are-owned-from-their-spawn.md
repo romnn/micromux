@@ -69,7 +69,7 @@ A launcher for every child, a thread per contained attempt, a new lifecycle mess
 ## Limits
 
 - On macOS a descendant that was orphaned outside the shim's tree and group before the stop escapes.
-- Where the process table cannot be read, the shim's stop reaches only the probe's process group, and a natural exit kills nothing, since the shim cannot spare itself in the group it leads.
+- Where the process table cannot be read, the shim's stop reaches only the probe, by its pid, and the probe's process group, and a natural exit kills nothing, since the shim cannot spare itself in the group it leads.
 - A probe's descendant outside the probe's group outlives a probe whose command exits on its own, even one that exits just as its cancellation arrives.
 - When the run's task is lost or the supervisor dies, the probe's stop and the cleanup can overlap, as ADR 8's C2 accepts.
 - `session/git.rs` still runs `git` and `gh` through Tokio, so a registration that fails after their fork leaves them without an owner.

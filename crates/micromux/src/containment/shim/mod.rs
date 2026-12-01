@@ -1102,6 +1102,8 @@ fn clean_up(
 /// kill takes the shim with it, as the supervisor's group kill does.
 /// Any other command stays unreaped until `grace` is over, however early it exits, since only it
 /// keeps the number of its group, which is killed then.
+/// The SIGKILL also reaches the command by its pid, which the unreaped command keeps: one that
+/// shares the shim's group may have left it while it ran, such as with `setsid`.
 /// A command without a group of its own or of the shim's reaches only the command itself.
 /// On Linux the shim is a subreaper, so having no child left means that no descendant is
 /// left; on macOS a group member re-parented away is spared once the shim has no child.
@@ -1141,6 +1143,8 @@ fn stop_group(
     }
     match workload {
         Some(command) => {
+            // The command comes first, since the kill of the group the shim leads ends the shim.
+            command.signal(Signal::SIGKILL);
             command.signal_group(Signal::SIGKILL);
             ended = command.finish();
         }
