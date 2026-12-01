@@ -66,6 +66,9 @@ The class is the one [ADR 10](0010-probes-and-cleanups-are-owned-from-their-spaw
 ## Limits
 
 - On Linux, once the command exited, the orphans that exit after it stay zombies until the command's finish.
+- A syscall filter that refuses `waitid` but allows `wait4` hides the command's exit from the shim, which then reads the command as running: a service keeps running until it is stopped, a cleanup that ended reads as timed out, and a finish waits out its second for an exit it cannot see.
+  On Linux such a filter also keeps the shim from reaping its adopted orphans while it holds a command.
+  [ADR 10](0010-probes-and-cleanups-are-owned-from-their-spawn.md) accepts a like limit of a filter that fails the wait for a probe's shim.
 
 ## References
 

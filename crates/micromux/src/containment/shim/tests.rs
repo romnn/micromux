@@ -614,7 +614,7 @@ fn stop_a_group_whose_command_exits_first() -> eyre::Result<()> {
 }
 
 /// Starts [`WATCHED_COMMAND`] in a process group of its own, stops it with `stop`, and checks that
-/// the command was reaped only once its group's member was gone.
+/// the command was reaped only by its finish, once its group's member was gone.
 fn stop_watched_command(
     sweep: &str,
     stop: impl FnOnce(Workload) -> Option<Ended>,
@@ -633,12 +633,15 @@ fn stop_watched_command(
         let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(member), Signal::SIGKILL);
     }
 
-    // The member saw the command unreaped until the stop killed the member itself.
+    // The member, which polls, saw the command unreaped until the stop killed the member itself.
     assert!(
         !directory.path().join("reaped").exists(),
         "{sweep}: the command was reaped while a member of its group lived"
     );
     assert!(member_gone, "{sweep}: the member outlived the stop");
+    // Only the command's finish, which kills the group before the reap and consumes the command,
+    // reaped it: a wait that reaped it before would have left the finish without its status,
+    // however soon the group's kill followed.
     assert!(
         matches!(ended, Some(Ended::Signaled(signal)) if signal == Signal::SIGTERM as i32),
         "{sweep}: {ended:?}"
