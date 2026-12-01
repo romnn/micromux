@@ -33,8 +33,8 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 
 use super::platform::PtySlave;
 use super::{
-    ChildEvent, Error, HEALTH_TASK_STOP_TIMEOUT, LogReaderHandle, Owner, PtyHandles, Registrations,
-    RunChild, Spawn, Terminal,
+    ChildEvent, Contained, Error, HEALTH_TASK_STOP_TIMEOUT, LogReaderHandle, Owner,
+    PTY_HANGUP_AFTER_ESCALATION, PtyHandles, Registrations, RunChild, Spawn, Terminal,
 };
 use crate::cleanup::{CleanupOutcome, LogMirror};
 use crate::containment::{PendingStart, Report};
@@ -210,32 +210,38 @@ async fn run(params: RunParams) {
     };
 
     // Every registration with the runtime comes before the launch spawns anything, since one that
-    // failed after the spawn would leave the child without an owner.
+    // failed after the spawn would leave a contained run's shim without an owner.
     // The task keeps the supervisor's end of a contained run's channel, so losing the task closes
     // it at once, whatever the launch's thread is doing; the launch gets only the shim's end.
     // The shim of a service with a cleanup finds the offer of it as it starts.
     let registered = shim
         .map(|shim| {
-            let (lifecycle, start) = PendingStart::new(shim)?;
-            if service.spec.cleanup.is_some() {
-                lifecycle.offer_cleanup(run_id.get())?;
-            }
-            Ok((lifecycle, start))
+            let (lifecycle, start) = PendingStart::new(shim)
+                .and_then(|(lifecycle, start)| {
+                    if service.spec.cleanup.is_some() {
+                        lifecycle.offer_cleanup(run_id.get())?;
+                    }
+                    Ok((lifecycle, start))
+                })
+                .map_err(|err| Error::operation("failed to create the containment channel", err))?;
+            let registrations = Registrations::new()?;
+            Ok((
+                lifecycle,
+                Contained {
+                    start,
+                    registrations,
+                },
+            ))
         })
-        .transpose()
-        .map_err(|err: std::io::Error| {
-            Error::operation("failed to create the containment channel", err)
-        })
-        .and_then(|channel| Ok((channel, Registrations::new()?)));
-    let (channel, registrations) = match registered {
-        Ok(registered) => registered,
+        .transpose();
+    let (lifecycle, contained) = match registered {
+        Ok(registered) => registered.unzip(),
         Err(err) => {
             notices.fail_launch(err);
             notices.ended_without_process(None);
             return;
         }
     };
-    let (lifecycle, start) = channel.unzip();
 
     // The launch blocks, so it runs on a thread of its own, and the task only waits for its
     // result.
@@ -249,8 +255,7 @@ async fn run(params: RunParams) {
         events_tx: notices.events_tx.clone(),
         size: *pty_size.borrow_and_update(),
         fence,
-        start,
-        registrations,
+        contained,
         shutdown: shutdown.clone(),
         terminate: terminate.clone(),
     };
@@ -382,6 +387,12 @@ async fn run(params: RunParams) {
             biased;
             event = child.next(reading) => match event {
                 ChildEvent::Exited(exit_code) => break exit_code,
+                // A descendant in another session can keep the terminal open past the force-kill,
+                // which can keep the child's exit from completing.
+                ChildEvent::ForceKilled if owned.service_end.is_none() => {
+                    hangup_at = Some(tokio::time::Instant::now() + PTY_HANGUP_AFTER_ESCALATION);
+                }
+                ChildEvent::ForceKilled => {}
                 ChildEvent::Reported(Ok(Report::Started { owns_cleanup }))
                     if exec == Exec::Pending =>
                 {
@@ -423,12 +434,7 @@ async fn run(params: RunParams) {
             }, if !stopped && owned.service_end.is_none() => {
                 // The owner of the run's processes stops them, and the task waits for its
                 // reports without a deadline of its own.
-                hangup_at = child.stop(
-                    service_id,
-                    service.spec.stop_grace_period,
-                    service.spec.stop_signal,
-                    exec.owner_cleans_up(),
-                );
+                child.stop(service_id, super::stop_policy(&service), exec.owner_cleans_up());
                 notices.killed();
                 stopped = true;
             }
@@ -439,8 +445,6 @@ async fn run(params: RunParams) {
             () = super::super::sleep_until_some(hangup_at),
                 if hangup_at.is_some() && owned.service_end.is_none() =>
             {
-                // A descendant in another session can keep the terminal open past the
-                // escalation, which can keep the child's exit from completing.
                 tracing::warn!(
                     ?pid,
                     %service_id,
@@ -696,9 +700,8 @@ struct Launch {
     events_tx: mpsc::UnboundedSender<ProcessEvent>,
     size: portable_pty::PtySize,
     fence: Option<FenceSource>,
-    /// The shim's end of a contained launch's channel.
-    start: Option<PendingStart>,
-    registrations: Registrations,
+    /// What a contained launch needs besides the command.
+    contained: Option<Contained>,
     shutdown: CancellationToken,
     terminate: CancellationToken,
 }
@@ -759,8 +762,7 @@ impl Launch {
             events_tx,
             size,
             fence,
-            start,
-            registrations,
+            contained,
             shutdown,
             terminate,
         } = self;
@@ -828,7 +830,7 @@ impl Launch {
             environment: &environment,
             working_dir: &working_dir,
             fence: fence_path.as_deref(),
-            start: start.as_ref(),
+            start: contained.as_ref().map(|contained| &contained.start),
         });
         let spawned = super::platform::spawn_child(
             &slave,
@@ -837,8 +839,7 @@ impl Launch {
                 args: leader.args,
                 working_dir: working_dir.as_path(),
                 env: leader.env,
-                start,
-                registrations,
+                contained,
                 fence: fence_lock,
                 cleanup: leader.cleanup,
                 service_id: &service.id,
@@ -966,6 +967,9 @@ pub(in crate::scheduler) mod stalls {
         Spawned,
         /// Once the run's probe ended, so the run's next step waits.
         ProbeStopped,
+        /// Before a direct run's owner sends the stop signal, as a slow walk of the process table
+        /// holds it up.
+        Stop,
         /// Once a direct run's process exited, so its owner neither kills what the stop left
         /// behind nor reaps the process yet.
         Teardown,

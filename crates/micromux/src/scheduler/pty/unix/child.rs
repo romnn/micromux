@@ -1,7 +1,7 @@
 //! The run's task's handle on its child process on Unix.
 //!
 //! A directly launched process is owned by the launch's thread, see [`super::owner`]: the handle
-//! asks it to stop, wakes it on every `SIGCHLD`, and reads its reports.
+//! asks it to stop and reads its reports.
 //! A containment shim owns the service's processes itself: the handle waits for the shim's exit
 //! without a thread of its own, as `SIGCHLD` wakes it and a `waitpid` on the shim's pid checks
 //! it, and reads the shim's reports over the lifecycle channel.
@@ -10,19 +10,17 @@
 
 use std::fs::File;
 use std::process::Child;
-use std::sync::mpsc;
-use std::time::Duration;
 
 use tokio::signal::unix::{Signal, SignalKind};
 
-use super::owner::Request;
 use super::reaper::{Orphan, Reaper};
-use crate::containment::{Lifecycle, Report};
+use crate::containment::{Lifecycle, Report, StopPolicy};
 use crate::scheduler::ServiceID;
-use crate::scheduler::pty::{ChildEvent, Error, PTY_HANGUP_AFTER_ESCALATION};
+use crate::scheduler::pty::owner::Direct;
+use crate::scheduler::pty::{ChildEvent, Error};
 
-/// What a launch registers with the runtime before its child exists, since a registration that
-/// failed after the spawn would leave the child without an owner.
+/// What a contained launch registers with the runtime before its shim exists, since a
+/// registration that failed after the spawn would leave the shim without an owner.
 pub(in crate::scheduler::pty) struct Registrations {
     /// The subscription to `SIGCHLD`, taken before the spawn, so no exit can precede it.
     exit: Signal,
@@ -55,22 +53,12 @@ async fn exited(child: &mut Child, exit: &mut Signal) -> std::io::Result<std::pr
     }
 }
 
-/// Who owns the run's processes.
-enum Owner {
-    /// The launch's thread, which the handle sends its requests to and reads the reports of,
-    /// until it ended them.
-    Direct {
-        requests: Option<mpsc::Sender<Request>>,
-        reports: tokio::sync::mpsc::UnboundedReceiver<Report>,
-    },
-    /// A containment shim, which stops the service's processes itself.
-    Contained(Shim),
-}
-
 /// A containment shim, from its spawn until it is reaped.
-struct Shim {
+pub(in crate::scheduler::pty) struct Shim {
+    pid: u32,
     /// The shim, until it is reaped.
     child: Option<Child>,
+    exit: Signal,
     reaper: Reaper,
     /// The supervisor's end of the shim's channel, which the run's task kept while the launch
     /// spawned the shim, so a lost task closed it at once, and attached once the launch ended.
@@ -84,12 +72,11 @@ struct Shim {
 }
 
 /// A run's child process, from its spawn until its owner ended.
-pub(in crate::scheduler::pty) struct RunChild {
-    pid: u32,
-    /// The subscription to `SIGCHLD`, which wakes the wait for a shim's exit, and a direct
-    /// child's owner.
-    exit: Signal,
-    owner: Owner,
+pub(in crate::scheduler::pty) enum RunChild {
+    /// A directly launched process, which the launch's thread owns.
+    Direct(Direct),
+    /// A containment shim, which stops the service's processes itself.
+    Contained(Shim),
 }
 
 impl RunChild {
@@ -101,116 +88,75 @@ impl RunChild {
         fence: Option<File>,
     ) -> Self {
         let Registrations { exit, reaper } = registrations;
-        Self {
+        Self::Contained(Shim {
             pid: child.id(),
+            child: Some(child),
             exit,
-            owner: Owner::Contained(Shim {
-                child: Some(child),
-                reaper,
-                lifecycle: None,
-                fence,
-            }),
-        }
+            reaper,
+            lifecycle: None,
+            fence,
+        })
     }
 
-    /// The handle on the direct child `pid`, which the launch's thread owns, and which takes the
-    /// `requests` and sends the `reports`.
-    pub(super) fn direct(
-        pid: u32,
-        registrations: Registrations,
-        requests: mpsc::Sender<Request>,
-        reports: tokio::sync::mpsc::UnboundedReceiver<Report>,
-    ) -> Self {
-        let Registrations { exit, .. } = registrations;
-        Self {
-            pid,
-            exit,
-            owner: Owner::Direct {
-                requests: Some(requests),
-                reports,
-            },
-        }
-    }
-
-    #[expect(
-        clippy::unnecessary_wraps,
-        reason = "a Windows child may have no pid; one signature keeps the caller portable"
-    )]
     pub(in crate::scheduler::pty) fn pid(&self) -> Option<u32> {
-        Some(self.pid)
+        match self {
+            Self::Direct(direct) => direct.pid(),
+            Self::Contained(shim) => Some(shim.pid),
+        }
     }
 
     /// Attaches the supervisor's end of a contained run's channel, which the run's task kept
     /// while the launch spawned the shim.
     pub(in crate::scheduler::pty) fn attach(&mut self, lifecycle: Lifecycle) {
-        if let Owner::Contained(shim) = &mut self.owner {
+        if let Self::Contained(shim) = self {
             shim.lifecycle = Some(lifecycle);
         }
     }
 
-    /// Waits for the child's next event: a report of its owner, and else its exit, after which
-    /// it is reaped.
+    /// Waits for the child's next event: a word of its owner, and else its exit, after which it
+    /// is reaped.
     ///
     /// A contained run's shim reports only while `report` asks for it, and once it exited, this
     /// never returns again.
-    /// A direct child's owner reports all along, and its end reads as the exit, with the exit
-    /// code it reported before, or -1 for an owner that reported none.
+    /// A direct child's owner reports all along, see [`Direct::next`].
     ///
     /// It is cancel safe.
     pub(in crate::scheduler::pty) async fn next(&mut self, report: bool) -> ChildEvent {
-        let Self { pid, exit, owner } = self;
-        match owner {
-            Owner::Direct { requests, reports } => loop {
-                tokio::select! {
-                    biased;
-                    received = reports.recv() => {
-                        return match received {
-                            Some(report) => ChildEvent::Reported(Ok(report)),
-                            None => ChildEvent::Exited(-1),
-                        };
-                    }
-                    Some(()) = exit.recv() => {
-                        // The owner checks on its child now rather than at its next poll.
-                        if let Some(requests) = requests
-                            && requests.send(Request::Wake).is_err()
-                        {
-                            tracing::debug!(pid, "the owner of the child ended");
-                        }
-                    }
+        let shim = match self {
+            Self::Direct(direct) => return direct.next().await,
+            Self::Contained(shim) => shim,
+        };
+        let Shim {
+            pid,
+            child: slot,
+            exit,
+            lifecycle,
+            ..
+        } = shim;
+        let Some(child) = slot else {
+            return std::future::pending().await;
+        };
+        let lifecycle = lifecycle.as_mut().filter(|_| report);
+        tokio::select! {
+            biased;
+            Some(report) = async {
+                match lifecycle {
+                    Some(lifecycle) => Some(lifecycle.report().await),
+                    None => None,
                 }
-            },
-            Owner::Contained(shim) => {
-                let Shim {
-                    child: slot,
-                    lifecycle,
-                    ..
-                } = shim;
-                let Some(child) = slot else {
-                    return std::future::pending().await;
-                };
-                let lifecycle = lifecycle.as_mut().filter(|_| report);
-                tokio::select! {
-                    biased;
-                    Some(report) = async {
-                        match lifecycle {
-                            Some(lifecycle) => Some(lifecycle.report().await),
-                            None => None,
-                        }
-                    } => ChildEvent::Reported(report),
-                    status = exited(child, exit) => {
-                        *slot = None;
-                        ChildEvent::Exited(match status {
-                            // A signal's death reads as 1.
-                            Ok(status) => status.code().unwrap_or(1),
-                            Err(err) => {
-                                // Only another waiter in this process takes the status, which
-                                // breaks the ownership this relies on.
-                                tracing::error!(?err, pid, "cannot wait for the containment shim");
-                                -1
-                            }
-                        })
+            } => ChildEvent::Reported(report),
+            status = exited(child, exit) => {
+                *slot = None;
+                ChildEvent::Exited(match status {
+                    // A signal's death reads as 1.
+                    Ok(status) => status.code().unwrap_or(1),
+                    Err(err) => {
+                        // Only another waiter in this process takes the status, which breaks the
+                        // ownership this relies on.
+                        tracing::error!(?err, pid, "cannot wait for the containment shim");
+                        -1
                     }
-                }
+                })
             }
         }
     }
@@ -220,68 +166,50 @@ impl RunChild {
     pub(in crate::scheduler::pty) fn report_after_exit(
         &mut self,
     ) -> Option<std::io::Result<Report>> {
-        match &mut self.owner {
-            Owner::Contained(Shim {
+        match self {
+            Self::Contained(Shim {
                 lifecycle: Some(lifecycle),
                 ..
             }) => Some(lifecycle.report_after_exit()),
-            Owner::Contained(_) | Owner::Direct { .. } => None,
+            Self::Contained(_) | Self::Direct(_) => None,
         }
     }
 
-    /// Asks the child's owner to stop the run's processes, and returns when the run's terminal
-    /// hangs up should the child still be there.
+    /// Asks the child's owner to stop the run's processes as `stop` says.
     ///
-    /// A direct child's owner sends `stop_signal`, and kills what is left past `grace`, so its
-    /// terminal hangs up a little after that, since a descendant in another session can keep it
-    /// open.
-    /// A shim stops the service itself, and the supervisor never signals it, nor hangs up its
-    /// terminal: the shim may own the cleanup, which no deadline of the supervisor's may cut
-    /// short.
+    /// A direct child's owner sends the stop signal, kills what is left once the grace period
+    /// passed, and tells when it did.
+    /// A shim stops the service itself, and the supervisor never signals it: the shim may own the
+    /// cleanup, which no deadline of the supervisor's may cut short.
     /// `shim_owns_cleanup` says that the shim's start report said it owns the cleanup, see
     /// [`Lifecycle::request_stop`].
     pub(in crate::scheduler::pty) fn stop(
         &mut self,
         service_id: &ServiceID,
-        grace: Duration,
-        stop_signal: crate::spec::StopSignal,
+        stop: StopPolicy,
         shim_owns_cleanup: bool,
-    ) -> Option<tokio::time::Instant> {
-        match &self.owner {
-            Owner::Direct { requests, .. } => {
-                let requests = requests.as_ref()?;
-                requests
-                    .send(Request::Stop {
-                        signal: stop_signal,
-                        grace,
-                    })
-                    .ok()?;
-                let now = tokio::time::Instant::now();
-                now.checked_add(grace.saturating_add(PTY_HANGUP_AFTER_ESCALATION))
-            }
-            Owner::Contained(Shim {
+    ) {
+        match self {
+            Self::Direct(direct) => direct.stop(stop),
+            Self::Contained(Shim {
+                pid,
                 child: Some(_),
                 lifecycle: Some(lifecycle),
                 ..
             }) => {
-                tracing::info!(
-                    pid = self.pid,
-                    service_id,
-                    "asking the containment shim to stop"
-                );
+                tracing::info!(pid, service_id, "asking the containment shim to stop");
                 lifecycle.request_stop(shim_owns_cleanup);
-                None
             }
-            Owner::Contained(_) => None,
+            Self::Contained(_) => {}
         }
     }
 
     /// Ends the run's requests, which a shim that owns the cleanup, or a direct child's owner,
     /// takes as its cue to run the cleanup, once the run's probe ended.
     pub(in crate::scheduler::pty) fn end_requests(&mut self) {
-        match &mut self.owner {
-            Owner::Direct { requests, .. } => drop(requests.take()),
-            Owner::Contained(shim) => {
+        match self {
+            Self::Direct(direct) => direct.end_requests(),
+            Self::Contained(shim) => {
                 if let Some(lifecycle) = &shim.lifecycle {
                     lifecycle.end_requests();
                 }
@@ -291,9 +219,9 @@ impl RunChild {
 
     /// Takes a contained run's fence, once the shim is gone; a direct child's owner keeps its own.
     pub(in crate::scheduler::pty) fn take_fence(&mut self) -> Option<File> {
-        match &mut self.owner {
-            Owner::Contained(shim) => shim.fence.take(),
-            Owner::Direct { .. } => None,
+        match self {
+            Self::Contained(shim) => shim.fence.take(),
+            Self::Direct(_) => None,
         }
     }
 }

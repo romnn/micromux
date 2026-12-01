@@ -1247,11 +1247,15 @@ fn spawn_log_reader_thread(args: LogReaderArgs) {
 }
 
 /// What happened to a run's child.
+#[derive(Debug)]
 enum ChildEvent {
     /// The owner of the run's processes reported: the shim of a contained run whether it started
     /// the command, and a shim that owns the cleanup, or a direct child's owner, how the service
     /// and the cleanup went on.
     Reported(std::io::Result<crate::containment::Report>),
+    /// A direct child's owner force-killed its process tree, which hangs the terminal up a little
+    /// later should the child still be there.
+    ForceKilled,
     /// The child exited with this exit code and was reaped, or, for a direct child, its owner
     /// ended.
     Exited(i32),
@@ -1263,15 +1267,22 @@ struct Spawn<'a> {
     args: Vec<OsString>,
     working_dir: &'a std::path::Path,
     env: Vec<(OsString, OsString)>,
-    /// The shim's end of a contained launch's channel, whose shim the spawn starts.
-    start: Option<crate::containment::PendingStart>,
-    registrations: Registrations,
+    /// What a contained launch, whose shim the spawn starts, needs besides the command.
+    contained: Option<Contained>,
     /// The locked fence of the resource the run needs.
     fence: Option<std::fs::File>,
     /// The cleanup of a direct launch, which the child's owner runs.
     cleanup: Option<crate::cleanup::Cleanup>,
     service_id: &'a ServiceID,
     run_id: RunId,
+}
+
+/// What a contained launch's spawn needs besides the command.
+struct Contained {
+    /// The shim's end of the launch's channel.
+    start: crate::containment::PendingStart,
+    /// What the run registered with the runtime for the wait for the shim's exit.
+    registrations: Registrations,
 }
 
 /// A process a launch spawned.

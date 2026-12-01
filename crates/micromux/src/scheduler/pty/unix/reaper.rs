@@ -1,8 +1,8 @@
 //! The reaper of the containment shims whose run lost its task, such as to an aborted run task or
 //! to a runtime that shut down; a direct child's owner reaps its child itself.
 //!
-//! It is one thread that needs no runtime, started before a run spawns its first child, so handing
-//! a child over can never fail for want of a thread.
+//! It is one thread that needs no runtime, started before a contained run spawns its first shim,
+//! so handing a shim over can never fail for want of a thread.
 //! It checks each pending child on its own, so a child that never exits, such as a shim stuck in
 //! an uninterruptible `exec`, holds up no other reap.
 

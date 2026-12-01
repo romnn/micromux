@@ -404,8 +404,7 @@ pub(super) fn spawn_child(
         args,
         working_dir,
         env,
-        start,
-        registrations,
+        contained,
         fence,
         cleanup,
         service_id,
@@ -417,12 +416,16 @@ pub(super) fn spawn_child(
         args,
         working_dir,
         env,
-        start
+        contained
             .as_ref()
-            .map(crate::containment::PendingStart::shim_fd),
+            .map(|contained| contained.start.shim_fd()),
     )
     .map_err(|err| Error::operation("failed to spawn in pty", err))?;
-    if start.is_some() {
+    if let Some(super::Contained {
+        start,
+        registrations,
+    }) = contained
+    {
         // The shim got its own copy of its end of the channel, so the launch's copy goes, and the
         // shim's exit reads as an end of file.
         drop(start);
@@ -431,18 +434,13 @@ pub(super) fn spawn_child(
             owner: None,
         });
     }
-    let (requests_tx, requests) = std::sync::mpsc::channel();
-    let (reports, reports_rx) = tokio::sync::mpsc::unbounded_channel();
+    let super::owner::Channel { handle, owner } = super::owner::channel(Some(child.id()));
     Ok(super::SpawnedChild {
-        child: RunChild::direct(child.id(), registrations, requests_tx, reports_rx),
+        child: RunChild::Direct(handle),
         owner: Some(Owner::new(owner::OwnerParams {
             child,
-            requests,
-            finish: super::owner::Finish {
-                cleanup,
-                fence,
-                reports,
-            },
+            task: owner,
+            finish: super::owner::Finish { cleanup, fence },
             service_id,
             run_id,
         })),

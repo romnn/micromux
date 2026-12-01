@@ -22,9 +22,12 @@ A shutdown that returns at a deadline cannot also guarantee that blocking work i
 - **The owners.** A contained run's processes belong to its shim, as [ADR 8](0008-the-service-shim-owns-its-cleanup.md) decided.
   A direct run's process belongs to the launch's thread, which keeps the child from its spawn until it is reaped, carries the descendants its stop retained past the leader's exit, and runs the cleanup through the cleanup's final group kill and wait.
   On Windows the launch's thread likewise waits for the child, closes the service's job before the cleanup starts, and runs the cleanup in a job of its own, which it closes before it writes the log's footer.
+  A stop, or the loss of the task, closes the service's job at once, before the wait for the child goes on, so a child whose exit hangs holds up none of the rest of its tree.
 - **The run's task observes.** It asks the owner for the stop and reads the owner's reports: the service's end, the cleanup log's header and the cleanup's outcome, which a direct child's owner reports as a shim that owns the cleanup does.
   It ends the probe before it ends its requests, which is the owner's cue to run the cleanup, mirrors the cleanup's log, and reports `Exited` once the owner ended.
   A lost task ends the requests too: a shim reads its closed channel as before, and a direct child's owner kills what is left of the process tree at once, reaps it and runs the cleanup.
+  The owner settles a stop or a lost task that came together with the leader's exit too, while the unreaped leader still keeps its group's number.
+- **The owner decides when the terminal hangs up.** A direct child's owner reports its force-kill, and the task hangs the terminal up a little after that, should the child still be there; the task keeps no deadline of its own, which a slow walk of the process table could outrun.
 - **The task keeps the supervisor's end of a contained run's channel from its allocation**, so a launch stuck on its thread cannot delay the end of file that a lost task gives the shim.
 - **The supervisor never signals a contained service's shim.** A shim that stalls keeps its run stopping, a restart waits for it, and shutdown stops waiting at its deadline while the shim goes on, past the CLI's exit too.
 - **The leader stays unreaped until the last sweep that uses its group's number.**
@@ -48,7 +51,7 @@ A shutdown that returns at a deadline cannot also guarantee that blocking work i
 - *Why:* the deadline ends the observation and cancels no teardown, and no kill or cleanup passes between owners.
 - *Rejected:* a join timeout, with the kill moved to the reaper (55967fa in #144). The cleanup could be dropped, the kill was lost at the host's exit, and the timeout cannot fire on a current-thread runtime.
 - *Rejected:* a teardown thread with a runtime of its own, plus kill and flush queues on the reaper that shutdown waits for (94acf74 in #144). Shutdown was unbounded again on a queue every session shares, a queued kill could hit a shim that owns the cleanup, and the Windows job was held during blocking I/O.
-- *Cost:* one longer-lived thread per running direct run, the launch's own.
+- *Cost:* one longer-lived thread per running direct run, the launch's own, which polls its child at 100 ms between the run's requests.
 - *Revisit* if an embedding needs the teardown to outlive the host's exit; that needs an owner outside the host, which containment is.
 
 ### D2. No deadline of the supervisor's for a contained service's shim

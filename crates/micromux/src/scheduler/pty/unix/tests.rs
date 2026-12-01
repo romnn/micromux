@@ -338,15 +338,13 @@ fn an_owner_whose_task_is_gone_sweeps_and_reaps_its_child() -> eyre::Result<()> 
         .spawn()?;
     let root = i32::try_from(child.id())?;
     // The run's task is gone from the start: nobody sends a request.
-    let (_, requests) = std::sync::mpsc::channel();
-    let (reports, _) = tokio::sync::mpsc::unbounded_channel();
+    let super::super::owner::Channel { owner, .. } = super::super::owner::channel(Some(child.id()));
     let owner = super::owner::Owner::new(super::owner::OwnerParams {
         child,
-        requests,
+        task: owner,
         finish: super::super::owner::Finish {
             cleanup: None,
             fence: None,
-            reports,
         },
         service_id: &"svc".to_string(),
         run_id: RunId::new(1),

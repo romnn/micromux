@@ -23,8 +23,10 @@ pub(crate) fn attach_kill_on_close(process: isize) -> Result<win32job::Job, Erro
     Ok(job)
 }
 
+/// The job-tree fixture: a parent that starts a descendant, which holds a file without sharing
+/// it, so the file goes free only once the descendant is gone.
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::fs::OpenOptions;
     use std::os::windows::fs::OpenOptionsExt as _;
     use std::os::windows::io::AsRawHandle as _;
@@ -34,12 +36,21 @@ mod tests {
 
     use color_eyre::eyre;
 
-    const PARENT_HELPER: &str = "windows_job::tests::job_tree_parent_helper";
+    /// The parent, which starts the descendant once the gate exists.
+    pub(crate) const PARENT_HELPER: &str = "windows_job::tests::job_tree_parent_helper";
     const DESCENDANT_HELPER: &str = "windows_job::tests::job_tree_descendant_helper";
-    const GATE_ENV: &str = "MICROMUX_WINDOWS_JOB_TEST_GATE";
-    const HELD_FILE_ENV: &str = "MICROMUX_WINDOWS_JOB_TEST_HELD_FILE";
-    const READY_FILE_ENV: &str = "MICROMUX_WINDOWS_JOB_TEST_READY_FILE";
-    const HELPER_TIMEOUT: Duration = Duration::from_secs(30);
+    /// The file whose existence lets the parent start the descendant, once the job holds the
+    /// parent.
+    pub(crate) const GATE_ENV: &str = "MICROMUX_WINDOWS_JOB_TEST_GATE";
+    /// The file the descendant holds without sharing it.
+    pub(crate) const HELD_FILE_ENV: &str = "MICROMUX_WINDOWS_JOB_TEST_HELD_FILE";
+    /// The file the descendant writes once it holds the other.
+    pub(crate) const READY_FILE_ENV: &str = "MICROMUX_WINDOWS_JOB_TEST_READY_FILE";
+    /// Set to have the parent exit once the descendant is ready, leaving it behind, rather than
+    /// wait for it.
+    pub(crate) const LEAVE_ENV: &str = "MICROMUX_WINDOWS_JOB_TEST_LEAVE";
+    /// How long a helper or a test waits for the fixture.
+    pub(crate) const HELPER_TIMEOUT: Duration = Duration::from_secs(30);
 
     fn required_path(name: &str) -> eyre::Result<PathBuf> {
         std::env::var_os(name)
@@ -47,7 +58,8 @@ mod tests {
             .ok_or_else(|| eyre::eyre!("missing {name}"))
     }
 
-    fn helper_command(test: &str) -> eyre::Result<Command> {
+    /// The command that runs the helper test `test` of this binary.
+    pub(crate) fn helper_command(test: &str) -> eyre::Result<Command> {
         let mut command = Command::new(std::env::current_exe()?);
         command.args([
             "--ignored",
@@ -76,6 +88,16 @@ mod tests {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()?;
+        if std::env::var_os(LEAVE_ENV).is_some() {
+            let ready = required_path(READY_FILE_ENV)?;
+            while !ready.exists() {
+                if Instant::now() >= deadline {
+                    eyre::bail!("timed out waiting for the descendant");
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            return Ok(());
+        }
         let _status = descendant.wait()?;
         Ok(())
     }

@@ -1233,6 +1233,14 @@ fn a_direct_teardown_outlives_its_task_and_runtime() -> eyre::Result<()> {
 fn an_abandoned_run_leaves_a_stalled_cleanup_log_to_its_shim() -> eyre::Result<()> {
     use std::os::unix::fs::OpenOptionsExt as _;
 
+    /// What the log's writer saw: whether it gave up waiting for the abandon, and whether it found
+    /// a reader, which a writer that opens without waiting finds only in a mirror held up opening
+    /// the log.
+    struct Unblocked {
+        gave_up: bool,
+        found_reader: bool,
+    }
+
     let fixture = Fixture::owning()?;
     let log = fixture.path("cleanup.log");
     eyre::ensure!(
@@ -1267,17 +1275,19 @@ fn an_abandoned_run_leaves_a_stalled_cleanup_log_to_its_shim() -> eyre::Result<(
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout)
             );
             let deadline = std::time::Instant::now() + Duration::from_secs(10);
-            while std::time::Instant::now() < deadline {
-                let writer = std::fs::OpenOptions::new()
+            let mut found_reader = false;
+            while !found_reader && std::time::Instant::now() < deadline {
+                found_reader = std::fs::OpenOptions::new()
                     .write(true)
                     .custom_flags(nix::libc::O_NONBLOCK)
-                    .open(&log);
-                if writer.is_ok() {
-                    break;
-                }
+                    .open(&log)
+                    .is_ok();
                 std::thread::sleep(Duration::from_millis(10));
             }
-            gave_up
+            Unblocked {
+                gave_up,
+                found_reader,
+            }
         }
     });
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -1309,15 +1319,87 @@ fn an_abandoned_run_leaves_a_stalled_cleanup_log_to_its_shim() -> eyre::Result<(
     let shim = shim?;
     std::fs::remove_file(fixture.path("hold-cleanup"))?;
     let shim_reaped = reaped(shim);
-    let gave_up = unblock
+    let Unblocked {
+        gave_up,
+        found_reader,
+    } = unblock
         .join()
         .map_err(|_| eyre::eyre!("the FIFO's writer panicked"))?;
 
+    assert!(found_reader, "the mirror never read the stalled log");
     assert!(!gave_up, "the stalled log held up the abandon");
     assert!(shim_reaped, "the shim was not reaped");
     assert_eq!(
         fixture.read("shim-log"),
         "offer\nclosed\nstalled-log\ndone\n"
     );
+    Ok(())
+}
+
+/// A direct run whose leader exits on its own while its launch is stuck right after the spawn,
+/// and whose task is lost meanwhile, still has the rest of the leader's group killed: the leader's
+/// owner settles the group while the unreaped leader keeps its number, though the exit came first.
+#[tokio::test]
+async fn a_lost_launch_kills_what_its_exited_leader_left_in_its_group() -> eyre::Result<()> {
+    let fixture = Fixture::new()?;
+    let id = "exited-in-launch";
+    // The worker stays in the leader's group, and ignores the hangup that the leader's exit sends
+    // it as the terminal's session leader.
+    let script = "(trap '' HUP; exec sleep 60) & echo $! > worker-pid; echo $$ > leader-pid";
+    let mut service = fixture.service(id, script, "none")?;
+    service.spec.cleanup = None;
+    let stall = stalls::stall(id, Stage::Spawned);
+    let mut run = run(service, false);
+    let leader = pid_in(&fixture.path("leader-pid")).await?;
+    let worker = pid_in(&fixture.path("worker-pid")).await?;
+    until_exited(leader).await?;
+
+    run.task.abort();
+    let aborted = (&mut run.task).await;
+    drop(stall);
+    let worker_gone = reaped(worker);
+    if !worker_gone {
+        nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(worker),
+            nix::sys::signal::Signal::SIGKILL,
+        )?;
+    }
+
+    assert!(aborted.is_err_and(|err| err.is_cancelled()));
+    assert!(worker_gone, "the worker outlived its lost run");
+    assert!(reaped(leader), "the leader was not reaped");
+    Ok(())
+}
+
+/// The terminal of a direct run hangs up only once the owner force-killed the process tree, so
+/// a stop that a slow walk of the process table holds up past the grace period still reaches the
+/// service before the hangup does.
+#[tokio::test]
+async fn a_slow_stop_reaches_the_service_before_the_hangup() -> eyre::Result<()> {
+    let fixture = Fixture::new()?;
+    let id = "slow-stop";
+    let script = indoc::indoc! {"
+        trap 'echo TERM >> signals; exit 0' TERM
+        trap 'echo HUP >> signals; exit 0' HUP
+        echo $$ > leader-pid
+        while :; do sleep 0.05; done
+    "};
+    let mut service = fixture.service(id, script, "none")?;
+    service.spec.cleanup = None;
+    let grace = service.spec.stop_grace_period;
+    let mut run = run(service, false);
+    until(&mut run, is_started).await?;
+    pid_in(&fixture.path("leader-pid")).await?;
+
+    // The owner is held up before its stop signal, past the grace period and the hangup's delay.
+    let stall = stalls::stall(id, Stage::Stop);
+    run.terminate.cancel();
+    tokio::time::sleep(grace + super::super::PTY_HANGUP_AFTER_ESCALATION + Duration::from_secs(1))
+        .await;
+    drop(stall);
+    let (_, end) = until_end(&mut run).await?;
+
+    assert_eq!(fixture.read("signals"), "TERM\n");
+    assert_eq!(end.exit_code, Some(0));
     Ok(())
 }
