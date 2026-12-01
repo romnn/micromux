@@ -127,16 +127,28 @@ pub(super) fn wait_direct(
             );
         }
     };
-    // Whether the cleanup exited by `deadline`, or ever without one.
+    // Whether the cleanup exited by `deadline`, or ever without one; only a status that another
+    // waiter took fails it, and any other failed check is made again.
     let exited_by = |deadline: Option<Instant>| -> std::io::Result<bool> {
+        let mut check_failed = false;
         loop {
-            if crate::child_process::has_exited(pid)? {
-                return Ok(true);
+            match crate::child_process::has_exited(pid) {
+                Ok(true) => return Ok(true),
+                Ok(false) => check_failed = false,
+                Err(err) if err.raw_os_error() == Some(nix::libc::ECHILD) => return Err(err),
+                Err(err) => {
+                    if !std::mem::replace(&mut check_failed, true) {
+                        tracing::warn!(?err, pid, "cannot check whether the cleanup exited");
+                    }
+                }
             }
-            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-                return Ok(false);
-            }
-            std::thread::sleep(super::EXIT_POLL_INTERVAL);
+            let now = Instant::now();
+            let wait = match deadline {
+                Some(deadline) if now >= deadline => return Ok(false),
+                Some(deadline) => super::EXIT_POLL_INTERVAL.min(deadline - now),
+                None => super::EXIT_POLL_INTERVAL,
+            };
+            std::thread::sleep(wait);
         }
     };
     let timed_out = exited_by(Instant::now().checked_add(timeout)).and_then(|exited| {

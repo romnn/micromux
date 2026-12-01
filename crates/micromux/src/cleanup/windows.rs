@@ -36,10 +36,13 @@ pub(super) fn wait_direct(
             Ok(None) => {}
             Err(err) => break Some(Err(err)),
         }
-        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-            break None;
-        }
-        std::thread::sleep(super::EXIT_POLL_INTERVAL);
+        let now = Instant::now();
+        let wait = match deadline {
+            Some(deadline) if now >= deadline => break None,
+            Some(deadline) => super::EXIT_POLL_INTERVAL.min(deadline - now),
+            None => super::EXIT_POLL_INTERVAL,
+        };
+        std::thread::sleep(wait);
     };
     drop(job);
     let Some(status) = exited else {

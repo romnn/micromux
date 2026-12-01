@@ -1104,6 +1104,32 @@ mod tests {
         Ok(())
     }
 
+    /// A direct cleanup that exits after its timeout, before the next check would have come
+    /// without one, still times out: the wait checks again right at the deadline.
+    #[cfg(unix)]
+    #[test]
+    fn a_cleanup_that_ends_past_its_timeout_times_out() -> eyre::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let config = crate::test_util::service_config("svc", ("true", &[]));
+        let service = crate::service::Service::new("svc", directory.path(), config)?;
+        let cleanup = Cleanup {
+            spec: CleanupSpec {
+                command: ["sh", "-c", "sleep 0.015"].map(str::to_string).to_vec(),
+                timeout: Duration::from_millis(5),
+                files: None,
+            },
+            run_generation: 1,
+            stop_signal: StopSignal::default(),
+            environment: HashMap::new(),
+            working_dir: service.spawn_working_directory()?,
+        };
+
+        let outcome = cleanup.run(|_| {});
+
+        assert!(outcome.timed_out, "{outcome:?}");
+        Ok(())
+    }
+
     /// An outcome is a success only when the cleanup exited 0 in time, and its description names
     /// what went wrong otherwise.
     #[test]

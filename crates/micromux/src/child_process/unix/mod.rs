@@ -78,7 +78,9 @@ pub(crate) fn pass_fd(command: &mut Command, fd: libc::c_int) {
 ///
 /// # Errors
 ///
-/// Returns an error when `pid` names no child of this process, such as one another waiter reaped.
+/// Returns `ECHILD` when `pid` names no child of this process, such as one another waiter reaped,
+/// and any other error of `waitid`, such as one a syscall filter makes up, which says nothing about
+/// the child.
 pub(crate) fn has_exited(pid: u32) -> io::Result<bool> {
     let pid = i32::try_from(pid)
         .ok()
