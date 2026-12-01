@@ -589,10 +589,9 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         let waiting = runtime
-            .block_on(tokio::time::timeout(
-                Duration::from_millis(200),
-                handle.next(false),
-            ))
+            .block_on(async {
+                tokio::time::timeout(Duration::from_millis(200), handle.next(false)).await
+            })
             .is_err();
         killer.kill()?;
         let ended = runtime.block_on(handle.next(false));
