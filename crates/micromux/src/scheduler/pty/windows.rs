@@ -261,13 +261,18 @@ impl Owner {
         let mut job = Some(job);
         let mut task_gone = false;
         let exit_code = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break i32::try_from(status.exit_code()).unwrap_or(i32::MAX),
-                Ok(None) => {}
-                Err(err) => {
-                    tracing::error!(?err, pid = child.process_id(), "failed to wait for process");
-                    break -1;
-                }
+            if exited(child.as_ref()) {
+                break match child.wait() {
+                    Ok(status) => i32::try_from(status.exit_code()).unwrap_or(i32::MAX),
+                    Err(err) => {
+                        tracing::error!(
+                            ?err,
+                            pid = child.process_id(),
+                            "failed to wait for process"
+                        );
+                        -1
+                    }
+                };
             }
             if task_gone {
                 std::thread::sleep(EXIT_POLL_INTERVAL);
@@ -294,6 +299,27 @@ impl Owner {
         drop(job);
         finish.run(exit_code, task);
     }
+}
+
+/// Whether `child` exited, which its process handle tells once it is signaled.
+///
+/// portable-pty's `try_wait` cannot tell: it takes a process that exited with 259, the value of
+/// `STILL_ACTIVE`, for one that still runs.
+/// A child without a handle reads as exited, so the owner blocks on its wait; no job could hold
+/// such a child, so its spawn failed already.
+fn exited(child: &(dyn portable_pty::Child + Send + Sync)) -> bool {
+    use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+    use windows_sys::Win32::System::Threading::WaitForSingleObject;
+
+    child.as_raw_handle().is_none_or(|handle| {
+        #[expect(
+            unsafe_code,
+            reason = "a wait with a zero timeout only reads whether the process handle is \
+                      signaled, and `child` keeps the handle open for the call"
+        )]
+        let state = unsafe { WaitForSingleObject(handle, 0) };
+        state == WAIT_OBJECT_0
+    })
 }
 
 /// The run's task's handle on its process, which the launch's thread owns.
@@ -609,6 +635,55 @@ mod tests {
             "{ended:?}"
         );
         assert!(matches!(last, ChildEvent::Exited(_)), "{last:?}");
+        Ok(())
+    }
+
+    /// The owner reports the end of a process in a pseudoconsole that exited with 259, which
+    /// portable-pty's `try_wait` takes for a process that still runs.
+    #[test]
+    fn a_process_that_exits_with_259_ends() -> eyre::Result<()> {
+        // portable-pty's errors come from anyhow, which this crate does not name.
+        let pty = |err| eyre::eyre!("{err:#}");
+        let pair = portable_pty::native_pty_system()
+            .openpty(portable_pty::PtySize::default())
+            .map_err(pty)?;
+        // Nothing the pseudoconsole writes may hold up the process.
+        let mut output = pair.master.try_clone_reader().map_err(pty)?;
+        std::thread::spawn(move || std::io::copy(&mut output, &mut std::io::sink()));
+        let mut command = portable_pty::CommandBuilder::new("cmd");
+        command.args(["/C", "exit 259"]);
+        let child = pair.slave.spawn_command(command).map_err(pty)?;
+        let job = attach_job(child.as_ref())?;
+        let super::super::owner::Channel { handle, owner } =
+            super::super::owner::channel(child.process_id());
+        let mut handle = RunChild(handle);
+        let owner = Owner {
+            child,
+            job,
+            task: owner,
+            finish: Finish {
+                cleanup: None,
+                fence: None,
+            },
+        };
+        std::thread::spawn(move || owner.run());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()?;
+
+        let ended = runtime
+            .block_on(async { tokio::time::timeout(HELPER_TIMEOUT, handle.next(false)).await });
+        drop(pair.master);
+
+        assert!(
+            matches!(
+                ended,
+                Ok(ChildEvent::Reported(Ok(Report::ServiceEnded {
+                    exit_code: 259
+                })))
+            ),
+            "{ended:?}"
+        );
         Ok(())
     }
 }

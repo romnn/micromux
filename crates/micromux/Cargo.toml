@@ -98,3 +98,4 @@ nix = { workspace = true, features = ["term"] }
 
 [target.'cfg(windows)'.dependencies]
 win32job = "2.0.3"
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_Threading"] }
