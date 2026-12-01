@@ -79,6 +79,8 @@ A launcher for every child, a thread per contained attempt, a new lifecycle mess
   A finish means that the child was reaped and its group was killed on a best-effort basis, the last time after the child's exit when that was seen.
   It has no bound in time while the child is stuck in uninterruptible I/O.
 - A shim's sweeps give up after their last pass, so a process that survives every pass, such as one in uninterruptible I/O, outlives the shim, and the cleanup can run beside it.
+- A command that exits at once on the stop signal of a supervisor from before the channel can be reaped before the shim saw that signal, and the shim then kills what the command left at once.
+- A filter that keeps failing the wait for a probe's shim with an error other than `ECHILD` ends the probe's wait early, and the reaper, whose wait fails too, lets go of the shim unreaped.
 - On macOS, a child that an embedding spawns itself, without micromux's fork hook, before a probe's lifecycle socket or a cleanup's go pipe is marked close-on-exec can inherit the supervisor's end.
   The probe then stops only once that copy closes or its command exits, and a cleanup-only shim may miss its go until the supervisor kills it past its timeout.
 

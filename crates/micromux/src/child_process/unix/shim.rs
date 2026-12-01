@@ -118,12 +118,11 @@ impl ShimChild {
         }
     }
 
-    /// Takes the fence of the shim's run, once the shim is gone; a shim that is still there
-    /// keeps it, and hands it to the reaper with itself.
+    /// Takes the fence of the shim's run, for the cleanup that follows the shim or to release it.
+    ///
+    /// A shim locks the fence itself for as long as it runs, so the run's copy may go before the
+    /// shim's reap, as when a wait for the shim failed.
     pub(crate) fn take_fence(&mut self) -> Option<File> {
-        if self.child.is_some() {
-            return None;
-        }
         self.fence.take()
     }
 }
@@ -136,32 +135,5 @@ impl Drop for ShimChild {
                 fence: self.fence.take(),
             });
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::time::Duration;
-
-    use color_eyre::eyre;
-
-    use super::ChildExits;
-
-    /// A shim keeps its run's fence until it is reaped, so a wait that failed leaves the fence
-    /// with the shim, which the reaper takes over with it.
-    #[tokio::test]
-    async fn a_shim_keeps_its_fence_until_its_reap() -> eyre::Result<()> {
-        let exits = ChildExits::new()?;
-        let child = std::process::Command::new("sleep").arg("0.1").spawn()?;
-        let mut shim = exits.own(child, Some(tempfile::tempfile()?));
-
-        let before = shim.take_fence();
-        tokio::time::timeout(Duration::from_secs(5), shim.wait()).await??;
-        let after = shim.take_fence();
-
-        // The fence goes only once the shim is gone.
-        assert!(before.is_none(), "the fence went while the shim ran");
-        assert!(after.is_some(), "the reaped shim kept its fence");
-        Ok(())
     }
 }
