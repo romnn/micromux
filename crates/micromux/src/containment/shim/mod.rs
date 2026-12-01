@@ -425,10 +425,6 @@ fn watch(
             Err(mpsc::RecvTimeoutError::Disconnected) => std::thread::sleep(POLL_INTERVAL),
         }
         let _ = reap(child.pid, ended);
-        // Only a terminal stops the command, and the command's pid names it until it is reaped.
-        if terminal && ended.is_none() {
-            continue_after_a_terminal_stop(child);
-        }
 
         // The stop request, the supervisor's death and the hangup are all checked here, so
         // whichever comes first enters the one stop.
@@ -1046,43 +1042,6 @@ fn reap(child: Option<Pid>, ended: &mut Option<Ended>) -> bool {
             Ok(None) | Err(_) => return true,
         }
     }
-}
-
-/// Continues the command's group once a stop signal from its terminal stopped the command, as a
-/// `Ctrl-Z` typed into the service's pane does.
-///
-/// In a group of its own, which unlike the shim's group is not orphaned, the command stops on such
-/// a signal, and nothing else would continue it.
-/// The terminal stopped the whole group, while the shim sees only its own child stop, so the
-/// whole group is continued, with any member that a `SIGSTOP` stopped apart.
-/// A command that a `SIGSTOP` stopped itself stays stopped.
-fn continue_after_a_terminal_stop(child: Workload) {
-    use rustix::process::{WaitId, WaitIdOptions};
-
-    let Some(pid) = child.pid else {
-        return;
-    };
-    let Ok(Some(status)) = rustix::process::waitid(
-        WaitId::Pid(pid),
-        WaitIdOptions::STOPPED | WaitIdOptions::NOHANG,
-    ) else {
-        return;
-    };
-    let terminal_stops =
-        [Signal::SIGTSTP, Signal::SIGTTIN, Signal::SIGTTOU].map(|signal| signal as i32);
-    if !status
-        .stopping_signal()
-        .is_some_and(|signal| terminal_stops.contains(&signal))
-    {
-        return;
-    }
-    let _ = match child.group.and_then(|group| i32::try_from(group).ok()) {
-        Some(group) => nix::sys::signal::killpg(nix::unistd::Pid::from_raw(group), Signal::SIGCONT),
-        None => nix::sys::signal::kill(
-            nix::unistd::Pid::from_raw(pid.as_raw_nonzero().get()),
-            Signal::SIGCONT,
-        ),
-    };
 }
 
 fn exit_of(status: WaitStatus) -> Option<Ended> {

@@ -220,7 +220,7 @@ The logs pane's top-right corner names any active filter, such as `level ≥ INF
 
 Some processes want input — a REPL, a prompt, a dev server waiting on a keypress. Press `a` to enter **input mode**: keystrokes are forwarded to the selected service's PTY until you leave input mode with `Ctrl+]`.
 
-A `Ctrl-Z` typed in input mode suspends nothing for long: nothing in the pane could resume the service, so micromux continues it at once, together with every process in its process group, including one you stopped yourself with `SIGSTOP`.
+A `Ctrl-Z` typed in input mode can suspend the service, whose process group is the terminal's foreground group; restart the service to recover it.
 
 ## Disabling on the fly
 
