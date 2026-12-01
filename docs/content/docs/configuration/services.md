@@ -214,6 +214,8 @@ services:
 
 **Where it runs.** In the service's environment (its `env_file`s, `environment`, and the [session variables]({{< relref "sessions.md" >}}#injected-variables)) and its `working_dir`, with no input and no terminal.
 
+**Process groups.** On Unix, the `command` of a service with a cleanup leads a process group of its own, and the cleanup leads a session of its own. A `setsid` wrapper, as in `cleanup: [setsid, docker, compose, down]`, then forks and exits at once, so micromux takes the command as done and stops what the wrapper started. Use `setsid --wait`, which waits for the command it starts; a cleanup needs no wrapper, since it has a session of its own already.
+
 **Timeout.** A cleanup still running after its `timeout` gets the service's `stop_signal`, and `SIGKILL` 5 seconds later, together with everything it started. Whatever a cleanup leaves running when it exits is stopped at once, so a cleanup cannot start a lasting background process.
 
 **Output.** Each line the cleanup prints appears in the run's log as `[cleanup] <line>`. The output of the latest cleanup is also kept in a file, framed by a line saying when it started and a line saying how it ended: `~/.local/state/micromux/cleanup/<config-key>/<service>.log` on Linux and `~/Library/Application Support/com.romnn.micromux/cleanup/<config-key>/<service>.log` on macOS, where `<config-key>` is a digest of the config file's path. With [`MICROMUX_STATE_DIR`]({{< relref "sessions.md" >}}#isolated-state) set, it is `cleanup/<config-key>/<service>.log` in that directory.
