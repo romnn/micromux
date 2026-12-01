@@ -4217,7 +4217,7 @@ mod tests {
             .shown_log_mut(app.state.selected_service)
             .ok_or_else(|| eyre::eyre!("no current service"))?;
         log.use_format(&format);
-        log.apply_records(
+        log.read_records(
             None,
             &[micromux::LogLine {
                 seq: 1,

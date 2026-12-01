@@ -26,7 +26,7 @@ use ratatui::style::{Color, Stylize as _};
 use ratatui::text::Span;
 
 use crate::cells::{Keep, str_cells, take_cells};
-use crate::log_text::{LogText, RecordId, RecordKey, TaggedRecord};
+use crate::log_text::{LogText, RecordId, RecordKey, TaggedRecord, TextService};
 use crate::state::{CachedLine, Service, ServiceLog};
 
 /// Widest service name a tag shows in full; a longer one is cut short, so the tags leave the
@@ -59,8 +59,6 @@ pub(crate) struct AllLogs {
     pub dirty: bool,
     /// The number of each service ID, which stays with the service while the roster changes.
     numbers: HashMap<String, u32>,
-    /// The service ID of each number.
-    names: Vec<String>,
     /// The tag of each service, by its number.
     tags: HashMap<u32, Vec<Span<'static>>>,
     /// What the text holds of each service, by its number.
@@ -89,7 +87,6 @@ impl AllLogs {
             logs: HashMap::new(),
             dirty: true,
             numbers: HashMap::new(),
-            names: Vec::new(),
             tags: HashMap::new(),
             merged: HashMap::new(),
             last: None,
@@ -161,9 +158,8 @@ impl AllLogs {
                 if let Some(number) = self.numbers.get(id) {
                     return *number;
                 }
-                let number = u32::try_from(self.names.len()).unwrap_or(u32::MAX);
+                let number = u32::try_from(self.numbers.len()).unwrap_or(u32::MAX);
                 self.numbers.insert(id.clone(), number);
-                self.names.push(id.clone());
                 number
             })
             .collect()
@@ -171,7 +167,6 @@ impl AllLogs {
 
     /// Builds the text from every line of `services`.
     fn rebuild(&mut self, services: &[Service], numbers: &[u32], wrap: bool, wrap_width: u16) {
-        let names = &self.names;
         let name_width = services
             .iter()
             .map(|service| str_cells(&service.snapshot.name))
@@ -184,23 +179,28 @@ impl AllLogs {
             .map(|(service, number)| (*number, tag(&service.snapshot.name, *number, name_width)))
             .collect();
         let records = merge(sources(&self.logs, services, numbers, |_| 0)).collect::<Vec<_>>();
-        self.ordered = records.windows(2).all(|pair| match pair {
-            [before, after] => order(names, before.key) < order(names, after.key),
-            _ => true,
-        });
         self.last = records.last().map(|record| record.key);
         let tags = &self.tags;
-        let streams = self
-            .logs
+        let text_services = services
             .iter()
-            .filter_map(|(id, log)| log.stream().map(|stream| (id.clone(), stream)))
+            .zip(numbers)
+            .filter_map(|(service, number)| {
+                let id = service.snapshot.id.clone();
+                let stream = self.logs.get(&id)?.stream()?;
+                Some((*number, TextService { id, stream }))
+            })
             .collect();
         self.log.rebuild_tagged(
             records.iter().filter_map(|record| tagged(tags, record)),
-            streams,
+            text_services,
             wrap,
             wrap_width,
         );
+        let log = &self.log;
+        self.ordered = records.windows(2).all(|pair| match pair {
+            [before, after] => log.order(before.key) < log.order(after.key),
+            _ => true,
+        });
         self.merged = services
             .iter()
             .zip(numbers)
@@ -223,7 +223,6 @@ impl AllLogs {
             return false;
         }
         let before = &self.merged;
-        let names = &self.names;
 
         // The lines each service logged since, which must be later than what it logged before.
         let new = merge(sources(&self.logs, services, numbers, |number| {
@@ -242,7 +241,7 @@ impl AllLogs {
             *service_last_ms = record.key.timestamp_unix_ms;
         }
         if let (Some(first), Some(last)) = (new.first(), self.last)
-            && order(names, first.key) <= order(names, last)
+            && self.log.order(first.key) <= self.log.order(last)
         {
             return false;
         }
@@ -325,27 +324,6 @@ fn tagged<'a>(
     })
 }
 
-/// Where a record goes among every service's records: by capture time, then by service ID,
-/// then by sequence.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct Order<'a> {
-    timestamp_unix_ms: u64,
-    service: &'a str,
-    seq: u64,
-}
-
-/// Where `key` goes, with `names` giving each service number's ID.
-fn order(names: &[String], key: RecordKey) -> Order<'_> {
-    Order {
-        timestamp_unix_ms: key.timestamp_unix_ms,
-        service: usize::try_from(key.id.service)
-            .ok()
-            .and_then(|number| names.get(number))
-            .map_or("", String::as_str),
-        seq: key.id.seq,
-    }
-}
-
 /// The spans that lead each line of service `number`: its display name in its color,
 /// padded or cut to `name_width` cells, and a separator.
 fn tag(name: &str, number: u32, name_width: usize) -> Vec<Span<'static>> {
@@ -388,7 +366,7 @@ struct MergedRecord<'a> {
 struct Source<'a> {
     number: u32,
     name: &'a str,
-    stream: Option<LogStreamId>,
+    stream: LogStreamId,
     lines: std::iter::Peekable<std::collections::vec_deque::Iter<'a, CachedLine>>,
 }
 
@@ -409,6 +387,8 @@ impl Source<'_> {
 
 /// The lines of `services`, numbered `numbers`, after the sequence `after` gives for each
 /// number.
+///
+/// A service whose log was read from no stream holds no lines.
 fn sources<'a>(
     logs: &'a HashMap<String, ServiceLog>,
     services: &'a [Service],
@@ -418,16 +398,16 @@ fn sources<'a>(
     services
         .iter()
         .zip(numbers)
-        .map(|(service, number)| {
+        .filter_map(|(service, number)| {
+            let log = logs.get(&service.snapshot.id)?;
             let after = after(*number);
-            let lines = lines(logs, service);
-            let first = lines.partition_point(|line| line.seq <= after);
-            Source {
+            let first = log.lines.partition_point(|line| line.seq <= after);
+            Some(Source {
                 number: *number,
                 name: &service.snapshot.id,
-                stream: logs.get(&service.snapshot.id).and_then(ServiceLog::stream),
-                lines: lines.range(first..).peekable(),
-            }
+                stream: log.stream()?,
+                lines: log.lines.range(first..).peekable(),
+            })
         })
         .collect()
 }
@@ -436,7 +416,7 @@ fn sources<'a>(
 /// own order.
 ///
 /// The model stamps a service's records with capture times that never go back, so the merged
-/// records come in [`Order`].
+/// records come in [`Order`](crate::log_text::Order).
 fn merge(mut sources: Vec<Source<'_>>) -> impl Iterator<Item = MergedRecord<'_>> {
     std::iter::from_fn(move || {
         // A sidebar holds few services, so the next record is the least of their next ones.

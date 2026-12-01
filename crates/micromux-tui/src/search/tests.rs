@@ -893,18 +893,15 @@ async fn a_replaced_stream_drops_the_selection_and_current_match_of_all_logs() -
     a_replaced_stream_drops_the_selection_and_the_current_match(true)
 }
 
-/// A view scrolled off the tail names its top row by the record's stream, so once the service's
-/// stream is replaced it goes to the top of the new records rather than to the new record that
-/// reuses its sequence, and it stays off the tail.
-#[tokio::test]
-async fn a_paused_view_of_a_replaced_stream_goes_to_the_top_of_the_new_records() -> eyre::Result<()>
-{
+/// A view scrolled off the tail whose stream is replaced goes to the top of the new records
+/// rather than to the new record that reuses its sequence, and it stays off the tail.
+fn a_paused_view_of_a_replaced_stream_goes_to_the_top(all_logs: bool) -> eyre::Result<()> {
     let numbered = |name: &str| {
         (1..=100)
             .map(|seq| format!("{name} line {seq:03}"))
             .collect::<Vec<_>>()
     };
-    let mut app = attached_app(false, &numbered("old"))?;
+    let mut app = attached_app(all_logs, &numbered("old"))?;
     app.log_view.follow_tail = false;
     app.log_view.scroll_offset = 50;
     let frame = draw(&mut app);
@@ -925,12 +922,21 @@ async fn a_paused_view_of_a_replaced_stream_goes_to_the_top_of_the_new_records()
     Ok(())
 }
 
-/// A drag in every service's logs that reaches a service only after it joined holds that end by
-/// its record's stream, so once that service's stream is replaced the end never names the
-/// replacement's record that reuses its sequence.
 #[tokio::test]
-async fn a_drag_end_in_a_replaced_stream_of_all_logs_never_moves_to_its_replacement()
--> eyre::Result<()> {
+async fn a_paused_pane_of_a_replaced_stream_goes_to_the_top() -> eyre::Result<()> {
+    a_paused_view_of_a_replaced_stream_goes_to_the_top(false)
+}
+
+#[tokio::test]
+async fn paused_all_logs_of_a_replaced_stream_go_to_the_top() -> eyre::Result<()> {
+    a_paused_view_of_a_replaced_stream_goes_to_the_top(true)
+}
+
+/// A drag in every service's logs that reaches a service only after it joined stops where that
+/// service's records start once its stream is replaced, rather than taking in the replacement's
+/// records that reuse the sequences it ended on.
+#[tokio::test]
+async fn a_drag_into_a_replaced_stream_of_all_logs_stops_where_it_was() -> eyre::Result<()> {
     let mut app = attached_app(true, &["svc one", "svc two"])?;
     let frame = draw(&mut app);
     mouse(
@@ -956,12 +962,35 @@ async fn a_drag_end_in_a_replaced_stream_of_all_logs_never_moves_to_its_replacem
             web │ web old two"})
     );
 
-    // `web` is replaced while `svc` keeps its stream, so the selection holds, but none of the
-    // new records takes the place of the old ones it ended on.
+    // `web` is replaced while `svc` keeps its stream, so the selection keeps `svc`'s lines and
+    // ends before the new records of `web`.
     mirror_new_stream(&mut app, "web", &["web new one", "web new two"])?;
     draw(&mut app);
-    let selected = app.selected_text().unwrap_or_default();
-    assert!(selected.starts_with("svc one"), "{selected:?}");
-    assert!(!selected.contains("web new"), "{selected:?}");
+    assert_eq!(
+        app.selected_text().as_deref(),
+        Some(indoc! {"
+            svc one
+            svc │ svc two"})
+    );
+    Ok(())
+}
+
+/// A selection in one service's lines of every service's logs holds while another service's
+/// stream is replaced.
+#[tokio::test]
+async fn a_selection_in_all_logs_holds_while_another_stream_is_replaced() -> eyre::Result<()> {
+    let mut app = attached_app(true, &["svc one", "svc two"])?;
+    mirror_new_stream(&mut app, "web", &["web old one"])?;
+    let frame = draw(&mut app);
+    let from = find(&frame, "svc two")?;
+    let to = Position::new(from.x + 6, from.y);
+    mouse(&mut app, MouseEventKind::Down(MouseButton::Left), from);
+    mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), to);
+    mouse(&mut app, MouseEventKind::Up(MouseButton::Left), to);
+    assert_eq!(app.selected_text().as_deref(), Some("svc two"));
+
+    mirror_new_stream(&mut app, "web", &["web new one"])?;
+    draw(&mut app);
+    assert_eq!(app.selected_text().as_deref(), Some("svc two"));
     Ok(())
 }

@@ -24,7 +24,7 @@ use ratatui::widgets::{Paragraph, Widget as _, Wrap};
 use unicode_segmentation::UnicodeSegmentation as _;
 
 use crate::App;
-use crate::log_text::{LogStreams, LogText, RecordKey, RecordLine, RemovedLines};
+use crate::log_text::{LogText, RecordLine, RemovedLines};
 use crate::state::{ShownLog, ShownLogs};
 
 #[cfg(test)]
@@ -294,11 +294,10 @@ struct ActiveSearch {
     current: Option<CurrentMatch>,
 }
 
-/// Whose logs, read from which streams, at which rebuild of their text, matches were found in.
+/// Whose logs, at which rebuild of their text, matches were found in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FoundIn {
     shows: ShownLogs,
-    streams: LogStreams,
     text_generation: u64,
 }
 
@@ -317,15 +316,13 @@ struct MatchAnchor {
 }
 
 impl MatchAnchor {
-    fn of(found: &Match, log: &LogText) -> Self {
-        Self {
-            // Every line of a rendered text belongs to a record, so the fallback is never taken.
-            record_line: log.record_line(found.line).unwrap_or(RecordLine {
-                record: RecordKey::default(),
-                line: found.line,
-            }),
+    /// Where `found` is in `log`, or `None` when its line belongs to no record, which no line of
+    /// a rendered text does.
+    fn of(found: &Match, log: &LogText) -> Option<Self> {
+        Some(Self {
+            record_line: log.record_line(found.line)?,
             start: found.bytes.start,
-        }
+        })
     }
 }
 
@@ -365,8 +362,8 @@ impl LogSearch {
     /// stay and only the new lines are searched.
     /// In the same logs the current match follows its text; when its text is gone, the nearest
     /// newer match becomes current, or the newest one when none is newer.
-    /// In other logs, such as another service's or the same service's read from a replaced
-    /// stream, no match is current until `n` or `N` moves to one.
+    /// In other logs, such as another service's, or once the current match's stream was
+    /// replaced, no match is current until `n` or `N` moves to one.
     pub(crate) fn refresh(&mut self, shown: ShownLog<'_>) {
         let Some(active) = &mut self.active else {
             return;
@@ -374,16 +371,15 @@ impl LogSearch {
         let log = shown.log;
         let found_in = FoundIn {
             shows: shown.shows(),
-            streams: log.streams().clone(),
             text_generation: log.generation,
         };
         if active.found_in.as_ref() == Some(&found_in) {
             return;
         }
-        // Records of a replaced stream are other records under the same sequences.
-        let same_logs = active.found_in.as_ref().is_some_and(|previous| {
-            previous.shows == found_in.shows && previous.streams.continue_in(&found_in.streams)
-        });
+        let same_logs = active
+            .found_in
+            .as_ref()
+            .is_some_and(|previous| previous.shows == found_in.shows);
         let edit = log.last_edit.as_ref().filter(|edit| {
             same_logs
                 && active
@@ -411,7 +407,11 @@ impl LogSearch {
             }
             None => active.matches = find_matches(&log.text, &active.query),
         }
-        active.current = active.current.filter(|_| same_logs).and_then(|current| {
+        // Records of a replaced stream are other records under the same sequences.
+        let current = active
+            .current
+            .filter(|current| same_logs && !log.is_replaced(current.anchor.record_line.record));
+        active.current = current.and_then(|current| {
             // A match whose record is gone gives way to the first one after where it was.
             let place = match log.find_record_line(current.anchor.record_line) {
                 Ok(line) => (line, current.anchor.start),
@@ -424,7 +424,7 @@ impl LogSearch {
             let found = active.matches.get(index)?;
             Some(CurrentMatch {
                 index,
-                anchor: MatchAnchor::of(found, log),
+                anchor: MatchAnchor::of(found, log)?,
             })
         });
         active.found_in = Some(found_in);
@@ -464,10 +464,7 @@ impl LogSearch {
             ),
         };
         let found = active.matches.get(index)?;
-        active.current = Some(CurrentMatch {
-            index,
-            anchor: MatchAnchor::of(found, log),
-        });
+        active.current = MatchAnchor::of(found, log).map(|anchor| CurrentMatch { index, anchor });
         match_row(log, found)
     }
 
