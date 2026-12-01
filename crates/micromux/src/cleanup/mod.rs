@@ -1135,6 +1135,9 @@ mod tests {
 
     /// Runs `script` as a direct cleanup in `directory` with a timeout of `timeout`, and returns
     /// how it ended and how long that took.
+    ///
+    /// The timeout starts once the script created the file `ready`, so a script that sets up its
+    /// handling of the stop signal first never gets the signal before it is ready for it.
     #[cfg(unix)]
     fn run_direct(
         directory: &std::path::Path,
@@ -1147,6 +1150,11 @@ mod tests {
             .current_dir(directory)
             .stdin(Stdio::null());
         let child = OwnedChild::spawn(&mut command)?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !directory.join("ready").exists() {
+            eyre::ensure!(Instant::now() < deadline, "the cleanup never got ready");
+            std::thread::sleep(Duration::from_millis(10));
+        }
         let started = Instant::now();
         let exit = wait_direct(child, timeout, StopSignal::Term);
         Ok((exit, started.elapsed()))
@@ -1163,7 +1171,7 @@ mod tests {
 
         let (DirectExit { status, timed_out }, took) = run_direct(
             directory.path(),
-            "trap 'echo term > stopped; exit 0' TERM; while :; do sleep 0.05; done",
+            "trap 'echo term > stopped; exit 0' TERM; touch ready; while :; do sleep 0.05; done",
             Duration::from_secs(1),
         )?;
 
@@ -1195,7 +1203,7 @@ mod tests {
 
         let (DirectExit { status, timed_out }, took) = run_direct(
             directory.path(),
-            "trap '' TERM; while :; do sleep 0.05; done",
+            "trap '' TERM; touch ready; while :; do sleep 0.05; done",
             timeout,
         )?;
 
