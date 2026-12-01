@@ -162,8 +162,24 @@ impl Notices {
 enum Exec {
     /// A contained run's shim has not reported yet.
     Pending,
-    Started,
+    /// The command started, under a shim that reported owning the run's cleanup when
+    /// `shim_owns_cleanup` says so.
+    Started {
+        shim_owns_cleanup: bool,
+    },
     Failed,
+}
+
+impl Exec {
+    fn started(self) -> bool {
+        matches!(self, Self::Started { .. })
+    }
+
+    fn shim_owns_cleanup(self) -> bool {
+        self == Self::Started {
+            shim_owns_cleanup: true,
+        }
+    }
 }
 
 /// A stop the run asked for.
@@ -311,10 +327,10 @@ async fn run(params: RunParams) {
     let mut exec = if child.lifecycle().is_some() {
         Exec::Pending
     } else {
-        Exec::Started
+        Exec::Started {
+            shim_owns_cleanup: false,
+        }
     };
-    // Whether the shim reported that it owns the cleanup.
-    let mut owns_cleanup = false;
     // The shim's reports are read until its start, and from a shim that owns the cleanup until
     // its last.
     let mut reading = exec == Exec::Pending;
@@ -330,7 +346,7 @@ async fn run(params: RunParams) {
     // Such a shim enforces the service's and the cleanup's timeouts itself, and killing it would
     // lose the cleanup, so its stop's watchdog only reports an overrun.
     let may_own_cleanup =
-        |exec: Exec, owns_cleanup: bool| offered && (exec == Exec::Pending || owns_cleanup);
+        |exec: Exec| offered && (exec == Exec::Pending || exec.shim_owns_cleanup());
     let mut stop: Option<Stop> = None;
     let mut hangup_at: Option<tokio::time::Instant> = None;
     let mut size_open = true;
@@ -355,7 +371,7 @@ async fn run(params: RunParams) {
     };
     let exit_code = loop {
         // A started run is probed.
-        if exec == Exec::Started && report_start(&mut handles, &mut notices) {
+        if exec.started() && report_start(&mut handles, &mut notices) {
             probe = spawn_health_task(HealthTask {
                 service: &service,
                 run_id,
@@ -370,21 +386,23 @@ async fn run(params: RunParams) {
             biased;
             event = child.next(reading) => match event {
                 ChildEvent::Exited(exit_code) => break exit_code,
-                ChildEvent::Reported(Ok(Report::Started { owns_cleanup: owns }))
+                ChildEvent::Reported(Ok(Report::Started { owns_cleanup }))
                     if exec == Exec::Pending =>
                 {
-                    exec = Exec::Started;
-                    owns_cleanup = owns;
-                    reading = owns;
+                    exec = Exec::Started {
+                        shim_owns_cleanup: owns_cleanup,
+                    };
+                    reading = owns_cleanup;
                 }
                 ChildEvent::Reported(Ok(report)) => {
                     if let Some(exit_code) = owned.take(report, cleanup_log.as_deref()) {
                         // The process is gone, so the run is no longer ready.
                         notices.cleanup_started(exit_code);
-                        // The shim runs the cleanup on the go, once the probe ended.
+                        // The shim runs the cleanup once the probe ended, on the end of the
+                        // supervisor's requests.
                         stop_health_task(service_id, &mut probe).await;
                         if let Some(lifecycle) = child.lifecycle() {
-                            lifecycle.go();
+                            lifecycle.end_requests();
                         }
                     }
                 }
@@ -414,13 +432,14 @@ async fn run(params: RunParams) {
                     .spec
                     .cleanup
                     .as_ref()
-                    .filter(|_| may_own_cleanup(exec, owns_cleanup))
+                    .filter(|_| may_own_cleanup(exec))
                     .map_or(Duration::ZERO, |cleanup| owned_cleanup_budget(cleanup.timeout));
                 let kill_deadline = child
                     .stop(
                         service_id,
                         service.spec.stop_grace_period.saturating_add(budget),
                         service.spec.stop_signal,
+                        exec.shim_owns_cleanup(),
                     )
                     .await;
                 notices.killed();
@@ -438,7 +457,7 @@ async fn run(params: RunParams) {
             () = super::super::sleep_until_some(stop.as_ref().and_then(|stop| stop.kill_deadline)),
                 if stop.as_ref().is_some_and(|stop| !stop.overdue) =>
             {
-                if may_own_cleanup(exec, owns_cleanup) {
+                if may_own_cleanup(exec) {
                     tracing::warn!(
                         ?pid,
                         %service_id,
@@ -482,10 +501,11 @@ async fn run(params: RunParams) {
     // read; what it sent is queued by now.
     while reading {
         match child.report_after_exit() {
-            Some(Ok(Report::Started { owns_cleanup: owns })) if exec == Exec::Pending => {
-                exec = Exec::Started;
-                owns_cleanup = owns;
-                reading = owns;
+            Some(Ok(Report::Started { owns_cleanup })) if exec == Exec::Pending => {
+                exec = Exec::Started {
+                    shim_owns_cleanup: owns_cleanup,
+                };
+                reading = owns_cleanup;
             }
             Some(Ok(report)) => {
                 if let Some(exit_code) = owned.take(report, cleanup_log.as_deref()) {
@@ -507,7 +527,7 @@ async fn run(params: RunParams) {
     };
     // A start read only after the reap is still reported, ahead of the end, so a dependent that
     // waits for it sees it; nothing probes the process, which is gone.
-    if exec == Exec::Started {
+    if exec.started() {
         report_start(&mut handles, &mut notices);
     }
     // Ends the probe.
@@ -522,7 +542,11 @@ async fn run(params: RunParams) {
         .spec
         .cleanup
         .clone()
-        .filter(|_| exec == Exec::Started && !owns_cleanup)
+        .filter(|_| {
+            exec == Exec::Started {
+                shim_owns_cleanup: false,
+            }
+        })
         .map(|spec| {
             // The process is gone, so the run is no longer ready.
             // The scheduler learns that first, since the cleanup's preparation below can block.
@@ -550,7 +574,7 @@ async fn run(params: RunParams) {
     stop_health_task(service_id, &mut probe).await;
     let cleanup = if let Some(prepared) = prepared {
         Some(prepared.run().await)
-    } else if owns_cleanup {
+    } else if exec.shim_owns_cleanup() {
         // The log is mirrored whole before `Exited`.
         if let Some(tail) = owned.tail.take() {
             tail.finish(&sink);

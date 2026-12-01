@@ -672,12 +672,13 @@ const OWNING_SHIM_PROCESS: &str = "MICROMUX_TEST_OWNING_SHIM";
 /// Stands in for a shim that owns the cleanup, in the process that [`Fixture::owning`] starts,
 /// through the shim's own end of the lifecycle channel.
 ///
-/// It records its pid, and in `$SHIM_LOG` each request it reads (`offer`, `stop`, `go`, or
-/// `closed` for an end of file), then waits while `$SHIM_HOLD` exists, and reports a start that
-/// owns the cleanup.
+/// It records its pid, and in `$SHIM_LOG` each request it reads (`offer`, `stop`, or `closed` for
+/// an end of file), then waits while `$SHIM_HOLD` exists, and reports a start that owns the
+/// cleanup.
 /// Its service ends on the request it reads next, or on its own once `end` exists when
 /// `$SHIM_ENDS_ON_ITS_OWN` is set, with exit code 3, which it reports.
-/// Then it reads the go, and cleans up: with a log, it writes the header
+/// Then it reads the end of the supervisor's requests, and cleans up: with a log, it writes the
+/// header
 /// `micromux: cleanup after run 1` and reports it, then the output `line one` and `line two`, the
 /// latter without a newline.
 /// It waits while `hold-cleanup` exists, reports that the cleanup exited with 0, and records
@@ -733,7 +734,6 @@ fn owning_shim() -> eyre::Result<()> {
         record(match request {
             Request::Offer { .. } => "offer",
             Request::Stop => "stop",
-            Request::Go => "go",
             Request::Closed => "closed",
         })
     };
@@ -785,14 +785,19 @@ fn probe_until_stopped() -> crate::HealthcheckSpec {
     }
 }
 
-/// Waits until the shim logged the go, and returns whether the run's probe had ended by then,
-/// as its finished attempt in the model tells; then kills the probe's output holder.
-async fn probe_ended_at_the_go(fixture: &Fixture, run: &Run, id: &str) -> eyre::Result<bool> {
+/// Waits until the shim logged the end of the supervisor's requests, and returns whether the
+/// run's probe had ended by then, as its finished attempt in the model tells; then kills the
+/// probe's output holder.
+async fn probe_ended_at_the_release(fixture: &Fixture, run: &Run, id: &str) -> eyre::Result<bool> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    while !fixture.read("shim-log").lines().any(|line| line == "go") {
+    while !fixture
+        .read("shim-log")
+        .lines()
+        .any(|line| line == "closed")
+    {
         eyre::ensure!(
             tokio::time::Instant::now() < deadline,
-            "the shim never got the go"
+            "the supervisor never ended its requests"
         );
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
@@ -835,7 +840,7 @@ async fn only_a_service_with_a_cleanup_is_offered_it() -> eyre::Result<()> {
 }
 
 /// A stop before the start report closes the channel, which a shim from before the offer reads as
-/// the stop, and which leaves a shim that owns the cleanup to run it without a go.
+/// the stop, and which leaves a shim that owns the cleanup to run it without a further wait.
 /// Such a shim may own the cleanup, so its stop's watchdog never kills it, not even past the
 /// margin that a shim without the cleanup gets.
 #[tokio::test]
@@ -854,7 +859,7 @@ async fn a_stop_before_the_start_closes_the_channel_and_spares_the_owner() -> ey
     let (events, end) = until_end(&mut run).await?;
 
     assert!(!killed_early, "the shim was killed before its start report");
-    // The shim read the stop as an end of file, and so its go.
+    // The shim read the stop as an end of file, which also ended the requests.
     assert_eq!(fixture.read("shim-log"), "offer\nclosed\nclosed\ndone\n");
     assert!(
         !events.iter().any(is_started),
@@ -868,9 +873,10 @@ async fn a_stop_before_the_start_closes_the_channel_and_spares_the_owner() -> ey
 }
 
 /// A stop after the start report of a shim that owns the cleanup is a request that keeps the
-/// channel open, and the go follows once the run's probe ended.
+/// channel open, which the supervisor closes for writing only once the run's probe ended.
 #[tokio::test]
-async fn a_stop_after_the_start_is_a_request_and_the_go_follows_the_probe() -> eyre::Result<()> {
+async fn a_stop_after_the_start_is_a_request_and_the_cleanup_follows_the_probe() -> eyre::Result<()>
+{
     let fixture = Fixture::owning()?;
     let mut service = fixture.service("stopped", "sleep 60", "")?;
     service.spec.healthcheck = Some(probe_until_stopped());
@@ -880,12 +886,15 @@ async fn a_stop_after_the_start_is_a_request_and_the_go_follows_the_probe() -> e
     pid_in(&fixture.path("probe-pid")).await?;
 
     run.terminate.cancel();
-    let probe_ended = probe_ended_at_the_go(&fixture, &run, "stopped").await?;
+    let probe_ended = probe_ended_at_the_release(&fixture, &run, "stopped").await?;
     let (events, end) = until_end(&mut run).await?;
 
     assert!(started.is_empty(), "{started:?}");
-    assert!(probe_ended, "the go came before the probe ended");
-    assert_eq!(fixture.read("shim-log"), "offer\nstop\ngo\ndone\n");
+    assert!(
+        probe_ended,
+        "the cleanup was released before the probe ended"
+    );
+    assert_eq!(fixture.read("shim-log"), "offer\nstop\nclosed\ndone\n");
     let killed = events.iter().position(is_killed);
     let cleanup_started = events.iter().position(is_cleanup_started);
     assert!(killed.is_some() && killed < cleanup_started, "{events:?}");
@@ -896,7 +905,8 @@ async fn a_stop_after_the_start_is_a_request_and_the_go_follows_the_probe() -> e
 }
 
 /// A service that ends on its own under a shim that owns the cleanup reads as stopping at once,
-/// while the cleanup still runs, and the go reaches the shim only once the probe ended.
+/// while the cleanup still runs, and the end of the requests reaches the shim only once the probe
+/// ended.
 #[tokio::test]
 async fn a_service_that_ends_on_its_own_is_cleaned_up_after_its_probe() -> eyre::Result<()> {
     let fixture = Fixture::owning()?;
@@ -915,17 +925,20 @@ async fn a_service_that_ends_on_its_own_is_cleaned_up_after_its_probe() -> eyre:
     fixture.touch("hold-cleanup")?;
     fixture.touch("end")?;
     let before = until(&mut run, is_cleanup_started).await?;
-    let probe_ended = probe_ended_at_the_go(&fixture, &run, "ending").await?;
+    let probe_ended = probe_ended_at_the_release(&fixture, &run, "ending").await?;
     let cleaning = fixture.read("shim-log");
     std::fs::remove_file(fixture.path("hold-cleanup"))?;
     let (after, end) = until_end(&mut run).await?;
 
     // The scheduler learned of the cleanup while it ran, not once the shim was reaped.
-    assert_eq!(cleaning, "offer\ngo\n");
-    assert!(probe_ended, "the go came before the probe ended");
+    assert_eq!(cleaning, "offer\nclosed\n");
+    assert!(
+        probe_ended,
+        "the cleanup was released before the probe ended"
+    );
     assert!(!before.iter().any(is_killed), "{before:?}");
     assert!(after.is_empty(), "{after:?}");
-    assert_eq!(fixture.read("shim-log"), "offer\ngo\ndone\n");
+    assert_eq!(fixture.read("shim-log"), "offer\nclosed\ndone\n");
     assert_eq!(end.exit_code, Some(3));
     assert_eq!(end.cleanup, Some(cleaned()));
     assert!(reaped(shim), "the shim was not reaped");
@@ -959,7 +972,7 @@ async fn an_owned_cleanup_past_its_budget_is_left_to_finish() -> eyre::Result<()
         !killed,
         "the watchdog killed the shim that owns the cleanup"
     );
-    assert_eq!(fixture.read("shim-log"), "offer\nstop\ngo\ndone\n");
+    assert_eq!(fixture.read("shim-log"), "offer\nstop\nclosed\ndone\n");
     assert_eq!(end.cleanup, Some(cleaned()));
     assert!(reaped(shim), "the shim was not reaped");
     Ok(())
@@ -1005,7 +1018,8 @@ async fn the_cleanup_log_is_mirrored_whole_from_its_header() -> eyre::Result<()>
 }
 
 /// A run whose task is lost while the supervisor lives on ends its probe, and leaves the cleanup
-/// to the shim that owns it, which reads the closed channel as the stop and as the go.
+/// to the shim that owns it, which reads the closed channel as the stop and as the end of the
+/// requests.
 #[tokio::test]
 async fn a_lost_run_ends_its_probe_and_leaves_the_cleanup_to_its_owner() -> eyre::Result<()> {
     let fixture = Fixture::owning()?;

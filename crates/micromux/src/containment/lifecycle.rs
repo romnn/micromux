@@ -23,15 +23,16 @@
 //!   A shim that accepts owns the cleanup from the command's start on.
 //!   A shim from before the offer ignores it and reports a plain `Started`, and a supervisor from
 //!   before the offer sends none, which leaves the shim to the cleanup's earlier division of work.
-//! - It asks a shim that owns the cleanup to stop with a stop request, which keeps the channel open
-//!   for the go that it sends once the run's probe ended, and that the shim waits for before the
-//!   cleanup.
+//! - It asks a shim that owns the cleanup to stop with a stop request, which keeps the channel
+//!   open.
+//!   Once the run's probe ended, it shuts its end down for writing, and the shim runs the cleanup
+//!   on that end of file.
 //! - It asks any other shim to stop by shutting down its end for writing, which the shim reads as
 //!   an end of file; until the start report arrived it cannot know which shim it has, and a shim
 //!   from before the offer would discard a stop request.
 //!   A supervisor that dies closes its end, which the shim reads the same way.
 //!   Either way the shim stops the service's processes itself, so it is the only sender of their
-//!   stop signal, and a shim that owns the cleanup takes the end of file as the go.
+//!   stop signal, and a shim that owns the cleanup runs it on the end of file.
 //!
 //! A shim that does not own the cleanup tells a stop request from the supervisor's death by
 //! writing to the channel: a write fails once the supervisor's end is closed, and succeeds while a
@@ -92,9 +93,6 @@ const OFFER: u8 = 1;
 /// The tag of the request to stop the service, for a shim that owns the cleanup.
 const STOP: u8 = 2;
 
-/// The tag of the go for the cleanup, once the run's probe ended.
-const GO: u8 = 3;
-
 /// Why the shim gave no usable report.
 #[derive(Debug, thiserror::Error)]
 enum NoReport {
@@ -133,7 +131,6 @@ impl PendingStart {
                 stream: tokio::net::UnixStream::from_std(supervisor)?,
                 record: [0; RECORD_LEN],
                 filled: 0,
-                owns_cleanup: false,
             },
             shim: shim.into(),
             executable,
@@ -231,9 +228,6 @@ pub(crate) struct Lifecycle {
     /// The report as far as it arrived, so a read that a caller abandons loses nothing.
     record: [u8; RECORD_LEN],
     filled: usize,
-    /// Whether the shim reported that it owns the cleanup, which it then waits to be asked to
-    /// stop and to go on with.
-    owns_cleanup: bool,
 }
 
 impl Lifecycle {
@@ -295,42 +289,40 @@ impl Lifecycle {
     /// Parses the whole record, and makes room for the next.
     fn take_record(&mut self) -> io::Result<Report> {
         self.filled = 0;
-        let report = parse(self.record)?;
-        if let Report::Started { owns_cleanup } = report {
-            self.owns_cleanup = owns_cleanup;
-        }
-        Ok(report)
+        parse(self.record)
     }
 
     /// Asks the shim to stop the service's processes: their stop signal, the grace period, then
     /// `SIGKILL`.
     ///
-    /// A shim that owns the cleanup gets a stop request, after which the channel stays open for
-    /// [`Self::go`].
-    /// Any other shim, and one whose start report has not been read yet, gets an end of file: the
-    /// supervisor shuts the channel down for writing only, so a report the shim sends later still
-    /// arrives.
-    /// Until the start report, no probe has started, so the shim may run the cleanup without a go.
-    pub(crate) fn request_stop(&self) {
-        if self.owns_cleanup {
-            if let Err(err) = self.send(STOP, 0) {
-                tracing::debug!(?err, "the containment shim is gone before its stop request");
-            }
-            return;
-        }
-        // The shutdown takes no new fd, so it reaches the shim even when the process has none
-        // left.
-        // A shim that already exited has nothing left to stop.
-        if let Err(err) = rustix::net::shutdown(&self.stream, rustix::net::Shutdown::Write) {
+    /// A shim whose start report said that it owns the cleanup, as `shim_owns_cleanup` tells,
+    /// gets a stop request, after which the channel stays open until [`Self::end_requests`].
+    /// Any other shim, and one whose start report has not been read yet, gets the end of file of
+    /// [`Self::end_requests`] at once.
+    /// Until the start report, no probe has started, so the shim may run the cleanup right after
+    /// the stop.
+    pub(crate) fn request_stop(&self, shim_owns_cleanup: bool) {
+        if !shim_owns_cleanup {
+            self.end_requests();
+        } else if let Err(err) = self.send(STOP, 0) {
             tracing::debug!(?err, "the containment shim is gone before its stop request");
         }
     }
 
-    /// Tells a shim that owns the cleanup to run it, once the run's probe ended.
-    pub(crate) fn go(&self) {
-        // A shim stopped before its start report read an end of file instead, which is its go.
-        if let Err(err) = self.send(GO, 0) {
-            tracing::debug!(?err, "the containment shim takes no go");
+    /// Shuts the supervisor's end down for writing, which the shim reads as an end of file: the
+    /// stop for a shim that does not own the cleanup, and for one that does, once the run's
+    /// probe ended, its cue to run the cleanup.
+    ///
+    /// A report the shim sends later still arrives.
+    pub(crate) fn end_requests(&self) {
+        // The shutdown takes no new fd and queues no data, so it reaches the shim even when the
+        // process has no fd or memory to spare.
+        // A shim that already exited reads nothing more.
+        if let Err(err) = rustix::net::shutdown(&self.stream, rustix::net::Shutdown::Write) {
+            tracing::debug!(
+                ?err,
+                "the containment shim is gone before the end of its requests"
+            );
         }
     }
 
@@ -393,10 +385,11 @@ pub(crate) enum Request {
     Offer { run_generation: u64 },
     /// Stop the service's processes.
     Stop,
-    /// Run the cleanup, since the run's probe ended.
-    Go,
-    /// The supervisor's end is closed or shut down for writing, as by its death, the loss of the
-    /// run's task, or a stop asked for before the start report.
+    /// The supervisor's end is closed or shut down for writing: it asks for nothing more.
+    ///
+    /// For a shim that owns the cleanup, this is the cue to run it, whether a live supervisor
+    /// ended its requests once the run's probe ended or before the start report, or the
+    /// supervisor or the run's task is gone.
     Closed,
 }
 
@@ -488,7 +481,6 @@ impl ShimEnd {
                         });
                     }
                     STOP => return Some(Request::Stop),
-                    GO => return Some(Request::Go),
                     _ => {}
                 }
             }
@@ -678,7 +670,7 @@ mod tests {
         let lifecycle = start.wait().await?;
 
         let requested_before = shim.stop_requested();
-        lifecycle.request_stop();
+        lifecycle.request_stop(false);
         let requested = shim.stop_requested();
         let closed_after_request = shim.supervisor_closed();
         drop(lifecycle);
@@ -745,8 +737,8 @@ mod tests {
             },
         )?;
         let exhausted = std::fs::File::open("/dev/null").is_err();
-        lifecycle.request_stop();
-        owning.request_stop();
+        lifecycle.request_stop(false);
+        owning.request_stop(true);
 
         assert!(exhausted, "a descriptor was still free");
         assert!(shim.stop_requested(), "the stop request was not read");
@@ -797,7 +789,7 @@ mod tests {
         let (start, shim) = channel()?;
         let mut lifecycle = start.into_lifecycle();
 
-        lifecycle.request_stop();
+        lifecycle.request_stop(false);
         let requested = shim.stop_requested();
         shim.report_started();
 
@@ -820,8 +812,8 @@ mod tests {
     }
 
     /// A shim that owns the cleanup reports its start, the service's end, its log's header and
-    /// the cleanup's end in turn, and the supervisor asks it to stop and to go on with requests
-    /// that keep the channel open, until its end closes.
+    /// the cleanup's end in turn, and the supervisor asks it to stop with a request that keeps the
+    /// channel open, then ends its requests, after which the shim's reports still arrive.
     #[tokio::test]
     async fn an_owning_shim_and_its_supervisor_talk_in_records() -> eyre::Result<()> {
         let (start, mut shim) = channel()?;
@@ -831,26 +823,24 @@ mod tests {
         let mut lifecycle = start.into_lifecycle();
         let started = lifecycle.report().await?;
 
-        // The stop and the go arrive as requests, without an end of file in between.
-        lifecycle.request_stop();
+        lifecycle.request_stop(true);
         let stop = shim.next_request();
+        let idle = shim.next_request();
         shim.report_service_ended(143);
         let ended = lifecycle.report().await?;
-        lifecycle.go();
-        let go = shim.next_request();
-        let idle = shim.next_request();
+        lifecycle.end_requests();
+        let end = shim.next_request();
         shim.report_log_ready(42);
         shim.report_cleanup(&Ending::Exited(0));
         let log_ready = lifecycle.report().await?;
         let cleaned = lifecycle.report().await?;
-        drop(lifecycle);
 
         assert_eq!(offer, Some(3));
         assert_eq!(started, Report::Started { owns_cleanup: true });
         assert_eq!(stop, Some(Request::Stop));
+        assert_eq!(idle, None, "the stop request closed the channel");
         assert_eq!(ended, Report::ServiceEnded { exit_code: 143 });
-        assert_eq!(go, Some(Request::Go));
-        assert_eq!(idle, None, "the supervisor's end read as closed");
+        assert_eq!(end, Some(Request::Closed));
         assert_eq!(log_ready, Report::LogReady { header_len: 42 });
         assert_eq!(
             cleaned,
@@ -860,9 +850,54 @@ mod tests {
                 error: None,
             })
         );
-        // The supervisor's death closes the channel, which reads as such from then on.
+        // The end of the requests reads as such from then on.
         assert_eq!(shim.next_request(), Some(Request::Closed));
-        assert_eq!(shim.next_request(), Some(Request::Closed));
+        Ok(())
+    }
+
+    /// The records keep their bytes, which a shim and a supervisor of different versions exchange
+    /// after an upgrade: a tag byte, then the value in native byte order.
+    #[tokio::test]
+    async fn the_records_keep_their_bytes() -> eyre::Result<()> {
+        let request = |tag: u8, value: u64| [&[tag][..], &value.to_ne_bytes()].concat();
+        let report = |tag: u8, value: i32| [&[tag][..], &value.to_ne_bytes()].concat();
+        let (start, shim) = channel()?;
+        start.offer_cleanup(7)?;
+        let lifecycle = start.into_lifecycle();
+
+        lifecycle.request_stop(true);
+        let mut requests = [0; 18];
+        let requests_read = rustix::io::read(&shim.stream, &mut requests)?;
+        shim.report_started();
+        shim.report_started_owning_cleanup();
+        shim.report_failure(Some(&std::io::Error::from_raw_os_error(nix::libc::ENOENT)));
+        shim.report_service_ended(143);
+        shim.report_log_ready(42);
+        shim.report_cleanup(&Ending::Exited(124));
+        shim.report_cleanup(&Ending::Signaled("SIGKILL".to_string()));
+        shim.report_cleanup(&Ending::TimedOut(Duration::from_secs(1)));
+        shim.report_cleanup(&Ending::CannotRun("gone".to_string()));
+        let mut reports = [0; 45];
+        let reports_read = rustix::io::read(&lifecycle.stream, &mut reports)?;
+
+        assert_eq!(requests_read, requests.len());
+        assert_eq!(requests.to_vec(), [request(1, 7), request(2, 0)].concat());
+        assert_eq!(reports_read, reports.len());
+        assert_eq!(
+            reports.to_vec(),
+            [
+                report(1, 0),
+                report(3, 0),
+                report(2, nix::libc::ENOENT),
+                report(4, 143),
+                report(5, 42),
+                report(6, 124),
+                report(7, 0),
+                report(8, 0),
+                report(9, 0),
+            ]
+            .concat()
+        );
         Ok(())
     }
 

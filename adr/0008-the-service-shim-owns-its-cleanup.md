@@ -20,16 +20,16 @@ A better liveness check, or an acknowledged handoff, still leaves a moment in wh
 
 - **The shim owns the cleanup.** For a contained service with a cleanup, the supervisor offers the shim the cleanup over the run's lifecycle channel, queued before the spawn, with the run's generation for the log's header.
   A shim that accepts owns the cleanup from the command's start on.
-  Before the exec it takes the cleanup lock and the resource fence, and it holds both through the service's teardown, the wait for the go, the cleanup and the cleanup's reap.
+  Before the exec it takes the cleanup lock and the resource fence, and it holds both through the service's teardown, the wait for the end of the supervisor's requests, the cleanup and the cleanup's reap.
   A confirmed exec failure releases both without a cleanup.
   A natural exit and a requested stop reach the same teardown and cleanup: the shim stops what is left of the service's processes before it reports their end.
 - **The wire.** The shim reports a start that owns the cleanup, the service's end, that the log holds its header, and the cleanup's outcome, in which a timeout is a record of its own rather than exit code 124.
-  The supervisor sends the offer, a stop request that keeps the channel open, and the go.
-  Until a start that owns the cleanup has arrived, a stop shuts the channel down for writing as before: a shim from before the offer discards requests, and no probe can have started yet.
+  The supervisor sends the offer and a stop request that keeps the channel open, and it ends its requests by shutting its end down for writing.
+  Until a start that owns the cleanup has arrived, a stop ends the requests at once, as before: a shim from before the offer discards requests, and no probe can have started yet.
   No record carries the generation after the offer, and nothing is acknowledged.
-- **The probe ends before the cleanup on the live path.** On the service's end the supervisor publishes `CleanupStarted`, which clears the pid, the uptime and the readiness, then ends and joins the run's probe, then sends the go.
-  The shim waits for the go without a deadline.
-  An end of file counts as the go: a supervisor or a run's task that is gone sends none, and the probe's own shim stops the probe on its own end of file.
+- **The probe ends before the cleanup on the live path.** On the service's end the supervisor publishes `CleanupStarted`, which clears the pid, the uptime and the readiness, then ends and joins the run's probe, then ends its requests.
+  The shim waits for that end of file without a deadline.
+  A closed channel reads the same: a supervisor or a run's task that is gone asks for nothing more, and the probe's own shim stops the probe on its own end of file.
   A run's task that is lost ends its probe as it drops, and a probe checks its cancellation before it spawns.
 - **The watchdog reports, and kills only what owns no cleanup.** From the moment an offered shim could own the cleanup, that is an offered launch with no confirmed start without it and no confirmed failure, the supervisor's stop watchdog only logs an overrun of the whole budget.
   It stays lethal for confirmed legacy starts and confirmed exec failures.
@@ -38,7 +38,7 @@ A better liveness check, or an acknowledged handoff, still leaves a moment in wh
   The shim's sweeps, graceful and forced, and its fallback without a process table target those groups, never the shim's.
 - **The lock fails the launch.** A shim that cannot take the cleanup lock reports a failed start and runs nothing.
   A wait for a busy lock gives up on the supervisor's stop or death.
-  The deadline the shim records in the lock is a restarted session's wait budget, refreshed as the teardown starts and again as the cleanup starts: an estimate, not a bound, since the go's wait has none.
+  The deadline the shim records in the lock is a restarted session's wait budget, refreshed as the teardown starts and again as the cleanup starts: an estimate, not a bound, since the wait for the end of the requests has none.
 - **The supervisor observes.** The shim writes the cleanup log's header and footer.
   On its report that the header is written, the supervisor mirrors the log read-only from past the header, never truncates it, and never opens it before.
   It mirrors the rest before the run's final `Exited`, and carries the typed outcome in the run's end.
@@ -55,13 +55,13 @@ A better liveness check, or an acknowledged handoff, still leaves a moment in wh
 
 ### C2. The probe's ordering without a probe pipe
 
-- *Why:* a live supervisor joins the probe before the go, which is today's guarantee; when the supervisor or the run's task is gone, nothing guaranteed the ordering before either.
+- *Why:* a live supervisor joins the probe before it ends its requests, which is today's guarantee; when the supervisor or the run's task is gone, nothing guaranteed the ordering before either.
 - *Rejected:* a pipe per probed run, whose writers are the probe's admission and the probe's shim, and which the service's shim waits to reach its end of file. It adds a cross-process protocol for a guarantee a crashed supervisor never had.
 - *Consequence:* when the owner is lost, the cleanup can overlap a probe that is still stopping.
 
 ### C3. A diagnostic watchdog for a shim that may own the cleanup
 
-- *Why:* the go's wait has no deadline, and a stalled filesystem or scheduler can stretch the teardown; a kill near the end of any budget cuts the cleanup short and releases the lock and the fence before it ended.
+- *Why:* the wait for the end of the requests has no deadline, and a stalled filesystem or scheduler can stretch the teardown; a kill near the end of any budget cuts the cleanup short and releases the lock and the fence before it ended.
 - *Rejected:* a lethal watchdog past the whole budget of the stop, the probe's stop, the cleanup's timeout and margins.
 - *Consequence:* a shim that wedges once it may own the cleanup holds its run open; shutdown's drain deadline abandons the run.
 
@@ -82,18 +82,23 @@ A better liveness check, or an acknowledged handoff, still leaves a moment in wh
 - A shim older than the channel rejects the channel's flag and starts nothing, so the launch fails. It is never retried: an end of file alone cannot tell that the command did not run.
 - The control protocol does not change ([ADR 2](0002-control-protocol-stays-backward-compatible.md)).
 
+### C7. The end of the requests releases the cleanup, not a record
+
+- *Why:* the shim reads a closed channel as the release anyway, for a supervisor or a run's task that is gone. A write half-close queues no data, so it cannot fail for want of memory, where a lost record would leave a healthy shim waiting with the lock and the fence held.
+- *Rejected:* a go record after the probe's join, which repeated the end of file's meaning.
+
 ## Consequences
 
 - A cleanup is no longer lost when the supervisor dies as a service ends, or when a shutdown aborts the run's task.
-- A supervisor that is alive but never sends the go holds the cleanup back; that is part of #147.
+- A supervisor that is alive but never ends its requests holds the cleanup back; that is part of #147.
 - The cleanup's log names the run it followed even when the supervisor died.
 - The cleanup-only shim and A10's fence handoff stay, only for shims from before the offer.
 - #147 keeps the shutdown deadline's trade-off, blocking supervisor I/O, and the direct child's teardown.
 
 ## References
 
-- `crates/micromux/src/containment/lifecycle.rs`: the records, `PendingStart::offer_cleanup`, `Lifecycle::request_stop`, `Lifecycle::go`, `ShimEnd::next_request`
-- `crates/micromux/src/containment/shim/mod.rs`: `run`, `start`, `lock_owned_cleanup`, `finish_owned`, `wait_for_go`, `Placement`, `clean_up`, `stop_group`
+- `crates/micromux/src/containment/lifecycle.rs`: the records, `PendingStart::offer_cleanup`, `Lifecycle::request_stop`, `Lifecycle::end_requests`, `ShimEnd::next_request`
+- `crates/micromux/src/containment/shim/mod.rs`: `run`, `start`, `lock_owned_cleanup`, `finish_owned`, `wait_for_the_end_of_requests`, `Placement`, `clean_up`, `stop_group`
 - `crates/micromux/src/scheduler/pty/run/mod.rs`: the offer, `OwnedCleanup`, the diagnostic watchdog, `Probe`
 - `crates/micromux/src/health_check/mod.rs`: `run_loop`'s check before a probe
 - `crates/micromux/src/cleanup/mod.rs`: `LogTail::attach`; `crates/micromux/src/cleanup/unix.rs`: `try_lock`, `record_deadline`

@@ -976,8 +976,8 @@ fn shims_hold_the_cleanup_lock_through_the_whole_teardown() -> eyre::Result<()> 
     Ok(())
 }
 
-/// A service stopped while its supervisor lives is cleaned up exactly once, by its shim on the
-/// supervisor's go, before the run reads as exited.
+/// A service stopped while its supervisor lives is cleaned up exactly once, by its shim once the
+/// supervisor ended its requests, before the run reads as exited.
 #[test]
 fn a_stopped_services_cleanup_runs_once_by_the_live_supervisor() -> eyre::Result<()> {
     let directory = tempfile::tempdir()?;
@@ -1466,8 +1466,6 @@ mod tag {
     pub const OFFER: u8 = 1;
     /// The supervisor's stop request, to a shim that owns the cleanup.
     pub const STOP: u8 = 2;
-    /// The supervisor's go for the cleanup.
-    pub const GO: u8 = 3;
     /// The shim started the command, without the cleanup.
     pub const STARTED: u8 = 1;
     /// The shim could not start the command, with the errno.
@@ -1517,6 +1515,12 @@ impl Channel {
     /// Sends the supervisor's request `tag` with `value`.
     fn request(&self, tag: u8, value: u64) -> eyre::Result<()> {
         request(&self.supervisor, tag, value)
+    }
+
+    /// Shuts the supervisor's end down for writing, which ends its requests, as a live supervisor
+    /// does once the run's probe ended.
+    fn end_requests(&self) -> eyre::Result<()> {
+        Ok(self.supervisor.shutdown(std::net::Shutdown::Write)?)
     }
 
     /// Closes the supervisor's end, as the supervisor's death does.
@@ -1654,12 +1658,12 @@ fn a_supervisor_lost_after_the_service_exits_leaves_the_cleanup_to_its_shim() ->
     Ok(())
 }
 
-/// A shim that owns the cleanup holds it until the supervisor's go, and a supervisor that dies
-/// during that wait leaves the cleanup to run exactly once.
+/// A shim that owns the cleanup holds it until the supervisor ends its requests, and a supervisor
+/// that dies during that wait leaves the cleanup to run exactly once.
 /// The deadline the shim records in the cleanup's lock, a restarted session's wait budget, starts
 /// afresh with the teardown.
 #[test]
-fn a_supervisor_lost_during_the_go_wait_leaves_the_cleanup_to_its_shim() -> eyre::Result<()> {
+fn a_supervisor_lost_while_its_requests_go_on_leaves_the_cleanup_to_its_shim() -> eyre::Result<()> {
     let directory = tempfile::tempdir()?;
     let lock = directory.path().join("svc.lock");
     let mut channel = owning_shim(
@@ -1703,7 +1707,7 @@ fn a_supervisor_lost_during_the_go_wait_leaves_the_cleanup_to_its_shim() -> eyre
             value: 1,
         }
     );
-    assert!(!cleaned_early, "the cleanup ran before the go");
+    assert!(!cleaned_early, "the cleanup ran before the requests ended");
     assert!(
         teardown_deadline >= started_deadline + 900,
         "the deadline moved from {started_deadline} to {teardown_deadline} ms"
@@ -1720,10 +1724,11 @@ fn a_supervisor_lost_during_the_go_wait_leaves_the_cleanup_to_its_shim() -> eyre
     Ok(())
 }
 
-/// A shim that owns the cleanup runs it on the live supervisor's go, frames its log with the
-/// header of the offered run and the footer, and reports the header and how the cleanup ended.
+/// A shim that owns the cleanup runs it once the live supervisor ends its requests, frames its log
+/// with the header of the offered run and the footer, and reports the header and how the cleanup
+/// ended.
 #[test]
-fn an_owning_shim_cleans_up_on_the_go_and_reports_it() -> eyre::Result<()> {
+fn an_owning_shim_cleans_up_on_the_end_of_requests_and_reports_it() -> eyre::Result<()> {
     let directory = tempfile::tempdir()?;
     let log = directory.path().join("cleanup.log");
     std::fs::write(&log, "the previous cleanup\n")?;
@@ -1741,7 +1746,7 @@ fn an_owning_shim_cleans_up_on_the_go_and_reports_it() -> eyre::Result<()> {
 
     channel.request(tag::STOP, 0)?;
     let ended = channel.report()?;
-    channel.request(tag::GO, 0)?;
+    channel.end_requests()?;
     let log_ready = channel.report()?;
     let cleaned = channel.report()?;
     let exited = exit_status(&mut channel.shim.0, Duration::from_secs(30))?;
@@ -1845,7 +1850,7 @@ fn an_owning_shim_reports_a_timeout_apart_from_an_exit_with_124() -> eyre::Resul
         let mut channel = owning_shim(directory.path(), &["true"], cleanup, args)?;
         let ended = channel.report()?;
         eyre::ensure!(ended.tag == tag::SERVICE_ENDED, "{ended:?}");
-        channel.request(tag::GO, 0)?;
+        channel.end_requests()?;
         let cleaned = channel.report()?;
         exit_status(&mut channel.shim.0, Duration::from_secs(30))?;
         Ok(cleaned)
@@ -1918,7 +1923,7 @@ fn an_owning_shim_stops_what_a_service_leaves_before_the_cleanup() -> eyre::Resu
     )?;
 
     let ended = channel.report()?;
-    channel.request(tag::GO, 0)?;
+    channel.end_requests()?;
     let cleaned = channel.report()?;
     exit_status(&mut channel.shim.0, Duration::from_secs(30))?;
     let left = read_pid(

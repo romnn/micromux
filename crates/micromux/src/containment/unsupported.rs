@@ -58,7 +58,7 @@ impl PendingStart {
 pub(crate) enum Lifecycle {}
 
 impl Lifecycle {
-    pub(crate) fn go(&self) {
+    pub(crate) fn end_requests(&self) {
         match *self {}
     }
 }

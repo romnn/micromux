@@ -178,18 +178,21 @@ impl RunChild {
     /// Asks the child to stop, and returns the deadline past which its stop is overdue.
     ///
     /// The shim of a contained run stops the service itself, so the supervisor signals nothing.
+    /// `shim_owns_cleanup` says that the shim's start report said it owns the cleanup, see
+    /// [`Lifecycle::request_stop`].
     pub(in crate::scheduler::pty) async fn stop(
         &mut self,
         service_id: &ServiceID,
         force_kill_after: Duration,
         stop_signal: crate::spec::StopSignal,
+        shim_owns_cleanup: bool,
     ) -> Option<tokio::time::Instant> {
         // A reaped child's pid may name another process by now.
         self.child.as_ref()?;
         self.process.log_stop(service_id, stop_signal);
         match &self.owner {
             Owner::Contained(lifecycle) => {
-                lifecycle.request_stop();
+                lifecycle.request_stop(shim_owns_cleanup);
                 let now = tokio::time::Instant::now();
                 Some(
                     now.checked_add(force_kill_after + SHIM_STOP_MARGIN)
@@ -360,6 +363,7 @@ mod tests {
                 &"svc".to_string(),
                 Duration::from_secs(1),
                 crate::spec::StopSignal::Term,
+                false,
             )
             .await;
 

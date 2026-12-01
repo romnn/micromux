@@ -47,8 +47,8 @@
 //! - It runs the command in a process group of its own, which on the terminal is the foreground
 //!   group, so no stop of the command signals the shim.
 //! - Once the command's processes are gone, stopped or on their own, it reports their end and
-//!   waits for the supervisor's go, which follows once the run's probe ended; a closed channel
-//!   counts as the go.
+//!   waits until the supervisor ends its requests by shutting its end down for writing, which it
+//!   does once the run's probe ended; a closed channel ends them too.
 //!   Then it runs the cleanup in a group of its own, frames the cleanup's log, and reports how
 //!   the cleanup ended, before it lets go of the lock.
 //!
@@ -116,8 +116,8 @@ pub(crate) enum Report {
     /// `owns_cleanup` says that it accepted the supervisor's offer: it runs the service's cleanup
     /// itself, and reports the rest of this list.
     Started { owns_cleanup: bool },
-    /// The service's processes are gone, with this exit code; the shim waits for the go before it
-    /// runs the cleanup.
+    /// The service's processes are gone, with this exit code; the shim waits for the end of the
+    /// supervisor's requests before it runs the cleanup.
     ServiceEnded { exit_code: i32 },
     /// The cleanup's log holds its header, `header_len` bytes long, which the cleanup's output
     /// follows.

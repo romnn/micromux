@@ -299,28 +299,33 @@ struct Received {
 }
 
 /// How the shim's supervisor asks for the stop.
-enum Supervisor {
+enum Supervisor<'a> {
     /// Over the lifecycle channel; the supervisor sends the service no signal itself.
     Channel(ShimEnd),
     /// Over the lifecycle channel, from a supervisor that offered the shim the service's cleanup,
-    /// which the shim then owns; the run's generation names the run in the cleanup's log.
-    Offered {
-        lifecycle: ShimEnd,
-        run_generation: u64,
-    },
+    /// which the shim then owns.
+    Offered(Offer<'a>),
     /// By signalling the process group itself, as a supervisor from before the channel does,
     /// with when the shim received that signal.
     Legacy { stop_signalled: Option<Instant> },
 }
 
-impl Supervisor {
+impl Supervisor<'_> {
     /// The shim's end of the lifecycle channel, unless the supervisor is from before it.
     fn lifecycle(&self) -> Option<&ShimEnd> {
         match self {
-            Self::Channel(lifecycle) | Self::Offered { lifecycle, .. } => Some(lifecycle),
+            Self::Channel(lifecycle) | Self::Offered(Offer { lifecycle, .. }) => Some(lifecycle),
             Self::Legacy { .. } => None,
         }
     }
+}
+
+/// A supervisor's offer of the service's cleanup, which the shim accepted.
+struct Offer<'a> {
+    lifecycle: ShimEnd,
+    cleanup: &'a Cleanup,
+    /// The run's generation, which names the run in the cleanup's log.
+    run_generation: u64,
 }
 
 /// What ended the shim's watch over the command.
@@ -343,12 +348,13 @@ enum Watch {
 fn run(args: &ShimArgs, lifecycle: Option<ShimEnd>) -> i32 {
     let (sender, signals) = mpsc::channel();
     let mut supervisor = match lifecycle {
-        Some(mut lifecycle) => match lifecycle.offer().filter(|_| args.cleanup.is_some()) {
-            Some(run_generation) => Supervisor::Offered {
+        Some(mut lifecycle) => match (lifecycle.offer(), &args.cleanup) {
+            (Some(run_generation), Some(cleanup)) => Supervisor::Offered(Offer {
                 lifecycle,
+                cleanup,
                 run_generation,
-            },
-            None => Supervisor::Channel(lifecycle),
+            }),
+            _ => Supervisor::Channel(lifecycle),
         },
         None => Supervisor::Legacy {
             stop_signalled: None,
@@ -365,23 +371,8 @@ fn run(args: &ShimArgs, lifecycle: Option<ShimEnd>) -> i32 {
     let mut ended = None;
     let watch = watch(args, &mut supervisor, child, &signals, &mut ended);
     // A natural exit and a stop reach the same cleanup.
-    if let (
-        Supervisor::Offered {
-            lifecycle,
-            run_generation,
-        },
-        Some(cleanup),
-    ) = (&mut supervisor, &args.cleanup)
-    {
-        return finish_owned(Owned {
-            args,
-            cleanup,
-            lifecycle,
-            run_generation: *run_generation,
-            lock: lock.as_ref(),
-            child,
-            ended: &mut ended,
-        });
+    if let Supervisor::Offered(offer) = &mut supervisor {
+        return finish_owned(args, offer, lock.as_ref(), child, &mut ended);
     }
     if let Watch::Stop { supervisor_gone } = watch {
         stop(args, &supervisor, supervisor_gone, child, &mut ended);
@@ -439,7 +430,7 @@ fn watch(
         // whichever comes first enters the one stop.
         let stop_requested = match supervisor {
             Supervisor::Channel(lifecycle) => lifecycle.stop_requested(),
-            Supervisor::Offered { lifecycle, .. } => matches!(
+            Supervisor::Offered(Offer { lifecycle, .. }) => matches!(
                 lifecycle.next_request(),
                 Some(Request::Stop | Request::Closed)
             ),
@@ -575,17 +566,15 @@ fn start(
     };
     // A shim that owns the cleanup holds its lock from before the command's start, so a
     // restarted session waits for the cleanup however the supervisor ends.
-    let lock = match (&mut *supervisor, &args.cleanup) {
-        (Supervisor::Offered { lifecycle, .. }, Some(cleanup)) => {
-            match lock_owned_cleanup(args, cleanup, lifecycle) {
-                Ok(lock) => lock,
-                Err(cause) => {
-                    fail(supervisor, cause.as_ref());
-                    return Err(EXIT_CANNOT_RUN);
-                }
+    let lock = match &mut *supervisor {
+        Supervisor::Offered(offer) => match lock_owned_cleanup(args, offer) {
+            Ok(lock) => lock,
+            Err(cause) => {
+                fail(supervisor, cause.as_ref());
+                return Err(EXIT_CANNOT_RUN);
             }
-        }
-        _ => None,
+        },
+        Supervisor::Channel(_) | Supervisor::Legacy { .. } => None,
     };
     if !supervisor_alive(args.supervisor) {
         fail(supervisor, None);
@@ -597,7 +586,7 @@ fn start(
         command.env_remove(carrier);
     }
     let placement = match supervisor {
-        Supervisor::Offered { .. } => Placement::OwnGroup,
+        Supervisor::Offered(_) => Placement::OwnGroup,
         Supervisor::Channel(_) | Supervisor::Legacy { .. } => Placement::SharedGroup,
     };
     let child = match spawn(&mut command, placement) {
@@ -613,7 +602,7 @@ fn start(
     };
     match supervisor {
         Supervisor::Channel(lifecycle) => lifecycle.report_started(),
-        Supervisor::Offered { lifecycle, .. } => lifecycle.report_started_owning_cleanup(),
+        Supervisor::Offered(Offer { lifecycle, .. }) => lifecycle.report_started_owning_cleanup(),
         Supervisor::Legacy { .. } => {}
     }
     Ok(Started { child, fence, lock })
@@ -627,8 +616,9 @@ fn start(
 /// restarted session would not wait for must not be owned.
 fn lock_owned_cleanup(
     args: &ShimArgs,
-    cleanup: &Cleanup,
-    lifecycle: &mut ShimEnd,
+    Offer {
+        lifecycle, cleanup, ..
+    }: &mut Offer<'_>,
 ) -> Result<Option<File>, Option<std::io::Error>> {
     let Some(path) = cleanup.lock.as_deref() else {
         return Ok(None);
@@ -671,7 +661,7 @@ fn stop(
             .flatten()
     });
     let stop_signalled = match supervisor {
-        Supervisor::Channel(_) | Supervisor::Offered { .. } => None,
+        Supervisor::Channel(_) | Supervisor::Offered(_) => None,
         Supervisor::Legacy { stop_signalled } => *stop_signalled,
     };
     clean_up(args.stop_signal, args.grace, stop_signalled, child, ended);
@@ -684,7 +674,7 @@ fn stop(
     if let Some(cleanup) = &args.cleanup
         && (supervisor_gone
             || match supervisor {
-                Supervisor::Channel(lifecycle) | Supervisor::Offered { lifecycle, .. } => {
+                Supervisor::Channel(lifecycle) | Supervisor::Offered(Offer { lifecycle, .. }) => {
                     lifecycle.supervisor_closed() || !supervisor_alive(args.supervisor)
                 }
                 Supervisor::Legacy { .. } => supervisor_exits(args.supervisor),
@@ -706,48 +696,37 @@ fn stop(
     }
 }
 
-/// What [`finish_owned`] needs.
-struct Owned<'a> {
-    args: &'a ShimArgs,
-    cleanup: &'a Cleanup,
-    lifecycle: &'a mut ShimEnd,
-    run_generation: u64,
-    /// The cleanup's lock, which the shim holds until it returns.
-    lock: Option<&'a File>,
-    child: Workload,
-    ended: &'a mut Option<Ended>,
-}
-
 /// Finishes a run whose cleanup the shim owns, once the command exited or the stop is due, and
 /// returns the shim's exit status.
 ///
 /// A natural exit and a stop reach the same teardown and cleanup: the shim stops what is left of
-/// the service's processes, reports their end, waits for the supervisor's go, runs the cleanup,
-/// and reports how it ended.
-/// It holds the cleanup's lock and the fence until it has reaped the cleanup.
-fn finish_owned(owned: Owned<'_>) -> i32 {
-    let Owned {
-        args,
-        cleanup,
+/// the service's processes, reports their end, waits until the supervisor ends its requests, runs
+/// the cleanup, and reports how it ended.
+/// It holds the cleanup's `lock` and the fence until it has reaped the cleanup.
+fn finish_owned(
+    args: &ShimArgs,
+    Offer {
         lifecycle,
+        cleanup,
         run_generation,
-        lock,
-        child,
-        ended,
-    } = owned;
-    // The deadlines a restarted session reads are its wait budget, which the go's wait can
-    // outlast.
+    }: &mut Offer<'_>,
+    lock: Option<&File>,
+    child: Workload,
+    ended: &mut Option<Ended>,
+) -> i32 {
+    // The deadlines a restarted session reads are its wait budget, which the wait for the end of
+    // the requests can outlast.
     if let Some(lock) = lock {
         crate::cleanup::record_deadline(lock, args.grace + cleanup.timeout);
     }
     clean_up(args.stop_signal, args.grace, None, child, ended);
     lifecycle.report_service_ended(exit_code(*ended));
-    wait_for_go(lifecycle, args.supervisor);
+    wait_for_the_end_of_requests(lifecycle, args.supervisor);
     if let Some(lock) = lock {
         crate::cleanup::record_deadline(lock, cleanup.timeout);
     }
 
-    let header = crate::cleanup::header(Some(run_generation), &cleanup.command);
+    let header = crate::cleanup::header(Some(*run_generation), &cleanup.command);
     let log = open_cleanup_log(cleanup, Some(&header));
     if log.is_some() {
         // The header's line, with its newline.
@@ -764,17 +743,14 @@ fn finish_owned(owned: Owned<'_>) -> i32 {
     status(*ended)
 }
 
-/// Waits for the supervisor's go, which it sends once the run's probe ended.
+/// Waits until the supervisor ends its requests, which it does once the run's probe ended.
 ///
 /// The wait has no deadline, since a probe that still runs may use what the cleanup tears down.
-/// A closed channel counts as the go: a supervisor or a run's task that is gone sends none, and
-/// the probe's own shim stops the probe once its channel closes as well.
-fn wait_for_go(lifecycle: &mut ShimEnd, supervisor: u32) {
-    while !matches!(
-        lifecycle.next_request(),
-        Some(Request::Go | Request::Closed)
-    ) && supervisor_alive(supervisor)
-    {
+/// A stop request that crossed the service's end is skipped.
+/// A closed channel ends the requests too: a supervisor or a run's task that is gone sends
+/// nothing more, and the probe's own shim stops the probe once its channel closes as well.
+fn wait_for_the_end_of_requests(lifecycle: &mut ShimEnd, supervisor: u32) {
+    while lifecycle.next_request() != Some(Request::Closed) && supervisor_alive(supervisor) {
         lifecycle.wait(POLL_INTERVAL);
     }
 }
