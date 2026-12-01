@@ -12,6 +12,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::stalls::{self, Stage};
 use super::{RunParams, spawn_run};
+use crate::containment::{Request, ShimEnd};
 use crate::scheduler::{ProcessEvent, RunEnd, RunId};
 use crate::service::Service;
 use crate::test_util::{service_config, spanned_string};
@@ -46,59 +47,6 @@ const SHIM: &str = indoc::indoc! {r#"
     echo closed >> "$SHIM_LOG"
 "#};
 
-/// A stand-in for a shim that owns the cleanup, which `bash` runs as `__shim` as [`SHIM`].
-///
-/// It records its pid, and in `$SHIM_LOG` each request it reads (`offer`, `stop`, `go`, or
-/// `closed` for an end of file), then waits while `$SHIM_HOLD` exists, and reports a start that
-/// owns the cleanup.
-/// Its service ends on the request it reads next, or on its own once `end` exists when
-/// `$SHIM_ENDS_ON_ITS_OWN` is set, with exit code 3, which it reports.
-/// Then it reads the go, and cleans up: with a log, it writes the header
-/// `micromux: cleanup after run 1` and reports it, then the output `line one` and `line two`, the
-/// latter without a newline.
-/// It waits while `hold-cleanup` exists, reports that the cleanup exited with 0, and records
-/// `done`.
-/// It ignores its terminal's hangup and its stop signals, and lives on when the supervisor's end
-/// closes, as the shim does.
-const OWNING_SHIM: &str = indoc::indoc! {r#"
-    for fd; do :; done
-    log_file=
-    while [ $# -gt 0 ]; do
-        if [ "$1" = --cleanup-log ]; then log_file=$2; fi
-        shift
-    done
-    echo $$ > "$SHIM_PID"
-    trap '' HUP TERM INT PIPE
-    request() {
-        case "$(dd bs=9 count=1 <&"$fd" 2>/dev/null | od -An -tu1 | awk '{ print $1 }')" in
-            1) echo offer ;;
-            2) echo stop ;;
-            3) echo go ;;
-            '') echo closed ;;
-            *) echo unknown ;;
-        esac >> "$SHIM_LOG"
-    }
-    request
-    while [ -e "$SHIM_HOLD" ]; do sleep 0.01; done
-    printf '\003\000\000\000\000' >&"$fd"
-    if [ -n "$SHIM_ENDS_ON_ITS_OWN" ]; then
-        while [ ! -e end ]; do sleep 0.01; done
-    else
-        request
-    fi
-    printf '\004\003\000\000\000' >&"$fd"
-    request
-    if [ -n "$log_file" ]; then
-        header='micromux: cleanup after run 1'
-        echo "$header" > "$log_file"
-        printf "\\005\\$(printf %03o $((${#header} + 1)))\\000\\000\\000" >&"$fd"
-        printf 'line one\nline two' >> "$log_file"
-    fi
-    while [ -e hold-cleanup ]; do sleep 0.01; done
-    printf '\006\000\000\000\000' >&"$fd"
-    echo done >> "$SHIM_LOG"
-"#};
-
 /// The program the run's task starts its shim with.
 const SHIM_PROGRAM: &str = "/bin/bash";
 
@@ -112,9 +60,21 @@ impl Fixture {
         Self::with_shim(SHIM)
     }
 
-    /// A fixture whose shim owns the cleanup, see [`OWNING_SHIM`].
+    /// A fixture whose shim owns the cleanup: `bash` runs its `__shim` as [`SHIM`], which runs
+    /// [`owning_shim`] in a process of this test binary with the shim's arguments.
     fn owning() -> eyre::Result<Self> {
-        Self::with_shim(OWNING_SHIM)
+        let test_binary = std::env::current_exe()?;
+        let stand_in = crate::shell_join([
+            &*test_binary.to_string_lossy(),
+            "--exact",
+            "scheduler::pty::run::tests::owning_shim",
+            "--nocapture",
+            "--test-threads=1",
+            "--",
+        ]);
+        Self::with_shim(&format!(
+            "{OWNING_SHIM_PROCESS}=1 exec {stand_in} \"$@\" > /dev/null\n"
+        ))
     }
 
     fn with_shim(shim: &str) -> eyre::Result<Self> {
@@ -703,6 +663,107 @@ fn a_contained_run_that_loses_its_task_leaves_its_shim_to_stop_unsignalled() -> 
         }
     }
     Ok(())
+}
+
+/// The environment variable that has [`owning_shim`] run, which only the stand-in's process gets,
+/// see [`Fixture::owning`].
+const OWNING_SHIM_PROCESS: &str = "MICROMUX_TEST_OWNING_SHIM";
+
+/// Stands in for a shim that owns the cleanup, in the process that [`Fixture::owning`] starts,
+/// through the shim's own end of the lifecycle channel.
+///
+/// It records its pid, and in `$SHIM_LOG` each request it reads (`offer`, `stop`, `go`, or
+/// `closed` for an end of file), then waits while `$SHIM_HOLD` exists, and reports a start that
+/// owns the cleanup.
+/// Its service ends on the request it reads next, or on its own once `end` exists when
+/// `$SHIM_ENDS_ON_ITS_OWN` is set, with exit code 3, which it reports.
+/// Then it reads the go, and cleans up: with a log, it writes the header
+/// `micromux: cleanup after run 1` and reports it, then the output `line one` and `line two`, the
+/// latter without a newline.
+/// It waits while `hold-cleanup` exists, reports that the cleanup exited with 0, and records
+/// `done`.
+/// It ignores its terminal's hangup and its stop signals, and lives on when the supervisor's end
+/// closes, as the shim does.
+#[test]
+fn owning_shim() -> eyre::Result<()> {
+    use std::io::Write as _;
+
+    if std::env::var_os(OWNING_SHIM_PROCESS).is_none() {
+        return Ok(());
+    }
+    for signal in [
+        signal_hook::consts::SIGHUP,
+        signal_hook::consts::SIGTERM,
+        signal_hook::consts::SIGINT,
+    ] {
+        signal_hook::flag::register(signal, std::sync::Arc::default())?;
+    }
+    let args = std::env::args().collect::<Vec<_>>();
+    let flag = |name: &str| args.iter().skip_while(|arg| *arg != name).nth(1);
+    let fd = flag("--lifecycle-fd")
+        .ok_or_eyre("the shim got no lifecycle channel")?
+        .parse()?;
+    #[expect(
+        unsafe_code,
+        reason = "the stand-in's process got its end of the channel from the supervisor, and takes \
+                  it only here"
+    )]
+    let adopted = unsafe { ShimEnd::adopt(fd) };
+    let mut channel = adopted?;
+    let variable = |name: &str| {
+        std::env::var_os(name)
+            .map(PathBuf::from)
+            .ok_or_else(|| eyre::eyre!("${name} is not set"))
+    };
+    let log = variable("SHIM_LOG")?;
+    let record = |line: &str| -> eyre::Result<()> {
+        let mut log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log)?;
+        Ok(writeln!(log, "{line}")?)
+    };
+    let read_request = |channel: &mut ShimEnd| -> eyre::Result<()> {
+        let request = loop {
+            if let Some(request) = channel.next_request() {
+                break request;
+            }
+            channel.wait(Duration::from_secs(1));
+        };
+        record(match request {
+            Request::Offer { .. } => "offer",
+            Request::Stop => "stop",
+            Request::Go => "go",
+            Request::Closed => "closed",
+        })
+    };
+    let wait_while = |exists: bool, path: &Path| {
+        while path.exists() == exists {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+
+    std::fs::write(variable("SHIM_PID")?, std::process::id().to_string())?;
+    read_request(&mut channel)?;
+    wait_while(true, &variable("SHIM_HOLD")?);
+    channel.report_started_owning_cleanup();
+    if std::env::var_os("SHIM_ENDS_ON_ITS_OWN").is_some() {
+        wait_while(false, Path::new("end"));
+    } else {
+        read_request(&mut channel)?;
+    }
+    channel.report_service_ended(3);
+    read_request(&mut channel)?;
+    if let Some(cleanup_log) = flag("--cleanup-log") {
+        let header = "micromux: cleanup after run 1\n";
+        std::fs::write(cleanup_log, header)?;
+        channel.report_log_ready(header.len());
+        let mut cleanup_log = std::fs::OpenOptions::new().append(true).open(cleanup_log)?;
+        write!(cleanup_log, "line one\nline two")?;
+    }
+    wait_while(true, Path::new("hold-cleanup"));
+    channel.report_cleanup(&crate::cleanup::Ending::Exited(0));
+    record("done")
 }
 
 /// A probe that runs until it is stopped, and records its pid in `probe-pid`.

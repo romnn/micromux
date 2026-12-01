@@ -388,7 +388,7 @@ fn parse(record: [u8; RECORD_LEN]) -> io::Result<Report> {
 
 /// What the supervisor asks of a shim.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Request {
+pub(crate) enum Request {
     /// The service's cleanup is the shim's, and the run's generation names the run in its log.
     Offer { run_generation: u64 },
     /// Stop the service's processes.
@@ -402,7 +402,7 @@ pub(super) enum Request {
 
 /// The shim's end of the channel.
 #[derive(Debug)]
-pub(super) struct ShimEnd {
+pub(crate) struct ShimEnd {
     stream: UnixStream,
     /// The supervisor's request as far as it arrived.
     request: [u8; REQUEST_LEN],
@@ -425,7 +425,7 @@ impl ShimEnd {
         reason = "taking ownership of an fd breaks I/O safety if anything else owns it, so the \
                   caller vouches that nothing does"
     )]
-    pub(super) unsafe fn adopt(fd: RawFd) -> io::Result<Self> {
+    pub(crate) unsafe fn adopt(fd: RawFd) -> io::Result<Self> {
         // The fd is checked to be open before it is owned.
         #[expect(
             unsafe_code,
@@ -467,7 +467,7 @@ impl ShimEnd {
     /// It never blocks, and once the supervisor's end is closed it returns [`Request::Closed`]
     /// every time.
     /// It skips a request it does not know, as a newer supervisor may send.
-    pub(super) fn next_request(&mut self) -> Option<Request> {
+    pub(crate) fn next_request(&mut self) -> Option<Request> {
         while let Some(rest @ [_, ..]) = self.request.get_mut(self.filled..) {
             match (&self.stream).read(rest) {
                 Ok(0) => return Some(Request::Closed),
@@ -497,7 +497,7 @@ impl ShimEnd {
     }
 
     /// Waits up to `timeout` for the supervisor to send something or close its end.
-    pub(super) fn wait(&self, timeout: Duration) {
+    pub(crate) fn wait(&self, timeout: Duration) {
         use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 
         let timeout = PollTimeout::try_from(timeout).unwrap_or(PollTimeout::MAX);
@@ -512,7 +512,7 @@ impl ShimEnd {
     }
 
     /// Reports that the command started, under this shim as the owner of the cleanup.
-    pub(super) fn report_started_owning_cleanup(&self) {
+    pub(crate) fn report_started_owning_cleanup(&self) {
         self.report(STARTED_OWNING_CLEANUP, 0);
     }
 
@@ -526,21 +526,21 @@ impl ShimEnd {
     }
 
     /// Reports that the service's processes are gone, with `exit_code`.
-    pub(super) fn report_service_ended(&self, exit_code: i32) {
+    pub(crate) fn report_service_ended(&self, exit_code: i32) {
         self.report(SERVICE_ENDED, exit_code);
     }
 
     /// Reports that the cleanup's log holds its header, `header_len` bytes long.
     ///
     /// A header too long for the record goes unreported, which leaves the log unmirrored.
-    pub(super) fn report_log_ready(&self, header_len: usize) {
+    pub(crate) fn report_log_ready(&self, header_len: usize) {
         if let Ok(header_len) = u32::try_from(header_len) {
             self.report(LOG_READY, header_len.cast_signed());
         }
     }
 
     /// Reports how the cleanup ended.
-    pub(super) fn report_cleanup(&self, ending: &Ending) {
+    pub(crate) fn report_cleanup(&self, ending: &Ending) {
         match ending {
             Ending::Exited(code) => self.report(CLEANUP_EXITED, *code),
             Ending::Signaled(_) => self.report(CLEANUP_SIGNALED, 0),

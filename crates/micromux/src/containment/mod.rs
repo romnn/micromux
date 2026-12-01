@@ -100,6 +100,9 @@ cfg_select! {
 }
 
 pub(crate) use lifecycle::{Lifecycle, PendingStart};
+/// The shim's end of the lifecycle channel, through which the run's tests stand in for a shim.
+#[cfg(all(test, unix))]
+pub(crate) use lifecycle::{Request, ShimEnd};
 
 /// What the shim of a contained launch reports over its lifecycle channel, beyond a failed start.
 #[cfg_attr(
