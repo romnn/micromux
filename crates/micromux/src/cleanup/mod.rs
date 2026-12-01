@@ -1106,6 +1106,9 @@ mod tests {
 
     /// A direct cleanup that exits after its timeout, before the next check would have come
     /// without one, still times out: the wait checks again right at the deadline.
+    ///
+    /// The cleanup exits well after its timeout, which leaves the wait most of a poll interval to
+    /// reach its check at the deadline on a loaded host.
     #[cfg(unix)]
     #[test]
     fn a_cleanup_that_ends_past_its_timeout_times_out() -> eyre::Result<()> {
@@ -1114,8 +1117,8 @@ mod tests {
         let service = crate::service::Service::new("svc", directory.path(), config)?;
         let cleanup = Cleanup {
             spec: CleanupSpec {
-                command: ["sh", "-c", "sleep 0.015"].map(str::to_string).to_vec(),
-                timeout: Duration::from_millis(5),
+                command: ["sh", "-c", "sleep 0.018"].map(str::to_string).to_vec(),
+                timeout: Duration::from_millis(1),
                 files: None,
             },
             run_generation: 1,
