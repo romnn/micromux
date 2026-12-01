@@ -937,7 +937,7 @@ async fn a_stop_before_the_start_closes_the_channel_and_spares_the_owner() -> ey
 
 /// A stop after the start report of a shim that owns the cleanup is a request that keeps the
 /// channel open, which the supervisor closes for writing only once the run's probe ended.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn a_stop_after_the_start_is_a_request_and_the_cleanup_follows_the_probe() -> eyre::Result<()>
 {
     let fixture = Fixture::owning()?;
@@ -971,7 +971,7 @@ async fn a_stop_after_the_start_is_a_request_and_the_cleanup_follows_the_probe()
 /// A service that ends on its own under a shim that owns the cleanup reads as stopping at once,
 /// while the cleanup still runs, and the end of the requests reaches the shim only once the probe
 /// ended.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn a_service_that_ends_on_its_own_is_cleaned_up_after_its_probe() -> eyre::Result<()> {
     let fixture = Fixture::owning()?;
     let mut service = fixture.service("ending", "sleep 60", "")?;

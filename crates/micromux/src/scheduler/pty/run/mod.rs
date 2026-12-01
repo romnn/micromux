@@ -742,7 +742,7 @@ async fn stop_health_task(service_id: &ServiceID, probe: &mut Option<Probe>) {
         }
     }
     #[cfg(all(test, unix))]
-    stalls::wait(service_id, stalls::Stage::ProbeStopped);
+    stalls::hold(service_id, stalls::Stage::ProbeStopped).await;
 }
 
 /// A run's launch, which runs on a thread of its own.
@@ -966,7 +966,8 @@ impl SessionLeader {
     }
 }
 
-/// Launches and runs that a test holds up on their thread, at a stage of its choice.
+/// Launches that a test holds up on their thread, and runs that it holds up in their task, at a
+/// stage of its choice.
 #[cfg(all(test, unix))]
 pub(in crate::scheduler) mod stalls {
     use parking_lot::{Condvar, Mutex};
@@ -979,8 +980,7 @@ pub(in crate::scheduler) mod stalls {
         /// After the spawn, so the process runs while its run does not know of it yet, as during
         /// a slow `exec`.
         Spawned,
-        /// Once the run's probe ended, so the run's next step waits; it blocks the runtime's
-        /// thread that runs the run's task.
+        /// Once the run's probe ended, so the run's next step waits.
         ProbeStopped,
     }
 
@@ -1011,7 +1011,21 @@ pub(in crate::scheduler) mod stalls {
         }
     }
 
-    /// Blocks while the launches or runs of `service_id` are held up at `stage`.
+    /// Waits without blocking the runtime while the runs of `service_id` are held up at
+    /// `stage`.
+    pub(super) async fn hold(service_id: &str, stage: Stage) {
+        let stalled = || {
+            STALLED
+                .lock()
+                .iter()
+                .any(|(stalled, at)| stalled == service_id && *at == stage)
+        };
+        while stalled() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Blocks while the launches of `service_id` are held up at `stage`.
     pub(super) fn wait(service_id: &str, stage: Stage) {
         let mut stalled = STALLED.lock();
         while stalled
