@@ -1648,20 +1648,20 @@ const NOTE_CLEANUP: [&str; 3] = ["sh", "-c", "echo cleaned >> cleanups"];
 /// `args`, lets `before` act as the shim's supervisor with the service's pid, and then loses the
 /// supervisor, whose end closes.
 ///
-/// Returns what `before` returned and the shim's exit status, once it checked that the service
-/// is gone and that the shim ran the cleanup exactly once before it exited.
-fn lose_the_supervisor<T>(
+/// Returns the shim's exit status, once it checked that the service is gone and that the shim
+/// ran the cleanup exactly once before it exited.
+fn lose_the_supervisor(
     directory: &Path,
     script: &str,
     args: &[&str],
-    before: impl FnOnce(&Channel, i32) -> eyre::Result<T>,
-) -> eyre::Result<(T, std::process::ExitStatus)> {
+    before: impl FnOnce(&Channel, i32) -> eyre::Result<()>,
+) -> eyre::Result<std::process::ExitStatus> {
     let mut channel = owning_shim(directory, &["sh", "-c", script], &NOTE_CLEANUP, args)?;
     let pid = read_pid(
         &directory.join("svc.pid"),
         Instant::now() + Duration::from_secs(30),
     )?;
-    let before = before(&channel, pid)?;
+    before(&channel, pid)?;
 
     channel.close()?;
     let exited = exit_status(&mut channel.shim.0, Duration::from_secs(30))?;
@@ -1674,7 +1674,7 @@ fn lose_the_supervisor<T>(
         std::fs::read_to_string(directory.join("cleanups"))?,
         "cleaned\n"
     );
-    Ok((before, exited))
+    Ok(exited)
 }
 
 /// A supervisor that dies right after the service exited on its own, before it read the shim's
@@ -1683,14 +1683,20 @@ fn lose_the_supervisor<T>(
 fn a_supervisor_lost_after_the_service_exits_leaves_the_cleanup_to_its_shim() -> eyre::Result<()> {
     let directory = tempfile::tempdir()?;
 
-    let (service_gone, exited) = lose_the_supervisor(
+    let exited = lose_the_supervisor(
         directory.path(),
         "echo $$ > svc.pid; exit 3",
         &[],
-        |_, pid| Ok(survivors_after(&[pid], Duration::from_secs(10)).is_empty()),
+        |_, pid| {
+            assert_eq!(
+                survivors_after(&[pid], Duration::from_secs(10)),
+                Vec::<i32>::new(),
+                "the service did not exit on its own"
+            );
+            Ok(())
+        },
     )?;
 
-    assert!(service_gone, "the service did not exit on its own");
     // The shim exits with the service's status once it cleaned up.
     assert_eq!(exited.code(), Some(3));
     Ok(())
@@ -1719,7 +1725,7 @@ fn a_supervisor_lost_while_its_requests_go_on_leaves_the_cleanup_to_its_shim() -
     let lock = directory.path().join("svc.lock");
     let cleanups = directory.path().join("cleanups");
 
-    let ((ended, started_deadline, teardown_deadline, cleaned_early), _) = lose_the_supervisor(
+    lose_the_supervisor(
         directory.path(),
         "echo $$ > svc.pid; exec sleep 60",
         &["--cleanup-lock", &lock.to_string_lossy()],
@@ -1733,24 +1739,27 @@ fn a_supervisor_lost_while_its_requests_go_on_leaves_the_cleanup_to_its_shim() -
             // A shim that ran the cleanup without waiting for the end of the requests would run
             // it meanwhile.
             std::thread::sleep(Duration::from_secs(1));
-            let cleaned_early = cleanups.exists();
-            Ok((ended, started_deadline, teardown_deadline, cleaned_early))
+
+            // A service killed by its stop signal reads as exit code 1, as from a shim that dies
+            // of it.
+            assert_eq!(
+                ended,
+                Report {
+                    tag: tag::SERVICE_ENDED,
+                    value: 1,
+                }
+            );
+            assert!(
+                !cleanups.exists(),
+                "the cleanup ran before the requests ended"
+            );
+            assert!(
+                teardown_deadline >= started_deadline + 900,
+                "the deadline moved from {started_deadline} to {teardown_deadline} ms"
+            );
+            Ok(())
         },
     )?;
-
-    // A service killed by its stop signal reads as exit code 1, as from a shim that dies of it.
-    assert_eq!(
-        ended,
-        Report {
-            tag: tag::SERVICE_ENDED,
-            value: 1,
-        }
-    );
-    assert!(!cleaned_early, "the cleanup ran before the requests ended");
-    assert!(
-        teardown_deadline >= started_deadline + 900,
-        "the deadline moved from {started_deadline} to {teardown_deadline} ms"
-    );
     Ok(())
 }
 
