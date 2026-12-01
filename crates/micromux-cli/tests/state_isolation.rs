@@ -2,6 +2,7 @@
 #![cfg(unix)]
 
 use std::io::{BufRead as _, BufReader, Write as _};
+use std::net::TcpListener;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
@@ -44,9 +45,7 @@ fn run(directory: &Path, args: &[&str]) -> eyre::Result<Output> {
 
 /// A port nothing listens on right now.
 fn free_port() -> eyre::Result<u16> {
-    Ok(std::net::TcpListener::bind("127.0.0.1:0")?
-        .local_addr()?
-        .port())
+    Ok(TcpListener::bind("127.0.0.1:0")?.local_addr()?.port())
 }
 
 /// Sends one proxy protocol message over `socket` and returns the reply.
@@ -186,41 +185,101 @@ impl ProxyPortSource {
     }
 }
 
-fn assert_session_state(source: ProxyPortSource) -> eyre::Result<()> {
+/// A session that answers `ctl ls`, in a project of its own.
+///
+/// Fields drop in order: the session stops before its proxy, and the project goes last.
+struct Started {
+    session: Session,
+    #[expect(dead_code, reason = "stops the session's proxy when the test ends")]
+    proxy: StopProxy,
+    #[expect(
+        dead_code,
+        reason = "keeps the port of the overridden proxy port settings taken for the whole test"
+    )]
+    occupied: TcpListener,
+    project: tempfile::TempDir,
+    proxy_port: u16,
+    yaml: String,
+}
+
+/// Starts `micromux serve` in a new project whose proxy port `source` sets, and waits until the
+/// session answers `ctl ls`.
+///
+/// Returns `None` when the session exits because another program took the proxy port, which
+/// [`free_port`] only found free.
+fn start(source: ProxyPortSource) -> eyre::Result<Option<Started>> {
     let project = tempfile::tempdir()?;
     let directory = project.path();
-    let state = common::state_directory(directory);
     let proxy_port = free_port()?;
-    let occupied = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let occupied = TcpListener::bind("127.0.0.1:0")?;
     let occupied_port = occupied.local_addr()?.port();
     let mut command = common::micromux(directory);
     let yaml = source.prepare(&mut command, proxy_port, occupied_port);
     std::fs::write(directory.join("micromux.yaml"), &yaml)?;
-    let config_path = directory.join("micromux.yaml").canonicalize()?;
-    let key = micromux::session::config_path_key(&config_path);
-    let runtime_dir = micromux_control::runtime_dir_in(&state);
-    let coordination_dir = micromux_control::coordination_dir_in(&state);
 
-    let _proxy = StopProxy(coordination_dir.join("proxy.sock"));
+    let coordination_dir =
+        micromux_control::coordination_dir_in(&common::state_directory(directory));
+    let proxy = StopProxy(coordination_dir.join("proxy.sock"));
+    let stderr_path = directory.join("serve.stderr");
     let supervisor = command
         .current_dir(directory)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(std::fs::File::create(&stderr_path)?)
         .process_group(0)
         .spawn()?;
     let mut session = Session {
         directory: directory.to_path_buf(),
         supervisor,
     };
+    let stderr = || std::fs::read_to_string(&stderr_path).unwrap_or_default();
     let deadline = Instant::now() + Duration::from_secs(30);
     while !run(directory, &["ctl", "ls"])?.status.success() {
+        if session.supervisor.try_wait()?.is_some() {
+            let stderr = stderr();
+            if stderr.contains(&format!("cannot listen on port {proxy_port}:")) {
+                return Ok(None);
+            }
+            eyre::bail!("the session exited before it answered `ctl ls`: {stderr}");
+        }
         eyre::ensure!(
             Instant::now() < deadline,
-            "the session never answered `ctl ls`"
+            "the session never answered `ctl ls`: {}",
+            stderr()
         );
         std::thread::sleep(Duration::from_millis(50));
     }
+    Ok(Some(Started {
+        session,
+        proxy,
+        occupied,
+        project,
+        proxy_port,
+        yaml,
+    }))
+}
+
+fn assert_session_state(source: ProxyPortSource) -> eyre::Result<()> {
+    // Another test can take the free proxy port before the proxy binds it, so a session that
+    // lost its port starts over with a new one.
+    let mut started = None;
+    for _ in 0..3 {
+        started = start(source)?;
+        if started.is_some() {
+            break;
+        }
+    }
+    let Some(mut started) = started else {
+        eyre::bail!("the proxy lost its free port three times");
+    };
+    let directory = started.project.path();
+    let proxy_port = started.proxy_port;
+    let session = &mut started.session;
+    let state = common::state_directory(directory);
+    let config_path = directory.join("micromux.yaml").canonicalize()?;
+    let key = micromux::session::config_path_key(&config_path);
+    let runtime_dir = micromux_control::runtime_dir_in(&state);
+    let coordination_dir = micromux_control::coordination_dir_in(&state);
 
     assert_port_registry(directory, proxy_port)?;
 
@@ -264,7 +323,7 @@ fn assert_session_state(source: ProxyPortSource) -> eyre::Result<()> {
         let output = run(directory, &arguments)?;
         assert!(output.status.success(), "{output:?}");
     }
-    assert_eq!(std::fs::read_to_string(&config_path)?, yaml);
+    assert_eq!(std::fs::read_to_string(&config_path)?, started.yaml);
 
     // Stopping the session runs the cleanup, whose log lands in the state directory, and the
     // session logged there as well.
