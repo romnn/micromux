@@ -382,7 +382,7 @@ mod tests {
     use color_eyre::eyre::{self, OptionExt as _};
     use similar_asserts::assert_eq;
 
-    use super::{ChildEvent, Finish, Owner, Report, RunChild, attach_job};
+    use super::{ChildEvent, Finish, Owner, Report, RunChild, StopPolicy, attach_job};
     use crate::test_util::{service_config, spanned_string};
     use crate::windows_job::tests::{
         GATE_ENV, HELD_FILE_ENV, HELPER_TIMEOUT, LEAVE_ENV, PARENT_HELPER, READY_FILE_ENV,
@@ -513,6 +513,103 @@ mod tests {
             "{reports:?}"
         );
         assert_eq!(log.lines().nth(1).map(str::trim_end), Some("cleaned"));
+        Ok(())
+    }
+
+    /// A stop closes the service's job while the wait for its process goes on, so a process whose
+    /// exit hangs holds up none of the rest of its tree.
+    ///
+    /// The process the owner waits for stays out of the job, as one whose exit hangs outlives the
+    /// job's closure, and runs until the test kills it.
+    #[test]
+    fn a_stop_closes_the_job_while_the_wait_for_the_process_goes_on() -> eyre::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let gate = directory.path().join("start");
+        let held = directory.path().join("held");
+        let ready = directory.path().join("ready");
+
+        // The job holds a tree whose descendant holds `held` without sharing it.
+        let mut tree = helper_command(PARENT_HELPER)?
+            .env(GATE_ENV, &gate)
+            .env(HELD_FILE_ENV, &held)
+            .env(READY_FILE_ENV, &ready)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let job = match attach_job(&tree) {
+            Ok(job) => job,
+            Err(err) => {
+                tree.kill()?;
+                tree.wait()?;
+                return Err(err.into());
+            }
+        };
+        std::fs::write(&gate, b"go")?;
+        let deadline = Instant::now() + HELPER_TIMEOUT;
+        while !ready.exists() {
+            eyre::ensure!(Instant::now() < deadline, "the descendant did not start");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // The process waits for a gate that never opens.
+        let process = helper_command(PARENT_HELPER)?
+            .env(GATE_ENV, directory.path().join("never"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let mut killer = portable_pty::ChildKiller::clone_killer(&process);
+        let super::super::owner::Channel { handle, owner } =
+            super::super::owner::channel(Some(process.id()));
+        let mut handle = RunChild(handle);
+        let owner = Owner {
+            child: Box::new(process),
+            job,
+            task: owner,
+            finish: Finish {
+                cleanup: None,
+                fence: None,
+            },
+        };
+        let owning = std::thread::spawn(move || owner.run());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()?;
+
+        handle.stop(&"svc".into(), StopPolicy::default(), false);
+        let stopped = runtime.block_on(handle.next(false));
+        let deadline = Instant::now() + HELPER_TIMEOUT;
+        let mut released = false;
+        while !released && Instant::now() < deadline {
+            released = OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&held)
+                .is_ok();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let waiting = runtime
+            .block_on(tokio::time::timeout(
+                Duration::from_millis(200),
+                handle.next(false),
+            ))
+            .is_err();
+        killer.kill()?;
+        let ended = runtime.block_on(handle.next(false));
+        let last = runtime.block_on(handle.next(false));
+        owning
+            .join()
+            .map_err(|_| eyre::eyre!("the owner's thread panicked"))?;
+        tree.wait()?;
+
+        assert!(matches!(stopped, ChildEvent::ForceKilled), "{stopped:?}");
+        assert!(released, "the job stayed open while its process ran");
+        assert!(waiting, "the owner stopped waiting for the process");
+        assert!(
+            matches!(ended, ChildEvent::Reported(Ok(Report::ServiceEnded { .. }))),
+            "{ended:?}"
+        );
+        assert!(matches!(last, ChildEvent::Exited(_)), "{last:?}");
         Ok(())
     }
 }
