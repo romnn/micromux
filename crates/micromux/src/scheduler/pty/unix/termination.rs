@@ -158,14 +158,16 @@ impl ProcessTarget {
         }
     }
 
-    /// Kills the retained descendants that outlived the leader, once the leader exited.
+    /// Kills what outlived the leader once it exited: the descendants a stop retained, and what is
+    /// left of the leader's group, which a leader that exited on its own leaves as well.
     ///
     /// The leader's owner calls it before it reaps the leader: the leader's group can be swept
     /// by its number only while the unreaped leader keeps that number from naming another group.
     /// The kill must land before `Exited`, see [`reap_retained`].
+    /// It comes once `kill_deadline`, the end of a stop's grace period, passed, or at once without
+    /// one.
     /// The stamps it kills are appended to those recorded during escalation, which the
     /// verification tail confirms together.
-    /// After an escalation the retained set is empty, so this reap adds nothing.
     pub(super) fn reap_escapees(
         &mut self,
         service_id: &ServiceID,

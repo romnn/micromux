@@ -1,6 +1,6 @@
 //! The owner of a directly launched run's process on Unix: the launch's thread, which stops the
-//! process tree as the run's task asks, kills what the stop leaves behind, reaps the process, and
-//! runs the run's cleanup, see [`crate::scheduler::pty::owner`].
+//! process tree as the run's task asks, kills what the process leaves behind once it exited, on
+//! its own or not, reaps it, and runs the run's cleanup, see [`crate::scheduler::pty::owner`].
 //!
 //! Everything it does blocks, so none of it runs on the session's runtime, and losing the run's
 //! task, to a shutdown that stops waiting or to a runtime that ends, cancels none of it.
@@ -36,9 +36,9 @@ pub(in crate::scheduler::pty) struct OwnerParams<'a> {
 
 /// How the process's wait ended.
 enum Exit {
-    /// The process exited and is still unreaped; `stopped` is its stop, if one came first or
-    /// with the exit.
-    Exited { stopped: Option<Stopped> },
+    /// The process exited and is still unreaped; `kill_deadline` is when a stop's grace period
+    /// ends, if one still runs.
+    Exited { kill_deadline: Option<Instant> },
     /// Another waiter in this process took its status, so its pid may name another process by
     /// now and is never signalled again.
     Retired,
@@ -78,13 +78,14 @@ impl Owner {
     /// Owns the process until it is reaped and the run's cleanup ended.
     pub(in crate::scheduler::pty) fn run(mut self) {
         let exit_code = match self.wait_for_exit() {
-            Exit::Exited { stopped } => {
+            Exit::Exited { kill_deadline } => {
                 #[cfg(test)]
                 super::super::stalls::wait(&self.service_id, super::super::stalls::Stage::Teardown);
-                if let Some(Stopped { kill_deadline, .. }) = stopped {
-                    self.process
-                        .reap_escapees(&self.service_id, self.run_id, kill_deadline);
-                }
+                // Whatever ended the wait, a stop, the loss of the task or nothing at all, what
+                // the process left in its group dies before the reap, once a stop's grace period
+                // ran out.
+                self.process
+                    .reap_escapees(&self.service_id, self.run_id, kill_deadline);
                 match self.child.wait() {
                     // A signal's death reads as 1.
                     Ok(status) => status.code().unwrap_or(1),
@@ -121,19 +122,9 @@ impl Owner {
         loop {
             match crate::child_process::has_exited(pid) {
                 Ok(true) => {
-                    // A stop, or the loss of the task, that came with the exit still settles what
-                    // the process left in its group, whose number the unreaped process keeps.
-                    while !task_gone {
-                        match self.task.requests.try_recv() {
-                            Ok(request) => self.take(request, &mut stopped),
-                            Err(mpsc::TryRecvError::Empty) => break,
-                            Err(mpsc::TryRecvError::Disconnected) => {
-                                task_gone = true;
-                                lose_task(&mut stopped);
-                            }
-                        }
-                    }
-                    return Exit::Exited { stopped };
+                    return Exit::Exited {
+                        kill_deadline: stopped.and_then(|stop| stop.kill_deadline),
+                    };
                 }
                 Ok(false) => check_failed = false,
                 Err(err) if err.raw_os_error() == Some(nix::libc::ECHILD) => {

@@ -26,7 +26,7 @@ A shutdown that returns at a deadline cannot also guarantee that blocking work i
 - **The run's task observes.** It asks the owner for the stop and reads the owner's reports: the service's end, the cleanup log's header and the cleanup's outcome, which a direct child's owner reports as a shim that owns the cleanup does.
   It ends the probe before it ends its requests, which is the owner's cue to run the cleanup, mirrors the cleanup's log, and reports `Exited` once the owner ended.
   A lost task ends the requests too: a shim reads its closed channel as before, and a direct child's owner kills what is left of the process tree at once, reaps it and runs the cleanup.
-  The owner settles a stop or a lost task that came together with the leader's exit too, while the unreaped leader still keeps its group's number.
+  However the leader ended, on a stop, on the loss of the task or on its own, a direct child's owner kills what it left in its group before the reap, see D5.
 - **The owner decides when the terminal hangs up.** A direct child's owner reports its force-kill, and the task hangs the terminal up a little after that, should the child still be there; the task keeps no deadline of its own, which a slow walk of the process table could outrun.
 - **The task keeps the supervisor's end of a contained run's channel from its allocation**, so a launch stuck on its thread cannot delay the end of file that a lost task gives the shim.
 - **The supervisor never signals a contained service's shim.** A shim that stalls keeps its run stopping, a restart waits for it, and shutdown stops waiting at its deadline while the shim goes on, past the CLI's exit too.
@@ -70,6 +70,12 @@ A shutdown that returns at a deadline cannot also guarantee that blocking work i
 
 - *Why:* a read that a stalled filesystem holds up must hold up neither the drain nor a kill or a reap.
 - *Consequence:* a stalled mirror holds up its own run's `Exited`, and loses what it did not read once the session ended.
+
+### D5. A direct leader's exit, on its own or not, ends what it left in its group
+
+- *Why:* the leader's exit and the loss of the task reach the owner in either order, so a sweep that only a stop or the loss started depended on which the owner saw first.
+- *Rejected:* checking the task's requests once more at the exit, which only moves the race to the moment after that check.
+- *Consequence:* a process that a direct service's leader leaves in its group, and that outlives the terminal's hangup, is killed as soon as the leader exited, unless a stop's grace period still runs. A shim that owns the cleanup stops such a process too, with a grace period of its own.
 
 ## Consequences
 

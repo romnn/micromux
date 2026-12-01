@@ -1337,8 +1337,8 @@ fn an_abandoned_run_leaves_a_stalled_cleanup_log_to_its_shim() -> eyre::Result<(
 }
 
 /// A direct run whose leader exits on its own while its launch is stuck right after the spawn,
-/// and whose task is lost meanwhile, still has the rest of the leader's group killed: the leader's
-/// owner settles the group while the unreaped leader keeps its number, though the exit came first.
+/// and whose task is lost meanwhile, still has the rest of the leader's group killed, though the
+/// owner sees the exit and the loss at once.
 #[tokio::test]
 async fn a_lost_launch_kills_what_its_exited_leader_left_in_its_group() -> eyre::Result<()> {
     let fixture = Fixture::new()?;
@@ -1368,6 +1368,33 @@ async fn a_lost_launch_kills_what_its_exited_leader_left_in_its_group() -> eyre:
     assert!(aborted.is_err_and(|err| err.is_cancelled()));
     assert!(worker_gone, "the worker outlived its lost run");
     assert!(reaped(leader), "the leader was not reaped");
+    Ok(())
+}
+
+/// A direct run whose leader exits on its own has what the leader left in its group killed, though
+/// nothing stopped the run.
+#[tokio::test]
+async fn a_leader_that_exits_on_its_own_leaves_nothing_in_its_group() -> eyre::Result<()> {
+    let fixture = Fixture::new()?;
+    // The worker stays in the leader's group, and ignores the hangup that the leader's exit sends
+    // it as the terminal's session leader.
+    let script = "(trap '' HUP; exec sleep 60) & echo $! > worker-pid";
+    let mut service = fixture.service("exits-on-its-own", script, "none")?;
+    service.spec.cleanup = None;
+    let mut run = run(service, false);
+    let (events, end) = until_end(&mut run).await?;
+    let worker = pid_in(&fixture.path("worker-pid")).await?;
+    let worker_gone = reaped(worker);
+    if !worker_gone {
+        nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(worker),
+            nix::sys::signal::Signal::SIGKILL,
+        )?;
+    }
+
+    assert!(!events.iter().any(is_killed), "{events:?}");
+    assert!(worker_gone, "the worker outlived its leader's run");
+    assert_eq!(end.exit_code, Some(0));
     Ok(())
 }
 

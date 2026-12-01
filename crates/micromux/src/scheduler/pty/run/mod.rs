@@ -970,7 +970,7 @@ pub(in crate::scheduler) mod stalls {
         /// Before a direct run's owner sends the stop signal, as a slow walk of the process table
         /// holds it up.
         Stop,
-        /// Once a direct run's process exited, so its owner neither kills what the stop left
+        /// Once a direct run's process exited, so its owner neither kills what the process left
         /// behind nor reaps the process yet.
         Teardown,
     }
