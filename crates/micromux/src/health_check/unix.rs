@@ -28,28 +28,11 @@ pub(super) fn kill_group(process: &tokio::process::Child) {
     }
 }
 
-fn child_exit_is_pending(pid: i32) -> io::Result<bool> {
-    let pid = rustix::process::Pid::from_raw(pid)
-        .ok_or_else(|| io::Error::other("healthcheck pid must be positive"))?;
-    loop {
-        match rustix::process::waitid(
-            rustix::process::WaitId::Pid(pid),
-            rustix::process::WaitIdOptions::EXITED
-                | rustix::process::WaitIdOptions::NOWAIT
-                | rustix::process::WaitIdOptions::NOHANG,
-        ) {
-            Ok(status) => return Ok(status.is_some()),
-            Err(rustix::io::Errno::INTR) => {}
-            Err(err) => return Err(err.into()),
-        }
-    }
-}
-
-async fn wait_for_exit_without_reaping(pid: i32) -> io::Result<()> {
+async fn wait_for_exit_without_reaping(pid: u32) -> io::Result<()> {
     let mut child_signal =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child()).ok();
     loop {
-        if child_exit_is_pending(pid)? {
+        if crate::child_process::has_exited(pid)? {
             return Ok(());
         }
         if let Some(signal) = child_signal.as_mut() {
@@ -67,11 +50,13 @@ async fn wait_for_exit_without_reaping(pid: i32) -> io::Result<()> {
 pub(crate) async fn wait_for_probe_status(
     process: &mut tokio::process::Child,
 ) -> Result<ExitStatus, io::Error> {
-    let Some(pid) = process.id().and_then(|pid| i32::try_from(pid).ok()) else {
+    let Some(pid) = process.id() else {
         return process.wait().await;
     };
     wait_for_exit_without_reaping(pid).await?;
-    kill_process_group(pid);
+    if let Ok(pid) = i32::try_from(pid) {
+        kill_process_group(pid);
+    }
     process.wait().await
 }
 

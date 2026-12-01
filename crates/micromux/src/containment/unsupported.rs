@@ -19,18 +19,14 @@ pub(super) unsafe fn run_shim(_args: impl Iterator<Item = OsString>) -> i32 {
     2
 }
 
-/// A contained launch's channel before the shim's spawn, which no launch here has.
+/// The shim's end of a contained launch's channel, which no launch here has.
 #[derive(Debug)]
 pub(crate) enum PendingStart {}
 
 impl PendingStart {
     /// Fails, since only Unix runs services under a shim.
-    pub(crate) fn new(_executable: &'static Path) -> io::Result<Self> {
+    pub(crate) fn new(_executable: &'static Path) -> io::Result<(Lifecycle, Self)> {
         Err(io::ErrorKind::Unsupported.into())
-    }
-
-    pub(crate) fn offer_cleanup(&self, _run_generation: u64) -> io::Result<()> {
-        match *self {}
     }
 
     pub(crate) fn executable(&self) -> &'static Path {
@@ -47,10 +43,6 @@ impl PendingStart {
     ) -> io::Result<tokio::process::Child> {
         match *self {}
     }
-
-    pub(crate) fn wait(self) -> std::future::Ready<io::Result<Lifecycle>> {
-        match self {}
-    }
 }
 
 /// The supervisor's end of a contained launch's channel, which no launch here has.
@@ -58,7 +50,11 @@ impl PendingStart {
 pub(crate) enum Lifecycle {}
 
 impl Lifecycle {
-    pub(crate) fn end_requests(&self) {
+    pub(crate) fn offer_cleanup(&self, _run_generation: u64) -> io::Result<()> {
         match *self {}
+    }
+
+    pub(crate) fn wait_for_start(self) -> std::future::Ready<io::Result<Self>> {
+        match self {}
     }
 }

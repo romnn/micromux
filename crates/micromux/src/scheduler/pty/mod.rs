@@ -11,6 +11,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
+mod owner;
 mod run;
 
 #[cfg(all(test, unix))]
@@ -58,7 +59,8 @@ cfg_select! {
 }
 
 use platform::{
-    MasterCloser, PtyCancellation, PtyOutputReader, Registrations, WriterEndpoint, open_pty_writer,
+    MasterCloser, Owner, PtyCancellation, PtyOutputReader, Registrations, RunChild, WriterEndpoint,
+    open_pty_writer,
 };
 
 const ALT_SCREEN_MAX_UPDATES_PER_SEC: u32 = 4;
@@ -1245,15 +1247,17 @@ fn spawn_log_reader_thread(args: LogReaderArgs) {
 }
 
 /// What happened to a run's child.
+#[derive(Debug)]
 enum ChildEvent {
-    /// The shim of a contained run reported whether it started the command, or, for a shim that
-    /// owns the cleanup, how the service and the cleanup went on.
-    #[cfg_attr(
-        not(unix),
-        expect(dead_code, reason = "only Unix launches are contained, which report")
-    )]
+    /// The owner of the run's processes reported: the shim of a contained run whether it started
+    /// the command, and a shim that owns the cleanup, or a direct child's owner, how the service
+    /// and the cleanup went on.
     Reported(std::io::Result<crate::containment::Report>),
-    /// The child exited with this exit code and was reaped.
+    /// A direct child's owner force-killed its process tree, which hangs the terminal up a little
+    /// later should the child still be there.
+    ForceKilled,
+    /// The child exited with this exit code and was reaped, or, for a direct child, its owner
+    /// ended.
     Exited(i32),
 }
 
@@ -1263,12 +1267,30 @@ struct Spawn<'a> {
     args: Vec<OsString>,
     working_dir: &'a std::path::Path,
     env: Vec<(OsString, OsString)>,
-    /// The lifecycle channel of a contained launch, whose shim the spawn starts.
-    start: Option<crate::containment::PendingStart>,
-    registrations: Registrations,
+    /// What a contained launch, whose shim the spawn starts, needs besides the command.
+    contained: Option<Contained>,
     /// The locked fence of the resource the run needs.
     fence: Option<std::fs::File>,
+    /// The cleanup of a direct launch, which the child's owner runs.
+    cleanup: Option<crate::cleanup::Cleanup>,
     service_id: &'a ServiceID,
+    run_id: RunId,
+}
+
+/// What a contained launch's spawn needs besides the command.
+struct Contained {
+    /// The shim's end of the launch's channel.
+    start: crate::containment::PendingStart,
+    /// What the run registered with the runtime for the wait for the shim's exit.
+    registrations: Registrations,
+}
+
+/// A process a launch spawned.
+struct SpawnedChild {
+    /// The run's task's handle on the process.
+    child: RunChild,
+    /// The owner of a direct launch's process, which stays on the launch's thread.
+    owner: Option<Owner>,
 }
 
 /// How the service's shim stops its processes.

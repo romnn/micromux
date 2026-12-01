@@ -3526,13 +3526,13 @@ impl SchedulerRuntime {
         }
     }
 
-    /// Keep the runtime alive after shutdown so the runs' tasks can finish their configured
-    /// graceful-stop window, forced termination, PTY hangup, and child reap.
+    /// Waits after shutdown until every run ended, its process stopped, reaped and cleaned up
+    /// after by its owner, or until the drain's deadline.
     ///
-    /// Without this drain the tokio runtime would be dropped the instant the scheduler returns,
-    /// cutting those tasks short mid-escalation. Each matching `Exited` event removes the
-    /// service's run handle, so the drain ends as soon as every child has been reaped.
-    /// Runs still open at its deadline lose their tasks, see [`Self::abandon_runs`].
+    /// Each matching `Exited` event removes the service's run handle, so the drain ends as soon
+    /// as every run has ended.
+    /// The deadline ends only the wait: runs still open then lose their tasks, see
+    /// [`Self::abandon_runs`], while their owners finish the teardown.
     async fn drain_on_shutdown(
         &mut self,
         services: &ServiceMap,
@@ -3593,12 +3593,13 @@ impl SchedulerRuntime {
         }
     }
 
-    /// Ends the tasks of the runs still open, which hands their processes over: a direct one is
-    /// killed, a contained one's shim stops on its own, and either is reaped without a runtime.
+    /// Ends the tasks of the runs still open, which only observe their runs, so each ends at once.
     ///
-    /// No run's task outlives the scheduler then, which an embedding runtime would keep running.
-    /// A task blocked in its teardown's I/O, such as opening its cleanup's log on a hung
-    /// filesystem, ends only once that I/O returns, and holds the shutdown up until then.
+    /// Losing its task tells the owner of a run's processes that nobody waits any more: a
+    /// contained run's shim, whose channel closes, stops the service and runs the cleanup on its
+    /// own, and a direct child's owner, whose requests end, kills what is left of the process
+    /// tree, reaps it and runs the cleanup on its thread, while the host process lives.
+    /// No run's task outlives the scheduler, which an embedding runtime would keep running.
     async fn abandon_runs(&mut self) {
         let tasks = self
             .services

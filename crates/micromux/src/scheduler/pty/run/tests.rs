@@ -28,20 +28,34 @@ use crate::test_util::{service_config, spanned_string};
 /// would.
 /// Otherwise it waits for its channel's end of file, keeping what it read before in `received`,
 /// and records the end of file as `closed` before it exits.
-/// It ignores its terminal's hangup, which a closed terminal sends the session leader.
+/// It ignores its terminal's hangup, which a closed terminal sends the session leader, and, as the
+/// real shim does, a write to a closed channel.
+/// It records its pid only once it handles these signals, so a test that acts on the pid, as by
+/// losing the run, which closes the channel and the terminal, never meets the shell's default
+/// handling.
+/// It writes each report from a subshell: macOS keeps a write that the closed channel refused in
+/// the shell's output buffer, which would flush it into the next redirected output, the log.
+///
+/// Run with `--cleanup-only`, it stands in for a cleanup-only shim instead: it reads the go from
+/// its stdin, then runs the cleanup that its environment carries.
 const SHIM: &str = indoc::indoc! {r#"
+    if [ "$1" = --cleanup-only ]; then
+        read -r _
+        exec "$MICROMUX_SHIM_ARG_0" "$MICROMUX_SHIM_ARG_1" "$MICROMUX_SHIM_ARG_2"
+    fi
     for fd; do :; done
-    echo $$ > "$SHIM_PID"
     for signal in TERM INT; do
         trap "echo $signal >> \"$SHIM_LOG\"" "$signal"
     done
-    trap '' HUP
+    trap '' HUP PIPE
+    echo $$ > "$SHIM_PID"
     while [ -e "$SHIM_HOLD" ]; do sleep 0.01; done
+    report() { (printf "$1" >&"$fd") 2>/dev/null; }
     case "$SHIM_REPORT" in
-        started) printf '\001\000\000\000\000' >&"$fd" ;;
-        started-exit) printf '\001\000\000\000\000' >&"$fd"; exit 0 ;;
-        failed) printf '\002\002\000\000\000' >&"$fd"; exit 127 ;;
-        failed-stay) printf '\002\002\000\000\000' >&"$fd"; exec sleep 60 ;;
+        started) report '\001\000\000\000\000' ;;
+        started-exit) report '\001\000\000\000\000'; exit 0 ;;
+        failed) report '\002\002\000\000\000'; exit 127 ;;
+        failed-stay) report '\002\002\000\000\000'; exec sleep 60 ;;
     esac
     cat <&"$fd" > received
     echo closed >> "$SHIM_LOG"
@@ -368,12 +382,12 @@ async fn a_started_report_after_a_stop_runs_the_cleanup_once() -> eyre::Result<(
     Ok(())
 }
 
-/// A shim that never reports and outstays its stop is force-killed, after which its run runs no
-/// cleanup.
+/// A shim held before its report, whose run is stopped meanwhile, and which then exits without a
+/// report, fails its start, and its run runs no cleanup.
 ///
-/// Its service has no cleanup, so the shim was offered none and its stop's watchdog is lethal.
+/// Its service has no cleanup, so the shim was offered none.
 #[tokio::test]
-async fn a_shim_killed_without_a_report_runs_no_cleanup() -> eyre::Result<()> {
+async fn a_shim_that_exits_without_a_report_runs_no_cleanup() -> eyre::Result<()> {
     let fixture = Fixture::new()?;
     fixture.hold()?;
     let mut service = fixture.service("silent", "sleep 60", "none")?;
@@ -382,6 +396,8 @@ async fn a_shim_killed_without_a_report_runs_no_cleanup() -> eyre::Result<()> {
     let shim = pid_in(&fixture.path("shim-pid")).await?;
 
     run.terminate.cancel();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    fixture.release()?;
     let (events, end) = until_end(&mut run).await?;
 
     assert!(
@@ -394,6 +410,11 @@ async fn a_shim_killed_without_a_report_runs_no_cleanup() -> eyre::Result<()> {
         "a command that never ran was cleaned up"
     );
     assert!(reaped(shim), "the shim was not reaped");
+    assert_eq!(
+        fixture.read("shim-log"),
+        "closed\n",
+        "the shim was signalled"
+    );
     Ok(())
 }
 
@@ -517,16 +538,33 @@ async fn a_launch_taken_past_its_deadline_reports_no_start() -> eyre::Result<()>
     Ok(())
 }
 
-/// A shim that reports its failure and then stays, as a suspended one would, is stopped and
-/// force-killed past its grace, so its run ends, without a cleanup.
+/// A shim that reports its failure and then stays, as a suspended one would, is asked to stop but
+/// never signalled: its run stays stopping until the shim exits, without a cleanup.
+///
+/// The supervisor keeps no deadline of its own for a shim, which may own the run's cleanup and
+/// enforces the stop's grace period itself.
 #[tokio::test]
-async fn a_shim_that_stays_after_its_failure_is_stopped() -> eyre::Result<()> {
+async fn a_shim_that_stays_after_its_failure_is_left_to_exit() -> eyre::Result<()> {
     let fixture = Fixture::new()?;
     let mut run = run(fixture.service("stays", "sleep 60", "failed-stay")?, true);
     let shim = pid_in(&fixture.path("shim-pid")).await?;
 
+    // The failure stops the run; a supervisor that killed the shim would have done so by now,
+    // past the grace period and a margin of five seconds.
+    let ended_early = tokio::time::timeout(Duration::from_secs(6), until_end(&mut run))
+        .await
+        .is_ok();
+    let stayed = alive(shim);
+    if stayed {
+        nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(shim),
+            nix::sys::signal::Signal::SIGKILL,
+        )?;
+    }
+    eyre::ensure!(!ended_early, "the run ended while its shim stayed");
     let (events, end) = until_end(&mut run).await?;
 
+    assert!(stayed, "the shim was killed");
     assert!(!events.iter().any(is_started), "a failed run started");
     assert!(end.launch_failed);
     assert!(
@@ -681,6 +719,8 @@ const OWNING_SHIM_PROCESS: &str = "MICROMUX_TEST_OWNING_SHIM";
 /// header
 /// `micromux: cleanup after run 1` and reports it, then the output `line one` and `line two`, the
 /// latter without a newline.
+/// A log that is a FIFO it leaves unwritten, reports ready all the same, and records
+/// `stalled-log`.
 /// It waits while `hold-cleanup` exists, reports that the cleanup exited with 0, and records
 /// `done`.
 /// It ignores its terminal's hangup and its stop signals, and lives on when the supervisor's end
@@ -688,6 +728,7 @@ const OWNING_SHIM_PROCESS: &str = "MICROMUX_TEST_OWNING_SHIM";
 #[test]
 fn owning_shim() -> eyre::Result<()> {
     use std::io::Write as _;
+    use std::os::unix::fs::FileTypeExt as _;
 
     if std::env::var_os(OWNING_SHIM_PROCESS).is_none() {
         return Ok(());
@@ -756,10 +797,16 @@ fn owning_shim() -> eyre::Result<()> {
     read_request(&mut channel)?;
     if let Some(cleanup_log) = flag("--cleanup-log") {
         let header = "micromux: cleanup after run 1\n";
-        std::fs::write(cleanup_log, header)?;
-        channel.report_log_ready(header.len());
-        let mut cleanup_log = std::fs::OpenOptions::new().append(true).open(cleanup_log)?;
-        write!(cleanup_log, "line one\nline two")?;
+        if std::fs::metadata(cleanup_log)?.file_type().is_fifo() {
+            // A log that nobody writes holds up whoever reads it, as a stalled filesystem does.
+            channel.report_log_ready(header.len());
+            record("stalled-log")?;
+        } else {
+            std::fs::write(cleanup_log, header)?;
+            channel.report_log_ready(header.len());
+            let mut cleanup_log = std::fs::OpenOptions::new().append(true).open(cleanup_log)?;
+            write!(cleanup_log, "line one\nline two")?;
+        }
     }
     wait_while(true, Path::new("hold-cleanup"));
     channel.report_cleanup(&crate::cleanup::Ending::Exited(0));
@@ -821,61 +868,6 @@ async fn released_before_the_probe_ended(
     Ok(released_early)
 }
 
-/// The warning the stop's watchdog logs for a shim that may own the cleanup.
-const OVERRUN: &str = "overran its stop and cleanup's budget";
-
-/// What the tracing of this test's thread logs from the warning level up, as plain lines.
-#[derive(Clone, Default)]
-struct Warnings(std::sync::Arc<parking_lot::Mutex<Vec<u8>>>);
-
-impl std::io::Write for Warnings {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl Warnings {
-    /// Collects the warnings of this thread, where a test's runtime runs the run's task, until
-    /// the returned guard is dropped.
-    fn capture() -> (Self, tracing::subscriber::DefaultGuard) {
-        let warnings = Self::default();
-        let writer = warnings.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::WARN)
-            .with_writer(move || writer.clone())
-            .finish();
-        (warnings, tracing::subscriber::set_default(subscriber))
-    }
-
-    /// Waits up to thirty seconds for a warning that contains `text`.
-    async fn wait_for(&self, text: &str) -> eyre::Result<()> {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-        while !String::from_utf8_lossy(&self.0.lock()).contains(text) {
-            eyre::ensure!(
-                tokio::time::Instant::now() < deadline,
-                "nothing warned of {text:?}"
-            );
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        Ok(())
-    }
-}
-
-/// Gives `service` the shortest budget for its stop and cleanup, which the stop's watchdog
-/// reports the overrun of: the grace period, the probe's stop, a cleanup timeout of a tenth of a
-/// second, and the fixed margins, about 17 seconds.
-fn with_the_shortest_budget(mut service: Service) -> Service {
-    if let Some(cleanup) = &mut service.spec.cleanup {
-        cleanup.timeout = Duration::from_millis(100);
-    }
-    service
-}
-
 /// Only a contained service with a cleanup is offered it: the shim of one without finds nothing
 /// on its channel before the stop.
 #[tokio::test]
@@ -903,25 +895,19 @@ async fn only_a_service_with_a_cleanup_is_offered_it() -> eyre::Result<()> {
 
 /// A stop before the start report closes the channel, which a shim from before the offer reads as
 /// the stop, and which leaves a shim that owns the cleanup to run it without a further wait.
-/// Such a shim may own the cleanup, so its stop's watchdog only reports that it overran the whole
-/// budget of the stop and the cleanup, and never kills it.
 #[tokio::test]
-async fn a_stop_before_the_start_closes_the_channel_and_spares_the_owner() -> eyre::Result<()> {
-    let (warnings, _logging) = Warnings::capture();
+async fn a_stop_before_the_start_closes_the_channel() -> eyre::Result<()> {
     let fixture = Fixture::owning()?;
     fixture.hold()?;
-    let service = with_the_shortest_budget(fixture.service("early", "sleep 60", "")?);
-    let mut run = run(service, true);
+    let mut run = run(fixture.service("early", "sleep 60", "")?, true);
     let shim = pid_in(&fixture.path("shim-pid")).await?;
 
-    // The stop comes before the shim's start report, which it holds past the stop's budget.
+    // The stop comes before the shim's start report.
     run.terminate.cancel();
-    warnings.wait_for(OVERRUN).await?;
-    let killed_early = nix::sys::signal::kill(nix::unistd::Pid::from_raw(shim), None).is_err();
+    tokio::time::sleep(Duration::from_millis(100)).await;
     fixture.release()?;
     let (events, end) = until_end(&mut run).await?;
 
-    assert!(!killed_early, "the shim was killed before its start report");
     // The shim read the stop as an end of file, which also ended the requests.
     assert_eq!(fixture.read("shim-log"), "offer\nclosed\nclosed\ndone\n");
     assert!(
@@ -1010,35 +996,6 @@ async fn a_service_that_ends_on_its_own_is_cleaned_up_after_its_probe() -> eyre:
     Ok(())
 }
 
-/// A shim that owns the cleanup is never killed by its stop's watchdog, which only reports that
-/// it overran the whole budget of the stop and the cleanup.
-#[tokio::test]
-async fn an_owned_cleanup_past_its_budget_is_left_to_finish() -> eyre::Result<()> {
-    let (warnings, _logging) = Warnings::capture();
-    let fixture = Fixture::owning()?;
-    let service = with_the_shortest_budget(fixture.service("slow", "sleep 60", "")?);
-    let mut run = run(service, true);
-    let shim = pid_in(&fixture.path("shim-pid")).await?;
-    until(&mut run, is_started).await?;
-
-    fixture.touch("hold-cleanup")?;
-    run.terminate.cancel();
-    until(&mut run, is_cleanup_started).await?;
-    warnings.wait_for(OVERRUN).await?;
-    let killed = nix::sys::signal::kill(nix::unistd::Pid::from_raw(shim), None).is_err();
-    std::fs::remove_file(fixture.path("hold-cleanup"))?;
-    let (_, end) = until_end(&mut run).await?;
-
-    assert!(
-        !killed,
-        "the watchdog killed the shim that owns the cleanup"
-    );
-    assert_eq!(fixture.read("shim-log"), "offer\nstop\nclosed\ndone\n");
-    assert_eq!(end.cleanup, Some(cleaned()));
-    assert!(reaped(shim), "the shim was not reaped");
-    Ok(())
-}
-
 /// The cleanup's log is mirrored into the run's log from past the header that the shim wrote,
 /// whole before the run's end, and left as it is: never truncated by the supervisor, and never
 /// opened before the shim wrote the header, while it held the previous cleanup's output.
@@ -1107,5 +1064,390 @@ async fn a_lost_run_ends_its_probe_and_leaves_the_cleanup_to_its_owner() -> eyre
     assert!(probe_gone, "the lost run's probe still runs");
     assert!(shim_reaped, "the shim was not reaped");
     assert_eq!(fixture.read("shim-log"), "offer\nclosed\nclosed\ndone\n");
+    Ok(())
+}
+
+/// A contained run whose task is lost while its launch is stuck right after the spawn closes its
+/// shim's channel at once: the task holds the supervisor's end, not the launch.
+#[tokio::test]
+async fn a_lost_run_closes_its_channel_while_its_launch_is_stuck() -> eyre::Result<()> {
+    let fixture = Fixture::new()?;
+    let id = "stuck-launch";
+    let stall = stalls::stall(id, Stage::Spawned);
+    let mut run = run(fixture.service(id, "sleep 60", "started")?, true);
+    let shim = pid_in(&fixture.path("shim-pid")).await?;
+
+    run.task.abort();
+    let aborted = (&mut run.task).await;
+    // The shim records the end of file of its channel, while the launch still holds the spawn.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while fixture.read("shim-log").is_empty() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let closed_while_stuck = fixture.read("shim-log");
+    drop(stall);
+
+    assert!(aborted.is_err_and(|err| err.is_cancelled()));
+    assert_eq!(
+        closed_while_stuck, "closed\n",
+        "the shim read no end of file while the launch was stuck"
+    );
+    assert!(reaped(shim), "the shim was not reaped");
+    Ok(())
+}
+
+/// A direct service whose leader exits on its stop, while a descendant in a group of its own
+/// ignores the stop and outlives it.
+///
+/// The leader and the escapee record their pids in `leader-pid` and `escapee-pid`.
+const ESCAPING_SCRIPT: &str = indoc::indoc! {r#"
+    set -m
+    bash -c 'trap "" TERM; echo $$ > escapee-pid; exec sleep 60' &
+    echo $$ > leader-pid
+    trap 'exit 0' TERM
+    while :; do sleep 0.1; done
+"#};
+
+/// Whether the child `pid` of this process exited, reaped or not; this check reaps nothing.
+fn exited(pid: i32) -> eyre::Result<bool> {
+    let pid = rustix::process::Pid::from_raw(pid).ok_or_eyre("a pid must be positive")?;
+    match rustix::process::waitid(
+        rustix::process::WaitId::Pid(pid),
+        rustix::process::WaitIdOptions::EXITED
+            | rustix::process::WaitIdOptions::NOWAIT
+            | rustix::process::WaitIdOptions::NOHANG,
+    ) {
+        Ok(status) => Ok(status.is_some()),
+        // A reaped child is no child any more.
+        Err(rustix::io::Errno::CHILD) => Ok(true),
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// Waits up to ten seconds for the child `pid` of this process to exit, without reaping it.
+async fn until_exited(pid: i32) -> eyre::Result<()> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !exited(pid)? {
+        eyre::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "the process {pid} did not exit"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    Ok(())
+}
+
+/// Whether `pid` names a process, a zombie included.
+fn alive(pid: i32) -> bool {
+    nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_ok()
+}
+
+/// The leader of a direct run stays unreaped while its owner waits out the stop's grace period for
+/// a descendant that escaped its group, and is reaped only once that descendant was killed: the
+/// sweep of the leader's group by its number never meets a group that reused the number.
+#[tokio::test]
+async fn the_leader_stays_unreaped_until_its_group_was_swept() -> eyre::Result<()> {
+    let fixture = Fixture::new()?;
+    let mut service = fixture.service("unreaped", ESCAPING_SCRIPT, "none")?;
+    service.spec.cleanup = None;
+    service.spec.stop_grace_period = Duration::from_secs(2);
+    let mut run = run(service, false);
+    until(&mut run, is_started).await?;
+    let leader = pid_in(&fixture.path("leader-pid")).await?;
+    let escapee = pid_in(&fixture.path("escapee-pid")).await?;
+
+    run.terminate.cancel();
+    until_exited(leader).await?;
+    // The escapee ignores the stop, so the grace period runs on, well past the leader's exit.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let unreaped = alive(leader);
+    let escapee_alive = alive(escapee);
+    let (_, end) = until_end(&mut run).await?;
+    let escapee_gone = reaped(escapee);
+    if !escapee_gone {
+        nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(escapee),
+            nix::sys::signal::Signal::SIGKILL,
+        )?;
+    }
+
+    assert!(escapee_alive, "the escapee died of the stop");
+    assert!(unreaped, "the leader was reaped before its group was swept");
+    assert!(escapee_gone, "the escapee outlived the run");
+    assert!(reaped(leader), "the leader was not reaped");
+    assert_eq!(end.exit_code, Some(0));
+    Ok(())
+}
+
+/// A direct run's teardown outlives its task and its runtime: a drain that abandons the run gets
+/// its task back at once, on a runtime of one thread, and the owner of the run's process still
+/// kills what the stop left behind, reaps the process, and runs the cleanup once the runtime is
+/// gone.
+#[test]
+fn a_direct_teardown_outlives_its_task_and_runtime() -> eyre::Result<()> {
+    let fixture = Fixture::new()?;
+    let id = "outlives";
+    let service = fixture.service(id, ESCAPING_SCRIPT, "none")?;
+    // The owner holds its teardown once the leader exited, until the runtime is gone.
+    let stall = stalls::stall(id, Stage::Teardown);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let pids = runtime.block_on(async {
+        let mut run = run(service, false);
+        until(&mut run, is_started).await?;
+        let leader = pid_in(&fixture.path("leader-pid")).await?;
+        let escapee = pid_in(&fixture.path("escapee-pid")).await?;
+        run.terminate.cancel();
+        until_exited(leader).await?;
+        // The drain abandons the run as its deadline passes: it aborts the task and joins it.
+        run.task.abort();
+        let joined = tokio::time::timeout(Duration::from_secs(5), &mut run.task).await;
+        eyre::ensure!(
+            joined.is_ok_and(|aborted| aborted.is_err_and(|err| err.is_cancelled())),
+            "the abandoned task did not end at once"
+        );
+        eyre::Ok([leader, escapee])
+    });
+    drop(runtime);
+    let [leader, escapee] = pids?;
+    // The leader exited, so it is alive only as a zombie that its owner has not reaped.
+    let held = alive(escapee) && alive(leader);
+    drop(stall);
+    let escapee_gone = reaped(escapee);
+    if !escapee_gone {
+        nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(escapee),
+            nix::sys::signal::Signal::SIGKILL,
+        )?;
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while fixture.read("cleaned").is_empty() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    assert!(held, "the teardown went on before the runtime was gone");
+    assert!(escapee_gone, "the escapee outlived the runtime");
+    assert!(reaped(leader), "the leader was not reaped");
+    assert_eq!(fixture.read("cleaned"), "cleaned\n");
+    Ok(())
+}
+
+/// A contained run abandoned while its cleanup's log stalls the log's mirror gets its task back at
+/// once, on a runtime of one thread, and leaves the cleanup to its shim, which finishes it after
+/// the supervisor's end of its channel closed.
+#[test]
+fn an_abandoned_run_leaves_a_stalled_cleanup_log_to_its_shim() -> eyre::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    /// What the log's writer saw: whether it gave up waiting for the abandon, and whether it found
+    /// a reader, which a writer that opens without waiting finds only in a mirror held up opening
+    /// the log.
+    struct Unblocked {
+        gave_up: bool,
+        found_reader: bool,
+    }
+
+    let fixture = Fixture::owning()?;
+    let log = fixture.path("cleanup.log");
+    eyre::ensure!(
+        std::process::Command::new("mkfifo")
+            .arg(&log)
+            .status()?
+            .success(),
+        "cannot make the cleanup log a FIFO"
+    );
+    let mut service = fixture.service("stalled", "sleep 60", "")?;
+    if let Some(cleanup) = &mut service.spec.cleanup {
+        cleanup.files = Some(crate::spec::CleanupFiles {
+            log: log.clone(),
+            lock: fixture.path("cleanup.lock"),
+        });
+    }
+    service
+        .spec
+        .environment
+        .insert("SHIM_ENDS_ON_ITS_OWN".to_string(), "1".to_string());
+    fixture.touch("end")?;
+    fixture.touch("hold-cleanup")?;
+    // A FIFO that nobody writes holds up an open for reading until a writer comes, which this
+    // thread is, once the run was abandoned, as dropping the sender tells, or once it gave up
+    // waiting for that.
+    let (abandoned_tx, abandoned) = std::sync::mpsc::channel::<std::convert::Infallible>();
+    let unblock = std::thread::spawn({
+        let log = log.clone();
+        move || {
+            let gave_up = matches!(
+                abandoned.recv_timeout(Duration::from_secs(5)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            );
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            let mut found_reader = false;
+            while !found_reader && std::time::Instant::now() < deadline {
+                found_reader = std::fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(nix::libc::O_NONBLOCK)
+                    .open(&log)
+                    .is_ok();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Unblocked {
+                gave_up,
+                found_reader,
+            }
+        }
+    });
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let shim = runtime.block_on(async {
+        let mut run = run(service, true);
+        let shim = pid_in(&fixture.path("shim-pid")).await?;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !fixture.read("shim-log").contains("stalled-log") {
+            eyre::ensure!(
+                tokio::time::Instant::now() < deadline,
+                "the shim never reported its log"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // The run takes the report meanwhile, and its mirror opens the stalled log.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        run.task.abort();
+        let aborted = (&mut run.task).await;
+        eyre::ensure!(
+            aborted.is_err_and(|err| err.is_cancelled()),
+            "the task was not aborted"
+        );
+        eyre::Ok(shim)
+    });
+    drop(runtime);
+    drop(abandoned_tx);
+    let shim = shim?;
+    std::fs::remove_file(fixture.path("hold-cleanup"))?;
+    let shim_reaped = reaped(shim);
+    let Unblocked {
+        gave_up,
+        found_reader,
+    } = unblock
+        .join()
+        .map_err(|_| eyre::eyre!("the FIFO's writer panicked"))?;
+
+    assert!(found_reader, "the mirror never read the stalled log");
+    assert!(!gave_up, "the stalled log held up the abandon");
+    assert!(shim_reaped, "the shim was not reaped");
+    assert_eq!(
+        fixture.read("shim-log"),
+        "offer\nclosed\nstalled-log\ndone\n"
+    );
+    Ok(())
+}
+
+/// A direct run whose leader exits on its own while its launch is stuck right after the spawn,
+/// and whose task is lost meanwhile, still has the rest of the leader's group killed, though the
+/// owner sees the exit and the loss at once.
+#[tokio::test]
+async fn a_lost_launch_kills_what_its_exited_leader_left_in_its_group() -> eyre::Result<()> {
+    let fixture = Fixture::new()?;
+    let id = "exited-in-launch";
+    // The worker stays in the leader's group, and ignores the hangup that the leader's exit sends
+    // it as the terminal's session leader, as the leader ignored it before the fork.
+    let script = "trap '' HUP; sleep 60 & echo $! > worker-pid; echo $$ > leader-pid";
+    let mut service = fixture.service(id, script, "none")?;
+    service.spec.cleanup = None;
+    let stall = stalls::stall(id, Stage::Spawned);
+    let mut run = run(service, false);
+    let leader = pid_in(&fixture.path("leader-pid")).await?;
+    let worker = pid_in(&fixture.path("worker-pid")).await?;
+    until_exited(leader).await?;
+
+    run.task.abort();
+    let aborted = (&mut run.task).await;
+    drop(stall);
+    let worker_gone = reaped(worker);
+    if !worker_gone {
+        nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(worker),
+            nix::sys::signal::Signal::SIGKILL,
+        )?;
+    }
+
+    assert!(aborted.is_err_and(|err| err.is_cancelled()));
+    assert!(worker_gone, "the worker outlived its lost run");
+    assert!(reaped(leader), "the leader was not reaped");
+    Ok(())
+}
+
+/// A direct run whose leader exits on its own has what the leader left in its group killed, though
+/// nothing stopped the run, and nothing outside that group: the kill goes to the group's number,
+/// not through the process table to its members' descendants.
+#[tokio::test]
+async fn a_leader_that_exits_on_its_own_has_only_its_group_killed() -> eyre::Result<()> {
+    let fixture = Fixture::new()?;
+    // The member stays in the leader's group, and ignores the hangup that the leader's exit sends
+    // it as the terminal's session leader, as the leader ignored it before the fork.
+    // The member's child, the outsider, runs in a group of its own, which bash's job control
+    // gives it where a subshell of dash's would not.
+    let script = indoc::indoc! {"
+        trap '' HUP
+        bash -c 'set -m; sleep 60 & echo $! > outsider-pid; exec sleep 60' &
+        echo $! > member-pid
+        while [ ! -s outsider-pid ]; do sleep 0.01; done
+    "};
+    let mut service = fixture.service("exits-on-its-own", script, "none")?;
+    service.spec.cleanup = None;
+    let mut run = run(service, false);
+    let (events, end) = until_end(&mut run).await?;
+    let member = pid_in(&fixture.path("member-pid")).await?;
+    let outsider = pid_in(&fixture.path("outsider-pid")).await?;
+    let member_gone = reaped(member);
+    // A zombie counts as gone, as one the kill reached would be until it is reaped.
+    let outsider_alive = crate::process_tree::stamp(u32::try_from(outsider)?).is_some();
+    for (pid, left) in [(member, !member_gone), (outsider, outsider_alive)] {
+        if left {
+            nix::sys::signal::kill(
+                nix::unistd::Pid::from_raw(pid),
+                nix::sys::signal::Signal::SIGKILL,
+            )?;
+        }
+    }
+
+    assert!(!events.iter().any(is_killed), "{events:?}");
+    assert!(member_gone, "the group's member outlived its leader's run");
+    assert!(outsider_alive, "the kill reached beyond the leader's group");
+    assert_eq!(end.exit_code, Some(0));
+    Ok(())
+}
+
+/// The terminal of a direct run hangs up only once the owner force-killed the process tree, so
+/// a stop that a slow walk of the process table holds up past the grace period still reaches the
+/// service before the hangup does.
+#[tokio::test]
+async fn a_slow_stop_reaches_the_service_before_the_hangup() -> eyre::Result<()> {
+    let fixture = Fixture::new()?;
+    let id = "slow-stop";
+    let script = indoc::indoc! {"
+        trap 'echo TERM >> signals; exit 0' TERM
+        trap 'echo HUP >> signals; exit 0' HUP
+        echo $$ > leader-pid
+        while :; do sleep 0.05; done
+    "};
+    let mut service = fixture.service(id, script, "none")?;
+    service.spec.cleanup = None;
+    let grace = service.spec.stop_grace_period;
+    let mut run = run(service, false);
+    until(&mut run, is_started).await?;
+    pid_in(&fixture.path("leader-pid")).await?;
+
+    // The owner is held up before its stop signal, past the grace period and the hangup's delay.
+    let stall = stalls::stall(id, Stage::Stop);
+    run.terminate.cancel();
+    tokio::time::sleep(grace + super::super::PTY_HANGUP_AFTER_ESCALATION + Duration::from_secs(1))
+        .await;
+    drop(stall);
+    let (_, end) = until_end(&mut run).await?;
+
+    assert_eq!(fixture.read("signals"), "TERM\n");
+    assert_eq!(end.exit_code, Some(0));
     Ok(())
 }

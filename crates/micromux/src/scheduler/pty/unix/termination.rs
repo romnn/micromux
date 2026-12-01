@@ -1,8 +1,11 @@
 //! Stopping a PTY service's process tree on Unix: signals to the leader's process group, plus a
 //! pid-reuse-safe sweep of the descendants that escaped the group.
+//!
+//! Everything here blocks, on the process table and on the grace periods, so it runs on the
+//! thread that owns the leader, see [`super::owner`].
 
 use std::collections::HashSet;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use nix::errno::Errno;
 use nix::sys::signal::Signal;
@@ -87,43 +90,31 @@ impl ProcessTarget {
         }
     }
 
-    pub(super) fn log_stop(&self, service_id: &ServiceID, stop_signal: crate::spec::StopSignal) {
-        tracing::info!(pid = self.pid, service_id, %stop_signal, "killing process");
-    }
-
-    /// Sends the stop signal to the leader's group and every retained descendant, and returns
-    /// the deadline for the force kill.
-    pub(super) async fn stop(
-        &mut self,
-        force_kill_after: Duration,
-        stop_signal: crate::spec::StopSignal,
-    ) -> Option<tokio::time::Instant> {
+    /// Sends the stop signal to the leader's group and every retained descendant.
+    pub(super) fn stop(&mut self, stop_signal: crate::spec::StopSignal) {
         // Snapshot before signaling: this is the last moment the leader is
         // reliably alive, and once it exits its descendants reparent away and
         // become undiscoverable.
-        self.refresh_retained().await;
+        self.refresh_retained();
         let signal = stop_signal.to_nix();
         let delivery = self.signal_leader(signal);
         signal_descendants(
-            self.retained.clone(),
+            &self.retained,
             self.leader_group(),
             delivery == LeaderSignal::Group,
             signal,
-        )
-        .await;
-        let now = tokio::time::Instant::now();
-        Some(now.checked_add(force_kill_after).unwrap_or(now))
+        );
     }
 
     /// Force-kills the leader, its group, and every descendant the sweep reaches: those an
     /// earlier stop retained, those a last walk still finds through the leader, and those an
     /// expansion of both finds since.
     ///
-    /// It escalates a stop past its grace period, and it kills a direct child whose run lost its
-    /// owner, which may have forked or escaped the group since its spawn, so neither leaves an
-    /// escapee that keeps the PTY open or outlives the run.
-    /// Both run it on their own thread while they hold the unreaped leader, so the leader's pid
-    /// still names the leader, though the walk and the expansion block on the process table.
+    /// It escalates a stop past its grace period, and it kills the process tree of a run whose
+    /// task is gone, which may have forked or escaped the group since its spawn, so neither leaves
+    /// an escapee that keeps the PTY open or outlives the run.
+    /// The leader's owner runs it while it holds the unreaped leader, so the leader's pid still
+    /// names the leader.
     ///
     /// Converges with [`reap_retained`] on the same final operation: expand the retained stamps
     /// and recorded groups, then SIGKILL the expanded set.
@@ -167,18 +158,28 @@ impl ProcessTarget {
         }
     }
 
-    /// Kills the retained descendants that outlived the leader, once the leader exited.
+    /// Kills what outlived the leader once it exited: the descendants a stop retained, and what is
+    /// left of the leader's group, which a leader that exited on its own leaves as well.
     ///
+    /// The leader's owner calls it before it reaps the leader: the leader's group can be swept
+    /// by its number only while the unreaped leader keeps that number from naming another group.
     /// The kill must land before `Exited`, see [`reap_retained`].
-    /// The stamps it kills are appended to those recorded during escalation, which the
-    /// verification tail confirms together.
-    /// After an escalation the retained set is empty, so this reap adds nothing.
-    pub(super) async fn reap_escapees(
+    /// While a stop's grace period runs until `kill_deadline`, or the stop retained descendants,
+    /// the process table finds what to kill once the grace period is over, and the stamps it kills
+    /// are appended to those recorded during escalation, which the verification tail confirms
+    /// together.
+    /// Otherwise the group's number alone reaches what is left, with or without a process table.
+    pub(super) fn reap_escapees(
         &mut self,
         service_id: &ServiceID,
         run_id: RunId,
-        kill_deadline: Option<tokio::time::Instant>,
+        kill_deadline: Option<Instant>,
     ) {
+        let grace_left = kill_deadline.is_some_and(|deadline| Instant::now() < deadline);
+        if self.retained.is_empty() && !grace_left {
+            self.signal_leader(Signal::SIGKILL);
+            return;
+        }
         let remaining = std::mem::take(&mut self.retained);
         let reaped = reap_retained(
             service_id,
@@ -186,16 +187,15 @@ impl ProcessTarget {
             remaining,
             self.leader_group(),
             kill_deadline,
-        )
-        .await;
+        );
         self.unverified.extend(reaped);
     }
 
     /// Confirms the deaths of the force-killed descendants, see [`verify_reaped`].
-    pub(super) async fn verify_kills(&mut self, service_id: &ServiceID, run_id: RunId) {
+    pub(super) fn verify_kills(&mut self, service_id: &ServiceID, run_id: RunId) {
         let unverified = std::mem::take(&mut self.unverified);
         if !unverified.is_empty() {
-            verify_reaped(service_id, run_id, unverified).await;
+            verify_reaped(service_id, run_id, unverified);
         }
     }
 
@@ -206,19 +206,10 @@ impl ProcessTarget {
     }
 
     /// Walks the descendant tree and merges the result into the retained set.
-    ///
-    /// The walk reads the whole process table, so it runs on the blocking pool: on a
-    /// busy host it costs milliseconds of syscalls, which would otherwise stall a
-    /// runtime worker and delay the force-kill and PTY-hangup deadlines.
-    async fn refresh_retained(&mut self) {
-        let Some(leader) = self.leader_stamp else {
-            return;
-        };
-        let observed =
-            tokio::task::spawn_blocking(move || crate::process_tree::descendants(leader))
-                .await
-                .unwrap_or_default();
-        self.merge_walk(observed);
+    fn refresh_retained(&mut self) {
+        if let Some(leader) = self.leader_stamp {
+            self.merge_walk(crate::process_tree::descendants(leader));
+        }
     }
 
     /// Merges the descendants a walk `observed` into the retained set.
@@ -299,73 +290,51 @@ enum LeaderSignal {
 /// the configurable stop signals, since a second `SIGINT` is widely treated as "abort
 /// now, skip cleanup" — the opposite of a graceful stop.
 ///
-/// Runs on the blocking pool: each delivery is an identity re-check plus a syscall,
-/// and a large tree would otherwise occupy an async worker. A pid recycled since the
-/// snapshot is skipped rather than signaled.
-async fn signal_descendants(
-    descendants: Vec<Descendant>,
+/// A pid recycled since the snapshot is skipped rather than signaled.
+fn signal_descendants(
+    descendants: &[Descendant],
     leader_group: Option<u32>,
     group_signaled: bool,
     signal: Signal,
 ) {
-    if descendants.is_empty() {
-        return;
+    for descendant in descendants {
+        if group_signaled && leader_group.is_some() && descendant.process_group == leader_group {
+            continue;
+        }
+        let _ = crate::process_tree::send_signal(descendant.stamp, signal);
     }
-    let _ = tokio::task::spawn_blocking(move || {
-        for descendant in &descendants {
-            if group_signaled && leader_group.is_some() && descendant.process_group == leader_group
-            {
-                continue;
-            }
-            let _ = crate::process_tree::send_signal(descendant.stamp, signal);
-        }
-    })
-    .await;
 }
 
-/// Retains only the stamps that still name live processes, on the blocking pool.
-///
-/// Each check is a process-table read; a large tree would otherwise occupy an async
-/// worker with synchronous syscalls.
-async fn retain_alive(survivors: Vec<ProcessStamp>) -> Vec<ProcessStamp> {
-    tokio::task::spawn_blocking(move || {
-        let mut survivors = survivors;
-        survivors.retain(|&stamp| crate::process_tree::is_alive(stamp));
-        survivors
-    })
-    .await
-    .unwrap_or_default()
+/// Retains only the stamps that still name live processes.
+fn retain_alive(survivors: &mut Vec<ProcessStamp>) {
+    survivors.retain(|&stamp| crate::process_tree::is_alive(stamp));
 }
 
-/// Expands surviving stamps to descendants forked since the snapshot, on the blocking
-/// pool. See [`crate::process_tree::expand_survivors`].
-async fn expand_survivors(survivors: Vec<ProcessStamp>, groups: HashSet<u32>) -> Vec<ProcessStamp> {
-    tokio::task::spawn_blocking(move || {
-        crate::process_tree::expand_survivors(&survivors, &groups)
-            .into_iter()
-            .map(|survivor| survivor.stamp)
-            .collect()
-    })
-    .await
-    .unwrap_or_default()
+/// Expands surviving stamps to descendants forked since the snapshot, see
+/// [`crate::process_tree::expand_survivors`].
+fn expand_survivors(survivors: &[ProcessStamp], groups: &HashSet<u32>) -> Vec<ProcessStamp> {
+    crate::process_tree::expand_survivors(survivors, groups)
+        .into_iter()
+        .map(|survivor| survivor.stamp)
+        .collect()
 }
 
-/// Delivers `signal` to each stamp, on the blocking pool.
-async fn signal_stamps(survivors: Vec<ProcessStamp>, signal: Signal) {
-    let _ = tokio::task::spawn_blocking(move || {
-        for &stamp in &survivors {
-            let _ = crate::process_tree::send_signal(stamp, signal);
-        }
-    })
-    .await;
+/// Delivers `signal` to each stamp.
+fn signal_stamps(survivors: &[ProcessStamp], signal: Signal) {
+    for &stamp in survivors {
+        let _ = crate::process_tree::send_signal(stamp, signal);
+    }
 }
 
 /// Grants retained descendants the rest of the grace window, then force-kills survivors.
 ///
 /// This runs **before** the service's `Exited` event is published: `Exited` is what
-/// lets the scheduler start a replacement or finish a shutdown drain, so the lethal
-/// signal must already be delivered by then — a restart must not overlap live escapees,
-/// and a runtime teardown must not outrun the kill.
+/// lets the scheduler start a replacement, so the lethal signal must already be delivered
+/// by then — a restart must not overlap live escapees.
+///
+/// `leader_group` is swept by its number, so the caller keeps the leader unreaped until
+/// this returned: an unreaped leader keeps its pid, and with it the group's number, from
+/// naming another group.
 ///
 /// `kill_at` is the graceful-stop deadline from the original request. Descendants that
 /// already exited are noticed immediately, so the common case — the whole group died
@@ -374,8 +343,7 @@ async fn signal_stamps(survivors: Vec<ProcessStamp>, signal: Signal) {
 /// `leader_group` joins the recorded groups even when the retained set is empty: a
 /// single-process leader whose stop-signal handler forks an in-group helper and exits
 /// leaves nothing in the snapshot, and only group membership can still find the
-/// helper. The scan this costs on every requested termination is milliseconds on the
-/// blocking pool.
+/// helper. The scan this costs on every requested termination is milliseconds.
 ///
 /// Expansion discoveries share the original deadline rather than being killed on
 /// sight: some received the graceful signal (forked between the snapshot and the
@@ -384,12 +352,12 @@ async fn signal_stamps(survivors: Vec<ProcessStamp>, signal: Signal) {
 /// finds nothing ends the reap early, which keeps clean stops free of added latency.
 ///
 /// Returns the stamps that were force-killed, for [`verify_reaped`].
-pub(super) async fn reap_retained(
+pub(super) fn reap_retained(
     service_id: &ServiceID,
     run_id: RunId,
     retained: Vec<Descendant>,
     leader_group: Option<u32>,
-    kill_at: Option<tokio::time::Instant>,
+    kill_at: Option<Instant>,
 ) -> Vec<ProcessStamp> {
     let mut groups: HashSet<u32> = retained
         .iter()
@@ -409,28 +377,28 @@ pub(super) async fn reap_retained(
     // leaves early.
     if let Some(deadline) = kill_at {
         loop {
-            survivors = retain_alive(survivors).await;
+            retain_alive(&mut survivors);
             if survivors.is_empty() {
-                survivors = expand_survivors(survivors, groups.clone()).await;
+                survivors = expand_survivors(&survivors, &groups);
                 if survivors.is_empty() {
                     return Vec::new();
                 }
             }
-            let now = tokio::time::Instant::now();
+            let now = Instant::now();
             if now >= deadline {
                 break;
             }
-            tokio::time::sleep(REAP_POLL_INTERVAL.min(deadline - now)).await;
+            std::thread::sleep(REAP_POLL_INTERVAL.min(deadline - now));
         }
     } else {
-        survivors = retain_alive(survivors).await;
+        retain_alive(&mut survivors);
     }
     // The snapshot aged while the grace elapsed: an escapee may have forked workers
     // the stamps do not name. One final expansion recovers them — live descendants of
     // the surviving roots, plus members of the recorded process groups even when the
     // forker itself is already gone. Forks racing this scan remain the documented
     // best-effort residual.
-    survivors = expand_survivors(survivors, groups).await;
+    survivors = expand_survivors(&survivors, &groups);
     if survivors.is_empty() {
         return Vec::new();
     }
@@ -440,33 +408,33 @@ pub(super) async fn reap_retained(
         run_id = run_id.get(),
         "descendants outlived the service; forcing termination"
     );
-    signal_stamps(survivors.clone(), Signal::SIGKILL).await;
+    signal_stamps(&survivors, Signal::SIGKILL);
     survivors
 }
 
 /// Re-attempts failed SIGKILL deliveries, then reports descendants that remain.
 ///
 /// Runs after `Exited` on a best-effort basis: the kill itself already happened in
-/// [`reap_retained`] or the escalation arm, so only the retry rounds and the leak
-/// warning are lost if the runtime tears down first. Verification is confined to the
+/// [`reap_retained`] or the escalation, so only the retry rounds and the leak
+/// warning are lost if the host exits first. Verification is confined to the
 /// stamps that were signaled: [`reap_retained`]'s expansion already recovered forks
 /// since the snapshot, and a `SIGKILL`ed process cannot fork again, so anything still
 /// missing here raced the final scan and stays within the documented residual.
-pub(super) async fn verify_reaped(
+pub(super) fn verify_reaped(
     service_id: &ServiceID,
     run_id: RunId,
     mut survivors: Vec<ProcessStamp>,
 ) {
     for _ in 0..2 {
-        tokio::time::sleep(KILL_VERIFICATION_INTERVAL).await;
-        survivors = retain_alive(survivors).await;
+        std::thread::sleep(KILL_VERIFICATION_INTERVAL);
+        retain_alive(&mut survivors);
         if survivors.is_empty() {
             return;
         }
-        signal_stamps(survivors.clone(), Signal::SIGKILL).await;
+        signal_stamps(&survivors, Signal::SIGKILL);
     }
-    tokio::time::sleep(KILL_VERIFICATION_INTERVAL).await;
-    survivors = retain_alive(survivors).await;
+    std::thread::sleep(KILL_VERIFICATION_INTERVAL);
+    retain_alive(&mut survivors);
     if !survivors.is_empty() {
         let pids: Vec<u32> = survivors.iter().map(|stamp| stamp.pid).collect();
         tracing::warn!(

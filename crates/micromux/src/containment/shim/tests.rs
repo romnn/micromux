@@ -263,7 +263,7 @@ fn service_cleanups_travel_to_the_shim() -> Result<(), String> {
 /// without a log or a lock when the user has no state directory.
 #[test]
 fn cleanup_only_shims_carry_the_cleanup() -> Result<(), String> {
-    let wrapped = cleanup_under(
+    let wrapped = wrap_cleanup(
         Path::new("/bin/micromux"),
         &cleanup_spec(false),
         crate::spec::StopSignal::Int,

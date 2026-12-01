@@ -7,7 +7,9 @@
 //! reports how it ended (see [`crate::containment`]).
 //! A shim from before that leaves the cleanup of a live supervisor's run to the supervisor, which
 //! runs it under a cleanup-only shim that keeps running when the supervisor dies.
-//! Without containment the supervisor runs the command itself, from the run's task.
+//! Without containment, the thread that owns the run's process runs the command itself, see
+//! [`Cleanup::run`], which neither a shutdown that stops waiting for the run nor the end of the
+//! session's runtime cuts short.
 //!
 //! Each service with a cleanup keeps two files in the user's state directory:
 //!
@@ -23,6 +25,7 @@ use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::mpsc;
 use std::time::Duration;
 
 use tokio::io::AsyncWriteExt as _;
@@ -53,7 +56,10 @@ pub(crate) const CLEANUP_STOP_GRACE: Duration = Duration::from_secs(5);
 pub(crate) const EXIT_TIMED_OUT: i32 = 124;
 
 /// How often the supervisor mirrors new cleanup output into the run's log.
-pub(crate) const TAIL_INTERVAL: Duration = Duration::from_millis(200);
+const TAIL_INTERVAL: Duration = Duration::from_millis(200);
+
+/// How often a cleanup's owner checks whether a directly run cleanup exited.
+const EXIT_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 /// Slack the supervisor allows a cleanup-only shim beyond its own timeout and stop grace before
 /// it kills the shim's process group.
@@ -454,15 +460,123 @@ impl CleanupOutcome {
     }
 }
 
-/// Everything the run's task needs to run the cleanup of a run whose shim does not own it,
-/// captured once its process exited.
-pub(crate) struct CleanupTask {
+/// A run's cleanup: what it runs, and after which run.
+pub(crate) struct Cleanup {
     pub(crate) spec: CleanupSpec,
     pub(crate) run_generation: u64,
     pub(crate) stop_signal: StopSignal,
     /// The environment the service's process was started with.
     pub(crate) environment: HashMap<String, String>,
     pub(crate) working_dir: SpawnWorkingDirectory,
+}
+
+impl Cleanup {
+    /// Runs the cleanup to its end on this thread, for a run without a shim to run it.
+    ///
+    /// It starts the cleanup's log with its header, whose length `log_ready` gets, so the log can
+    /// be mirrored from past it.
+    /// The command runs without the service's terminal, in a process group of its own on Unix and
+    /// in a kill-on-close job on Windows, is stopped once it runs past its timeout, and leaves
+    /// nothing behind once it exited.
+    /// The log's footer comes last, once nothing of the cleanup runs any more.
+    pub(crate) fn run(self, log_ready: impl FnOnce(u64)) -> CleanupOutcome {
+        let Self {
+            spec,
+            run_generation,
+            stop_signal,
+            environment,
+            working_dir,
+        } = self;
+        let log = spec.files.as_ref().map(|files| files.log.as_path());
+        if let Some(log) = log {
+            match start_log(log, &header(Some(run_generation), &spec.command)) {
+                Ok(header_len) => log_ready(header_len),
+                Err(err) => {
+                    tracing::warn!(?err, path = %log.display(), "cannot start the cleanup log");
+                }
+            }
+        }
+        let cannot_run = |error: String| {
+            if let Some(log) = log {
+                append_line(log, &footer(&Ending::CannotRun(error.clone())));
+            }
+            CleanupOutcome::failed(format!("cannot run the cleanup: {error}"))
+        };
+        let Some((program, args)) = spec.command.split_first() else {
+            return cannot_run("the command is empty".to_string());
+        };
+        let output = || -> std::io::Result<Stdio> {
+            log.map_or_else(
+                || Ok(Stdio::null()),
+                |log| open_log(log, false).map(Stdio::from),
+            )
+        };
+        let (stdout, stderr) = match output().and_then(|stdout| Ok((stdout, output()?))) {
+            Ok(output) => output,
+            Err(err) => return cannot_run(err.to_string()),
+        };
+        let mut command = crate::child_process::command(program);
+        command
+            .args(args)
+            .envs(&environment)
+            .current_dir(working_dir.as_path())
+            .stdin(Stdio::null())
+            .stdout(stdout)
+            .stderr(stderr);
+        platform::lead_own_group(&mut command);
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(err) => return cannot_run(err.to_string()),
+        };
+        let job = match platform::attach_job(&child) {
+            Ok(job) => job,
+            Err(error) => {
+                if let Err(err) = child.kill().and_then(|()| child.wait()) {
+                    tracing::warn!(?err, "cannot stop a cleanup that cannot be contained");
+                }
+                return cannot_run(error);
+            }
+        };
+
+        let DirectExit { status, timed_out } =
+            platform::wait_direct(&mut child, spec.timeout, stop_signal, job);
+
+        let ending = match &status {
+            _ if timed_out => Ending::TimedOut(spec.timeout),
+            Ok(status) => ending_of(*status),
+            Err(err) => Ending::CannotRun(format!("cannot wait for it: {err}")),
+        };
+        if let Some(log) = log {
+            append_line(log, &footer(&ending));
+        }
+        match status {
+            Ok(status) => CleanupOutcome {
+                exit_code: status.code().filter(|_| !timed_out),
+                timed_out,
+                error: None,
+            },
+            Err(err) => CleanupOutcome {
+                exit_code: None,
+                timed_out,
+                error: Some(format!("cannot wait for the cleanup: {err}")),
+            },
+        }
+    }
+}
+
+/// How a directly run cleanup ended.
+struct DirectExit {
+    status: std::io::Result<std::process::ExitStatus>,
+    /// Whether it ran past its timeout and was stopped.
+    timed_out: bool,
+}
+
+/// Everything the run's task needs to run the cleanup of a run whose shim from before the offer
+/// does not own it, under a cleanup-only shim.
+pub(crate) struct CleanupTask {
+    pub(crate) cleanup: Cleanup,
+    /// The shim of the run the cleanup follows, which runs it as a cleanup-only shim.
+    pub(crate) shim: &'static Path,
     /// The run's log, which receives the cleanup's output as `[cleanup]` lines.
     pub(crate) sink: RunSink,
     /// The locked fence of the resource the service needs, held until the cleanup ended: the
@@ -470,18 +584,16 @@ pub(crate) struct CleanupTask {
     pub(crate) fence: Option<std::fs::File>,
 }
 
-/// A cleanup whose log is started and whose shim, under containment, is waiting for its go.
+/// A cleanup whose log is started and whose cleanup-only shim is waiting for its go.
 pub(crate) struct PreparedCleanup {
     task: CleanupTask,
-    tail: Option<LogTail>,
+    mirror: Option<LogMirror>,
     launch: Launch,
 }
 
 enum Launch {
     /// A cleanup-only shim that runs the command once it reads [`GO`] or its stdin closes.
     Shim(Box<ShimProcess>),
-    /// Containment is off: the supervisor runs the command itself.
-    Direct,
     /// The cleanup-only shim could not be started.
     Failed(String),
 }
@@ -492,34 +604,39 @@ struct ShimProcess {
 }
 
 impl CleanupTask {
-    /// Starts the cleanup's log and, under containment, its cleanup-only shim.
+    /// Starts the cleanup's log and its cleanup-only shim.
     ///
     /// The shim takes the cleanup lock and waits for [`PreparedCleanup::run`] to say go, or for
     /// the supervisor to die, so a supervisor killed from here on still leaves the cleanup to it.
     pub(crate) fn prepare(mut self) -> PreparedCleanup {
-        let tail = self.spec.files.as_ref().and_then(|files| {
-            LogTail::start(
-                &files.log,
-                &header(Some(self.run_generation), &self.spec.command),
-            )
-            .inspect_err(|err| {
-                tracing::warn!(?err, path = %files.log.display(), "cannot start the cleanup log");
-            })
-            .ok()
+        let Cleanup {
+            spec,
+            run_generation,
+            stop_signal,
+            ..
+        } = &self.cleanup;
+        let mirror = spec.files.as_ref().and_then(|files| {
+            start_log(&files.log, &header(Some(*run_generation), &spec.command))
+                .and_then(|header_len| {
+                    LogMirror::start(files.log.clone(), header_len, self.sink.clone())
+                })
+                .inspect_err(|err| {
+                    let path = files.log.display();
+                    tracing::warn!(?err, %path, "cannot start the cleanup log");
+                })
+                .ok()
         });
-        let launch = match crate::containment::wrap_cleanup(&self.spec, self.stop_signal) {
-            Some(wrapped) => self.spawn_shim(wrapped).unwrap_or_else(|err| {
-                let error = format!("cannot start the cleanup shim: {err}");
-                if let Some(files) = &self.spec.files {
-                    append_line(&files.log, &footer(&Ending::CannotRun(err.to_string())));
-                }
-                Launch::Failed(error)
-            }),
-            None => Launch::Direct,
-        };
+        let wrapped = crate::containment::wrap_cleanup(self.shim, spec, *stop_signal);
+        let launch = self.spawn_shim(wrapped).unwrap_or_else(|err| {
+            let error = format!("cannot start the cleanup shim: {err}");
+            if let Some(files) = &self.cleanup.spec.files {
+                append_line(&files.log, &footer(&Ending::CannotRun(err.to_string())));
+            }
+            Launch::Failed(error)
+        });
         PreparedCleanup {
             task: self,
-            tail,
+            mirror,
             launch,
         }
     }
@@ -530,9 +647,9 @@ impl CleanupTask {
         // command never inherits, so the lock lasts until the shim exits.
         let stdout = self.fence.take().map_or_else(Stdio::null, Stdio::from);
         command
-            .envs(&self.environment)
+            .envs(&self.cleanup.environment)
             .envs(wrapped.env)
-            .current_dir(self.working_dir.as_path())
+            .current_dir(self.cleanup.working_dir.as_path())
             .stdin(Stdio::piped())
             .stdout(stdout)
             .stderr(Stdio::null());
@@ -554,38 +671,32 @@ impl PreparedCleanup {
     pub(crate) async fn run(self) -> CleanupOutcome {
         let Self {
             task,
-            mut tail,
+            mirror,
             launch,
         } = self;
         let outcome = match launch {
-            Launch::Shim(shim) => run_shim(&task, &mut tail, *shim).await,
-            Launch::Direct => run_direct(&task, &mut tail).await,
+            Launch::Shim(shim) => run_shim(&task.cleanup, *shim).await,
             Launch::Failed(error) => CleanupOutcome::failed(error),
         };
-        if let Some(tail) = tail {
-            tail.finish(&task.sink);
+        if let Some(mirror) = mirror {
+            mirror.finish().await;
         }
         outcome
     }
 }
 
-async fn run_shim(
-    task: &CleanupTask,
-    tail: &mut Option<LogTail>,
-    ShimProcess { mut child, go }: ShimProcess,
-) -> CleanupOutcome {
+async fn run_shim(cleanup: &Cleanup, ShimProcess { mut child, go }: ShimProcess) -> CleanupOutcome {
     if let Some(mut go) = go {
         // A shim that already exited has nothing to start; its exit status says why.
         let _ = go.write_all(&[GO]).await;
     }
     let started = tokio::time::Instant::now();
-    let bound = task
+    let bound = cleanup
         .spec
         .timeout
         .saturating_add(CLEANUP_STOP_GRACE)
         .saturating_add(SHIM_SLACK);
-    let waited = tail_while(&task.sink, tail, tokio::time::timeout(bound, child.wait())).await;
-    let (status, error) = match waited {
+    let (status, error) = match tokio::time::timeout(bound, child.wait()).await {
         Ok(Ok(status)) => (Some(status), None),
         Ok(Err(err)) => (None, Some(format!("cannot wait for the cleanup: {err}"))),
         Err(_) => {
@@ -606,7 +717,7 @@ async fn run_shim(
     };
     let code = status.and_then(|status| status.code());
     // The shim reports a timeout as 124, which a fast cleanup could also exit with.
-    let timed_out = code == Some(EXIT_TIMED_OUT) && started.elapsed() >= task.spec.timeout;
+    let timed_out = code == Some(EXIT_TIMED_OUT) && started.elapsed() >= cleanup.spec.timeout;
     CleanupOutcome {
         exit_code: code.filter(|_| !timed_out),
         timed_out,
@@ -620,79 +731,6 @@ fn kill_group(child: &mut tokio::process::Child) {
     let _ = child.start_kill();
 }
 
-async fn run_direct(task: &CleanupTask, tail: &mut Option<LogTail>) -> CleanupOutcome {
-    let log = task.spec.files.as_ref().map(|files| files.log.as_path());
-    let cannot_run = |error: String| {
-        if let Some(log) = log {
-            append_line(log, &footer(&Ending::CannotRun(error.clone())));
-        }
-        CleanupOutcome::failed(format!("cannot run the cleanup: {error}"))
-    };
-    let Some((program, args)) = task.spec.command.split_first() else {
-        return cannot_run("the command is empty".to_string());
-    };
-    let output = || -> std::io::Result<Stdio> {
-        log.map_or_else(
-            || Ok(Stdio::null()),
-            |log| open_log(log, false).map(Stdio::from),
-        )
-    };
-    let (stdout, stderr) = match output().and_then(|stdout| Ok((stdout, output()?))) {
-        Ok(output) => output,
-        Err(err) => return cannot_run(err.to_string()),
-    };
-    let mut command = tokio::process::Command::from(crate::child_process::command(program));
-    command
-        .args(args)
-        .envs(&task.environment)
-        .current_dir(task.working_dir.as_path())
-        .stdin(Stdio::null())
-        .stdout(stdout)
-        .stderr(stderr)
-        .kill_on_drop(true);
-    crate::health_check::lead_own_group(&mut command);
-    let mut child = match command.spawn() {
-        Ok(child) => child,
-        Err(err) => return cannot_run(err.to_string()),
-    };
-    let job = match platform::attach_job(&child) {
-        Ok(job) => job,
-        Err(error) => {
-            let _ = child.start_kill();
-            let _ = child.wait().await;
-            return cannot_run(error);
-        }
-    };
-
-    let (status, timed_out) = tail_while(
-        &task.sink,
-        tail,
-        platform::wait_direct(&mut child, task.spec.timeout, task.stop_signal, job),
-    )
-    .await;
-
-    let ending = match &status {
-        _ if timed_out => Ending::TimedOut(task.spec.timeout),
-        Ok(status) => ending_of(*status),
-        Err(err) => Ending::CannotRun(format!("cannot wait for it: {err}")),
-    };
-    if let Some(log) = log {
-        append_line(log, &footer(&ending));
-    }
-    match status {
-        Ok(status) => CleanupOutcome {
-            exit_code: status.code().filter(|_| !timed_out),
-            timed_out,
-            error: None,
-        },
-        Err(err) => CleanupOutcome {
-            exit_code: None,
-            timed_out,
-            error: Some(format!("cannot wait for the cleanup: {err}")),
-        },
-    }
-}
-
 fn ending_of(status: std::process::ExitStatus) -> Ending {
     if let Some(signal) = platform::signal_name(status) {
         return Ending::Signaled(signal);
@@ -700,51 +738,81 @@ fn ending_of(status: std::process::ExitStatus) -> Ending {
     Ending::Exited(status.code().unwrap_or(-1))
 }
 
-/// Waits for `wait`, mirroring new cleanup output into the run's log meanwhile.
-async fn tail_while<T>(
-    sink: &RunSink,
-    tail: &mut Option<LogTail>,
-    wait: impl Future<Output = T>,
-) -> T {
-    let mut wait = std::pin::pin!(wait);
-    let mut ticks = tokio::time::interval(TAIL_INTERVAL);
-    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    loop {
-        tokio::select! {
-            output = &mut wait => return output,
-            _ = ticks.tick() => {
-                if let Some(tail) = tail {
-                    tail.poll(sink);
+/// Truncates the cleanup log at `path`, writes `header`, which stays out of the run's log, and
+/// returns the header's length, from which the cleanup's output follows.
+fn start_log(path: &Path, header: &str) -> std::io::Result<u64> {
+    let mut log = open_log(path, true)?;
+    writeln!(log, "{header}")?;
+    Ok(log.metadata()?.len())
+}
+
+/// A thread that mirrors a cleanup's log into the run's log, line by line.
+///
+/// The reads run on a thread of their own, so a filesystem that holds one up holds up neither the
+/// session's runtime nor the cleanup's owner.
+/// What such a mirror did not read by the end of the session is lost.
+pub(crate) struct LogMirror {
+    /// Dropped to have the thread mirror what is left and end.
+    stop: mpsc::Sender<std::convert::Infallible>,
+    /// What the thread says once it ended.
+    ended: tokio::sync::oneshot::Receiver<()>,
+}
+
+impl LogMirror {
+    /// Starts mirroring the log at `path` from `offset` on, past the header, which stays out of
+    /// the run's log; the log itself is left as it is.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the mirror's thread cannot be started.
+    pub(crate) fn start(path: PathBuf, offset: u64, sink: RunSink) -> std::io::Result<Self> {
+        let (stop, stopped) = mpsc::channel();
+        let (ended_tx, ended) = tokio::sync::oneshot::channel();
+        std::thread::Builder::new()
+            .name("micromux-cleanup-log".to_string())
+            .spawn(move || {
+                match LogTail::open(&path, offset) {
+                    Ok(mut tail) => {
+                        while let Err(mpsc::RecvTimeoutError::Timeout) =
+                            stopped.recv_timeout(TAIL_INTERVAL)
+                        {
+                            tail.poll(&sink);
+                        }
+                        tail.finish(&sink);
+                    }
+                    Err(err) => {
+                        let path = path.display();
+                        tracing::warn!(?err, %path, "cannot mirror the cleanup log");
+                    }
                 }
-            }
+                if ended_tx.send(()).is_err() {
+                    tracing::debug!("nobody waits for the cleanup log's mirror any more");
+                }
+            })?;
+        Ok(Self { stop, ended })
+    }
+
+    /// Mirrors what is left of the log, a last line without its newline included, and waits
+    /// until that is done.
+    pub(crate) async fn finish(self) {
+        let Self { stop, ended } = self;
+        drop(stop);
+        if ended.await.is_err() {
+            tracing::debug!("the cleanup log's mirror ended early");
         }
     }
 }
 
-/// Mirrors a cleanup log into the run's log, line by line.
-pub(crate) struct LogTail {
+/// Reads a cleanup log into the run's log, line by line.
+struct LogTail {
     /// Read handle positioned after what was already mirrored.
     file: File,
     partial: Vec<u8>,
 }
 
 impl LogTail {
-    /// Truncates the log at `path` and writes `header`, which stays out of the run's log.
-    fn start(path: &Path, header: &str) -> std::io::Result<Self> {
-        let mut log = open_log(path, true)?;
-        writeln!(log, "{header}")?;
-        let mut file = File::open(path)?;
-        let written = log.metadata()?.len();
-        std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(written))?;
-        Ok(Self {
-            file,
-            partial: Vec::new(),
-        })
-    }
-
-    /// Mirrors a shim's cleanup log at `path` from `offset` on, past the header the shim wrote,
-    /// which stays out of the run's log; the log itself is left as it is.
-    pub(crate) fn attach(path: &Path, offset: u64) -> std::io::Result<Self> {
+    /// Opens the log at `path` positioned at `offset`.
+    fn open(path: &Path, offset: u64) -> std::io::Result<Self> {
         let mut file = File::open(path)?;
         std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(offset))?;
         Ok(Self {
@@ -754,7 +822,7 @@ impl LogTail {
     }
 
     /// Mirrors the lines written since the last poll.
-    pub(crate) fn poll(&mut self, sink: &RunSink) {
+    fn poll(&mut self, sink: &RunSink) {
         let mut appended = Vec::new();
         if let Err(err) = self.file.read_to_end(&mut appended) {
             tracing::debug!(?err, "cannot read the cleanup log");
@@ -773,7 +841,7 @@ impl LogTail {
     }
 
     /// Mirrors what is left, a last line without its newline included.
-    pub(crate) fn finish(mut self, sink: &RunSink) {
+    fn finish(mut self, sink: &RunSink) {
         self.poll(sink);
         if !self.partial.is_empty() {
             emit(sink, &self.partial);
@@ -1033,6 +1101,35 @@ mod tests {
             previous_cleanup_bound(&config(long)?),
             Duration::from_secs(30 + 600) + slack
         );
+        Ok(())
+    }
+
+    /// A direct cleanup that exits after its timeout, before the next check would have come
+    /// without one, still times out: the wait checks again right at the deadline.
+    ///
+    /// The cleanup exits well after its timeout, which leaves the wait most of a poll interval to
+    /// reach its check at the deadline on a loaded host.
+    #[cfg(unix)]
+    #[test]
+    fn a_cleanup_that_ends_past_its_timeout_times_out() -> eyre::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let config = crate::test_util::service_config("svc", ("true", &[]));
+        let service = crate::service::Service::new("svc", directory.path(), config)?;
+        let cleanup = Cleanup {
+            spec: CleanupSpec {
+                command: ["sh", "-c", "sleep 0.018"].map(str::to_string).to_vec(),
+                timeout: Duration::from_millis(1),
+                files: None,
+            },
+            run_generation: 1,
+            stop_signal: StopSignal::default(),
+            environment: HashMap::new(),
+            working_dir: service.spawn_working_directory()?,
+        };
+
+        let outcome = cleanup.run(|_| {});
+
+        assert!(outcome.timed_out, "{outcome:?}");
         Ok(())
     }
 

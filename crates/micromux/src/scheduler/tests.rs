@@ -3916,11 +3916,12 @@ mod escaped_descendants {
     /// then forks a worker, recording its pid. The worker is thus absent from any
     /// snapshot taken while the leader lived, and no walk can reach it through the
     /// dead leader — only the pre-`Exited` expansion from the surviving escapee (or
-    /// its recorded group) can. `kill -0` keeps observing the leader while it is an
-    /// unreaped zombie, so the fork happens strictly after the scheduler saw the exit.
+    /// its recorded group) can. The leader's owner keeps it an unreaped zombie until
+    /// that expansion ended, which `kill -0` would keep observing, so the escapee
+    /// takes the zombie's state from `ps` for the leader's death.
     const FORKING_LEADER_SCRIPT: &str = "set -m; export MMX_LEADER_PID=$$; \
         bash -c 'trap \"\" TERM; echo $$ > \"$MMX_ESCAPEE_PID\"; : > \"$MMX_ESCAPEE_READY\"; \
-                 for ((i=0;i<1200;i++)); do kill -0 \"$$MMX_LEADER_PID\" 2>/dev/null || break; sleep 0.05; done; \
+                 for ((i=0;i<1200;i++)); do ps -o stat= -p \"$$MMX_LEADER_PID\" 2>/dev/null | grep -q \"^[^Z]\" || break; sleep 0.05; done; \
                  sleep 120 & echo $! > \"$MMX_WORKER_PID\"; \
                  for ((i=0;i<120;i++)); do sleep 1; done' & \
         trap 'exit 0' TERM; for ((i=0;i<120;i++)); do sleep 1; done";
