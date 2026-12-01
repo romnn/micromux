@@ -638,28 +638,50 @@ mod tests {
         Ok(())
     }
 
-    /// The owner reports the end of a process in a pseudoconsole that exited with 259, which
-    /// portable-pty's `try_wait` takes for a process that still runs.
-    #[test]
-    fn a_process_that_exits_with_259_ends() -> eyre::Result<()> {
-        use std::io::Write as _;
+    /// Runs `cmd` in a pseudoconsole until it exits with `exit_code`, under an owner, and returns
+    /// the owner's first word on it.
+    ///
+    /// The harness answers the pseudoconsole's request for the cursor's position, as the session's
+    /// terminal does: portable-pty creates it to inherit the cursor, and it runs no process until
+    /// the answer came.
+    /// The process exits only once it read a line, which the harness writes once the job holds it.
+    fn end_in_a_pseudoconsole(exit_code: u32) -> eyre::Result<ChildEvent> {
+        use std::io::{Read as _, Write as _};
 
         // portable-pty's errors come from anyhow, which this crate does not name.
         let pty = |err| eyre::eyre!("{err:#}");
         let pair = portable_pty::native_pty_system()
             .openpty(portable_pty::PtySize::default())
             .map_err(pty)?;
-        // Nothing the pseudoconsole writes may hold up the process.
+        let input = std::sync::Arc::new(parking_lot::Mutex::new(
+            pair.master.take_writer().map_err(pty)?,
+        ));
         let mut output = pair.master.try_clone_reader().map_err(pty)?;
-        std::thread::spawn(move || std::io::copy(&mut output, &mut std::io::sink()));
-        let mut input = pair.master.take_writer().map_err(pty)?;
-        // The process exits only once it read a line, so it is still there for the job to hold.
+        let answers = std::sync::Arc::clone(&input);
+        std::thread::spawn(move || -> std::io::Result<()> {
+            let mut buffer = [0; 1024];
+            loop {
+                let read = output.read(&mut buffer)?;
+                let Some(read) = buffer.get(..read).filter(|read| !read.is_empty()) else {
+                    return Ok(());
+                };
+                if read.windows(4).any(|request| request == b"\x1b[6n") {
+                    let mut answer = answers.lock();
+                    answer.write_all(b"\x1b[1;1R")?;
+                    answer.flush()?;
+                }
+            }
+        });
+        let exit_code = exit_code.to_string();
         let mut command = portable_pty::CommandBuilder::new("cmd");
-        command.args(["/C", "set", "/p", "line=", "&", "exit", "259"]);
+        command.args(["/C", "set", "/p", "line=", "&", "exit", &exit_code]);
         let child = pair.slave.spawn_command(command).map_err(pty)?;
         let job = attach_job(child.as_ref())?;
-        input.write_all(b"\r\n")?;
-        input.flush()?;
+        {
+            let mut line = input.lock();
+            line.write_all(b"\r\n")?;
+            line.flush()?;
+        }
         let super::super::owner::Channel { handle, owner } =
             super::super::owner::channel(child.process_id());
         let mut handle = RunChild(handle);
@@ -676,17 +698,35 @@ mod tests {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .build()?;
+        runtime
+            .block_on(async { tokio::time::timeout(HELPER_TIMEOUT, handle.next(false)).await })
+            .map_err(|_elapsed| eyre::eyre!("the owner reported nothing in {HELPER_TIMEOUT:?}"))
+    }
 
-        let ended = runtime
-            .block_on(async { tokio::time::timeout(HELPER_TIMEOUT, handle.next(false)).await });
-        drop(pair.master);
-
+    /// The owner reports the end of a process in a pseudoconsole with its exit code, which shows
+    /// that the harness of the test below works.
+    #[test]
+    fn a_process_in_a_pseudoconsole_ends_with_its_exit_code() -> eyre::Result<()> {
+        let ended = end_in_a_pseudoconsole(3)?;
         assert!(
             matches!(
                 ended,
-                Ok(ChildEvent::Reported(Ok(Report::ServiceEnded {
-                    exit_code: 259
-                })))
+                ChildEvent::Reported(Ok(Report::ServiceEnded { exit_code: 3 }))
+            ),
+            "{ended:?}"
+        );
+        Ok(())
+    }
+
+    /// The owner reports the end of a process in a pseudoconsole that exited with 259, which
+    /// portable-pty's `try_wait` takes for a process that still runs.
+    #[test]
+    fn a_process_that_exits_with_259_ends() -> eyre::Result<()> {
+        let ended = end_in_a_pseudoconsole(259)?;
+        assert!(
+            matches!(
+                ended,
+                ChildEvent::Reported(Ok(Report::ServiceEnded { exit_code: 259 }))
             ),
             "{ended:?}"
         );

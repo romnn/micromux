@@ -28,7 +28,11 @@ use crate::test_util::{service_config, spanned_string};
 /// would.
 /// Otherwise it waits for its channel's end of file, keeping what it read before in `received`,
 /// and records the end of file as `closed` before it exits.
-/// It ignores its terminal's hangup, which a closed terminal sends the session leader.
+/// It ignores its terminal's hangup, which a closed terminal sends the session leader, and, as the
+/// real shim does, a write to a closed channel.
+/// It records its pid only once it handles these signals, so a test that acts on the pid, as by
+/// losing the run, which closes the channel and the terminal, never meets the shell's default
+/// handling.
 ///
 /// Run with `--cleanup-only`, it stands in for a cleanup-only shim instead: it reads the go from
 /// its stdin, then runs the cleanup that its environment carries.
@@ -38,11 +42,11 @@ const SHIM: &str = indoc::indoc! {r#"
         exec "$MICROMUX_SHIM_ARG_0" "$MICROMUX_SHIM_ARG_1" "$MICROMUX_SHIM_ARG_2"
     fi
     for fd; do :; done
-    echo $$ > "$SHIM_PID"
     for signal in TERM INT; do
         trap "echo $signal >> \"$SHIM_LOG\"" "$signal"
     done
-    trap '' HUP
+    trap '' HUP PIPE
+    echo $$ > "$SHIM_PID"
     while [ -e "$SHIM_HOLD" ]; do sleep 0.01; done
     case "$SHIM_REPORT" in
         started) printf '\001\000\000\000\000' >&"$fd" ;;
