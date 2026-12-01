@@ -112,7 +112,7 @@ impl Registrations {
         clippy::unnecessary_wraps,
         reason = "the Unix registrations are fallible; one constructor keeps the caller portable"
     )]
-    pub(super) fn new() -> Result<Self, Error> {
+    pub(super) fn new() -> io::Result<Self> {
         Ok(Self)
     }
 }

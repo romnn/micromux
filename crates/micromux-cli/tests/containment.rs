@@ -585,6 +585,56 @@ fn a_shim_without_the_channel_takes_the_supervisors_signal_as_the_stop() -> eyre
     Ok(())
 }
 
+/// A shim without the channel whose command exits after its supervisor's stop signal leaves what
+/// the command left in its group to that supervisor, which kills it only once the stop's grace
+/// period is over.
+#[test]
+fn a_shim_without_the_channel_leaves_a_signalled_stop_to_its_supervisor() -> eyre::Result<()> {
+    let directory = tempfile::tempdir()?;
+    // This test plays the supervisor from before the channel, under which the shim leads its own
+    // group, and signals the stop itself.
+    // The command takes a moment to exit on the signal, so the shim records the stop first, and
+    // leaves a worker in its group that ignores the signal.
+    let mut shim = KillGroupOnDrop(
+        shim(
+            std::process::id(),
+            &[
+                "sh",
+                "-c",
+                indoc::indoc! {r#"
+                    trap 'sleep 0.3; exit 0' TERM
+                    sh -c 'trap "" TERM; echo $$ > worker.pid; exec sleep 60' &
+                    echo $$ > command.pid
+                    while :; do sleep 0.05; done
+                "#},
+            ],
+        )
+        .args(["--stop-signal", "TERM", "--grace-ms", "60000"])
+        .current_dir(directory.path())
+        .stdin(Stdio::null())
+        .process_group(0)
+        .spawn()?,
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let command = read_pid(&directory.path().join("command.pid"), deadline)?;
+    let worker = read_pid(&directory.path().join("worker.pid"), deadline)?;
+
+    // The stop signal reaches the shim and the command, as the supervisor's group signal would.
+    kill(Pid::from_raw(i32::try_from(shim.0.id())?), Signal::SIGTERM)?;
+    kill(Pid::from_raw(command), Signal::SIGTERM)?;
+    let exited = exit_status(&mut shim.0, Duration::from_secs(30));
+    let worker_alive = alive(worker);
+    let _ = kill(Pid::from_raw(worker), Signal::SIGKILL);
+
+    // The shim exited as its command did, and the worker still has the stop's grace period.
+    assert!(exited?.success());
+    assert!(
+        worker_alive,
+        "the shim cut the supervisor's grace period short"
+    );
+    Ok(())
+}
+
 /// Waits up to `timeout` for `child` to exit.
 fn exit_status(
     child: &mut std::process::Child,
@@ -1066,6 +1116,73 @@ fn a_stopped_services_cleanup_runs_once_by_the_live_supervisor() -> eyre::Result
         survivors_after(&pids, Duration::from_secs(1)),
         Vec::<i32>::new()
     );
+    Ok(())
+}
+
+/// A live supervisor that stops a service ends its probe by closing the probe's channel, and its
+/// shim stops what the probe started, a worker that detached into a session of its own and
+/// ignores the stop signal included, at once and before the service's cleanup runs.
+///
+/// Linux keeps the worker within the probe's shim's reach, which is a subreaper.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_cancelled_probes_detached_worker_is_gone_before_the_cleanup() -> eyre::Result<()> {
+    let directory = tempfile::tempdir()?;
+    std::fs::write(directory.path().join("worker.pl"), WORKER)?;
+    // The service's long grace period would hold the probe's stop for half a minute, were the
+    // probe's shim to wait it out.
+    std::fs::write(
+        directory.path().join("micromux.yaml"),
+        indoc::indoc! {r#"
+            version: 1
+            services:
+              svc:
+                command: ["sh", "-c", "echo $$ > svc.pid; exec sleep 300"]
+                stop_grace_period: 30s
+                healthcheck:
+                  test: ["sh", "-c", "perl -MPOSIX ./worker.pl TERM & exec sleep 300"]
+                  timeout: 300s
+                cleanup:
+                  command:
+                    - sh
+                    - -c
+                    - if kill -0 $(cat worker.pid) 2> /dev/null; then echo running; else echo gone; fi >> probe-worker
+        "#},
+    )?;
+    let mut supervisor = serve(Path::new(MICROMUX), directory.path())?;
+    let pids = read_pids(
+        directory.path(),
+        &["svc.pid", "worker.pid"],
+        &mut supervisor,
+    )?;
+
+    let disabled = common::micromux(directory.path())
+        .args(["ctl", "disable", "svc"])
+        .current_dir(directory.path())
+        .stdout(Stdio::null())
+        .status()?;
+    let exited = common::micromux(directory.path())
+        .args(["ctl", "wait", "svc", "--exit", "--timeout", "20s"])
+        .current_dir(directory.path())
+        .output();
+    let probe_worker = std::fs::read_to_string(directory.path().join("probe-worker"));
+    supervisor.kill()?;
+    supervisor.wait()?;
+    std::fs::write(directory.path().join("release"), "")?;
+    let survivors = survivors_after(&pids, Duration::from_secs(10));
+
+    assert!(disabled.success());
+    // The run ended well within the service's grace period, so the probe's stop did not wait.
+    let exited = exited?;
+    assert!(
+        matches!(exited.status.code(), Some(0 | 3)),
+        "{:?}: {}",
+        exited.status,
+        String::from_utf8_lossy(&exited.stderr)
+    );
+    // The cleanup found the probe's worker gone, and nothing outlived the session.
+    assert_eq!(probe_worker?, "gone\n");
+    eyre::ensure!(survivors.is_empty(), "survived the stop: {survivors:?}");
     Ok(())
 }
 
@@ -1889,6 +2006,93 @@ fn an_owning_shim_stops_what_a_service_leaves_before_the_cleanup() -> eyre::Resu
     assert_eq!(
         std::fs::read_to_string(directory.path().join("cleanups"))?,
         "gone\n"
+    );
+    Ok(())
+}
+
+/// A shim whose command exits on its own kills what the command left in its process group, a
+/// member that ignores the hangup included, and leaves alone what moved to a session of its own,
+/// as the owner of a direct run does.
+#[test]
+fn a_shim_kills_what_its_command_leaves_in_its_group() -> eyre::Result<()> {
+    let directory = tempfile::tempdir()?;
+    // `perl` stands in for `setsid(1)`, which stock macOS lacks.
+    let mut channel = channel_shim(
+        directory.path(),
+        &[
+            "sh",
+            "-c",
+            indoc::indoc! {r#"
+                trap '' HUP
+                sleep 60 &
+                echo $! > member.pid
+                perl -MPOSIX -e 'POSIX::setsid(); open(my $f, ">", $ARGV[0]); print $f $$; close $f; exec "sleep", "60"' outsider.pid &
+                while [ ! -s outsider.pid ]; do sleep 0.01; done
+            "#},
+        ],
+        &[],
+        &[],
+        false,
+    )?;
+
+    let started = channel.report()?;
+    let exited = exit_status(&mut channel.shim.0, Duration::from_secs(30));
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let member = read_pid(&directory.path().join("member.pid"), deadline)?;
+    let outsider = read_pid(&directory.path().join("outsider.pid"), deadline)?;
+    let outsider_alive = alive(outsider);
+    let survivors = survivors_after(&[member, outsider], Duration::from_secs(1));
+
+    assert_eq!(started.tag, tag::STARTED);
+    assert!(exited?.success());
+    assert!(
+        outsider_alive,
+        "the kill reached beyond the command's group"
+    );
+    assert_eq!(
+        survivors,
+        [outsider],
+        "the group's member outlived the command"
+    );
+    Ok(())
+}
+
+/// A service without a cleanup whose command exits on its own has what it left in its process
+/// group killed, which the terminal's hangup does not end.
+#[test]
+fn a_service_that_exits_on_its_own_leaves_nothing_in_its_group() -> eyre::Result<()> {
+    let directory = tempfile::tempdir()?;
+    std::fs::write(
+        directory.path().join("micromux.yaml"),
+        indoc::indoc! {r#"
+            version: 1
+            services:
+              svc:
+                command: ["sh", "-c", "trap '' HUP; sleep 300 & echo $! > left.pid; exit 0"]
+        "#},
+    )?;
+    let mut supervisor = serve(Path::new(MICROMUX), directory.path())?;
+    let pids = read_pids(directory.path(), &["left.pid"], &mut supervisor)?;
+
+    let exited = common::micromux(directory.path())
+        .args(["ctl", "wait", "svc", "--exit", "--timeout", "20s"])
+        .current_dir(directory.path())
+        .output();
+    let survivors = survivors_after(&pids, Duration::from_secs(5));
+    supervisor.kill()?;
+    supervisor.wait()?;
+
+    let exited = exited?;
+    assert!(
+        matches!(exited.status.code(), Some(0 | 3)),
+        "{:?}: {}",
+        exited.status,
+        String::from_utf8_lossy(&exited.stderr)
+    );
+    assert_eq!(
+        survivors,
+        Vec::<i32>::new(),
+        "the service's leftover survived it"
     );
     Ok(())
 }

@@ -36,13 +36,6 @@ impl PendingStart {
     pub(crate) fn shim_args(&self) -> [OsString; 2] {
         match *self {}
     }
-
-    pub(crate) fn spawn(
-        &self,
-        _command: &mut tokio::process::Command,
-    ) -> io::Result<tokio::process::Child> {
-        match *self {}
-    }
 }
 
 /// The supervisor's end of a contained launch's channel, which no launch here has.
@@ -52,9 +45,5 @@ pub(crate) enum Lifecycle {}
 impl Lifecycle {
     pub(crate) fn offer_cleanup(&self, _run_generation: u64) -> io::Result<()> {
         match *self {}
-    }
-
-    pub(crate) fn wait_for_start(self) -> std::future::Ready<io::Result<Self>> {
-        match self {}
     }
 }

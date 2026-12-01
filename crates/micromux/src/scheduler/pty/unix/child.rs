@@ -3,72 +3,35 @@
 //! A directly launched process is owned by the launch's thread, see [`super::owner`]: the handle
 //! asks it to stop and reads its reports.
 //! A containment shim owns the service's processes itself: the handle waits for the shim's exit
-//! without a thread of its own, as `SIGCHLD` wakes it and a `waitpid` on the shim's pid checks
-//! it, and reads the shim's reports over the lifecycle channel.
-//! A run that loses its task hands an unreaped shim to the [reaper](super::reaper), so no shim is
-//! left unreaped.
+//! without a thread of its own, see [`ShimChild`], and reads the shim's reports over the
+//! lifecycle channel.
+//! A run that loses its task hands an unreaped shim to the reaper, so no shim is left unreaped.
 
 use std::fs::File;
 use std::process::Child;
 
-use tokio::signal::unix::{Signal, SignalKind};
-
-use super::reaper::{Orphan, Reaper};
+use crate::child_process::{ChildExits, ShimChild};
 use crate::containment::{Lifecycle, Report, StopPolicy};
 use crate::scheduler::ServiceID;
+use crate::scheduler::pty::ChildEvent;
 use crate::scheduler::pty::owner::Direct;
-use crate::scheduler::pty::{ChildEvent, Error};
-
-/// What a contained launch registers with the runtime before its shim exists, since a
-/// registration that failed after the spawn would leave the shim without an owner.
-pub(in crate::scheduler::pty) struct Registrations {
-    /// The subscription to `SIGCHLD`, taken before the spawn, so no exit can precede it.
-    exit: Signal,
-    reaper: Reaper,
-}
-
-impl Registrations {
-    pub(in crate::scheduler::pty) fn new() -> Result<Self, Error> {
-        Ok(Self {
-            exit: tokio::signal::unix::signal(SignalKind::child())
-                .map_err(|err| Error::operation("failed to watch for child exits", err))?,
-            reaper: Reaper::get()
-                .map_err(|err| Error::operation("failed to start the child reaper", err))?,
-        })
-    }
-}
-
-/// Waits for `child` to exit, woken by `exit`.
-async fn exited(child: &mut Child, exit: &mut Signal) -> std::io::Result<std::process::ExitStatus> {
-    loop {
-        if let Some(status) = child.try_wait()? {
-            return Ok(status);
-        }
-        // The stream keeps a signal that arrives between the check and this wait, so it is never
-        // missed, and the check after it finds the child gone.
-        if exit.recv().await.is_none() {
-            // The runtime shuts down, which drops this wait with the run's task.
-            std::future::pending::<()>().await;
-        }
-    }
-}
 
 /// A containment shim, from its spawn until it is reaped.
 pub(in crate::scheduler::pty) struct Shim {
     pid: u32,
-    /// The shim, until it is reaped.
-    child: Option<Child>,
-    exit: Signal,
-    reaper: Reaper,
+    /// The shim, with the locked fence of the resource the run needs, which keeps the next holder
+    /// out until the shim is gone.
+    ///
+    /// A run that loses its task hands the shim to the reaper, and never signals it: dropping its
+    /// channel closes it, which the shim reads as the supervisor's death, so it stops the service
+    /// and runs the cleanup itself.
+    child: ShimChild,
     /// The supervisor's end of the shim's channel, which the run's task kept while the launch
     /// spawned the shim, so a lost task closed it at once, and attached once the launch ended.
     ///
     /// The shim reads the channel's end of file as the supervisor's death too, after which it
     /// also runs the service's cleanup, as a shim that owns the cleanup always does.
     lifecycle: Option<Lifecycle>,
-    /// The locked fence of the resource the run needs, which keeps the next holder out until the
-    /// shim is gone.
-    fence: Option<File>,
 }
 
 /// A run's child process, from its spawn until its owner ended.
@@ -80,21 +43,13 @@ pub(in crate::scheduler::pty) enum RunChild {
 }
 
 impl RunChild {
-    /// Takes over the containment shim `child`, which a launch just spawned with
-    /// `registrations`.
-    pub(super) fn contained(
-        child: Child,
-        registrations: Registrations,
-        fence: Option<File>,
-    ) -> Self {
-        let Registrations { exit, reaper } = registrations;
+    /// Takes over the containment shim `child`, which a launch just spawned once it registered
+    /// `exits`.
+    pub(super) fn contained(child: Child, exits: ChildExits, fence: Option<File>) -> Self {
         Self::Contained(Shim {
             pid: child.id(),
-            child: Some(child),
-            exit,
-            reaper,
+            child: exits.own(child, fence),
             lifecycle: None,
-            fence,
         })
     }
 
@@ -128,14 +83,9 @@ impl RunChild {
         };
         let Shim {
             pid,
-            child: slot,
-            exit,
+            child,
             lifecycle,
-            ..
         } = shim;
-        let Some(child) = slot else {
-            return std::future::pending().await;
-        };
         let lifecycle = lifecycle.as_mut().filter(|_| report);
         tokio::select! {
             biased;
@@ -145,14 +95,14 @@ impl RunChild {
                     None => None,
                 }
             } => ChildEvent::Reported(report),
-            status = exited(child, exit) => {
-                *slot = None;
+            status = child.wait() => {
                 ChildEvent::Exited(match status {
                     // A signal's death reads as 1.
                     Ok(status) => status.code().unwrap_or(1),
                     Err(err) => {
-                        // Only another waiter in this process takes the status, which breaks the
-                        // ownership this relies on.
+                        // Another waiter in this process took the status, which breaks the
+                        // ownership this relies on, or the wait failed and left the shim to the
+                        // reaper.
                         tracing::error!(?err, pid, "cannot wait for the containment shim");
                         -1
                     }
@@ -193,7 +143,6 @@ impl RunChild {
             Self::Direct(direct) => direct.stop(stop),
             Self::Contained(Shim {
                 pid,
-                child: Some(_),
                 lifecycle: Some(lifecycle),
                 ..
             }) => {
@@ -217,26 +166,12 @@ impl RunChild {
         }
     }
 
-    /// Takes a contained run's fence, once the shim is gone; a direct child's owner keeps its own.
+    /// Takes a contained run's fence for the cleanup-only shim that follows a shim from before
+    /// the offer; a direct child's owner keeps its own.
     pub(in crate::scheduler::pty) fn take_fence(&mut self) -> Option<File> {
         match self {
-            Self::Contained(shim) => shim.fence.take(),
+            Self::Contained(shim) => shim.child.take_fence(),
             Self::Direct(_) => None,
-        }
-    }
-}
-
-impl Drop for Shim {
-    /// Hands an unreaped shim to the reaper, since nothing else would reap it.
-    ///
-    /// The shim is never signalled: dropping its channel closes it, which the shim reads as the
-    /// supervisor's death, so it stops the service and runs the cleanup itself.
-    fn drop(&mut self) {
-        if let Some(child) = self.child.take() {
-            self.reaper.adopt(Orphan {
-                child,
-                fence: self.fence.take(),
-            });
         }
     }
 }
@@ -248,7 +183,8 @@ mod tests {
     use color_eyre::eyre;
     use similar_asserts::assert_eq;
 
-    use super::{ChildEvent, Registrations, RunChild};
+    use super::{ChildEvent, RunChild};
+    use crate::child_process::ChildExits;
     use crate::containment::PendingStart;
 
     /// Whether `pid` is gone and reaped, which a zombie is not.
@@ -268,12 +204,12 @@ mod tests {
 
     /// Spawns `command` as a containment shim, under a fresh handle with a channel of its own.
     fn owned(command: &str) -> eyre::Result<RunChild> {
-        let registrations = Registrations::new()?;
+        let exits = ChildExits::new()?;
         let (lifecycle, _start) = PendingStart::new(std::path::Path::new("/nonexistent/shim"))?;
         let child = std::process::Command::new("sh")
             .args(["-c", command])
             .spawn()?;
-        let mut owner = RunChild::contained(child, registrations, None);
+        let mut owner = RunChild::contained(child, exits, None);
         owner.attach(lifecycle);
         Ok(owner)
     }

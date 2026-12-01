@@ -87,7 +87,8 @@ const PTY_WRITE_QUEUE_CAPACITY: usize = 64;
 /// The delay preserves normal tail output while bounding how long an escaped session can retain the
 /// slave side and prevent the original child from being reaped.
 pub(super) const PTY_HANGUP_AFTER_ESCALATION: Duration = Duration::from_secs(2);
-/// Maximum time allowed for an active healthcheck task to finish after its service exits.
+/// How long shutdown's drain allows a run's probe to end after its service exited, on top of the
+/// service's own stop; the run itself waits for its probe without a deadline.
 pub(super) const HEALTH_TASK_STOP_TIMEOUT: Duration = Duration::from_secs(2);
 type SharedPtyWriteQueue = Arc<Mutex<Option<std_mpsc::SyncSender<PtyWrite>>>>;
 

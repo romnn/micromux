@@ -77,6 +77,7 @@ A shutdown that returns at a deadline cannot also guarantee that blocking work i
 - *How:* with no grace period left and nothing retained by a stop, the owner kills the group by its number, which the unreaped leader keeps, so the kill needs no process table and reaches nothing outside the group. Only a stop's grace period, or what the stop retained, sends the sweep through the process table.
 - *Rejected:* checking the task's requests once more at the exit, which only moves the race to the moment after that check.
 - *Consequence:* a process that a direct service's leader leaves in its group, and that outlives the terminal's hangup, is killed as soon as the leader exited, unless a stop's grace period still runs. A shim that owns the cleanup stops such a process too, with a grace period of its own.
+  Any other shim kills it at once, see [ADR 10](0010-probes-and-cleanups-are-owned-from-their-spawn.md).
 
 ## Consequences
 

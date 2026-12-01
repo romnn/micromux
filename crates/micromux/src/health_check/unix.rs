@@ -1,67 +1,92 @@
-//! Owning a probe's process tree on Unix through the process group the probe leads.
+//! Probes on Unix: the pipes that carry a probe's output, and a probe under a containment shim,
+//! which stops what the probe started itself.
 
 use std::io;
+use std::os::unix::process::CommandExt as _;
+use std::path::Path;
 use std::process::ExitStatus;
 
-/// Makes the command's child lead a process group of its own, which holds what it starts.
-pub(crate) fn lead_own_group(command: &mut tokio::process::Command) {
-    command.process_group(0);
+use crate::child_process::{ChildExits, ShimChild};
+use crate::containment::{Lifecycle, PendingStart, StopPolicy};
+
+/// How a probe's shim stops the probe's processes: at once, since nothing waits for a probe to
+/// wind down, and a cancelled probe must end before its service's cleanup.
+const STOP: StopPolicy = StopPolicy {
+    signal: crate::spec::StopSignal::Term,
+    grace: std::time::Duration::ZERO,
+};
+
+/// The runtime's end of a pipe that carries a probe's output.
+pub(super) type OutputReader = tokio::net::unix::pipe::Receiver;
+
+/// Opens a pipe for a probe's output, whose read end it registers with the runtime, before the
+/// spawn.
+pub(super) fn output_pipe() -> io::Result<(OutputReader, io::PipeWriter)> {
+    let (reader, writer) = io::pipe()?;
+    Ok((OutputReader::from_owned_fd(reader.into())?, writer))
 }
 
-/// Unix needs no job object: a probe's processes are reached through its process group.
-pub(super) struct ProcessJob;
-
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "attaching the Windows job is fallible; one constructor keeps the caller portable"
-)]
-pub(super) fn attach_job(_process: &tokio::process::Child) -> io::Result<ProcessJob> {
-    Ok(ProcessJob)
+/// A probe under a containment shim, which stops what the probe started on its channel's end of
+/// file, as it does once the supervisor is gone.
+pub(super) struct ContainedProbe {
+    /// The shim, which the reaper takes over should the probe's task be lost before the reap.
+    shim: ShimChild,
+    /// The supervisor's end of the shim's channel, which the probe keeps from its launch on, and
+    /// whose closing is the probe's stop.
+    lifecycle: Lifecycle,
 }
 
-/// Kills the process group the probe leads, unless the probe was already reaped.
-pub(super) fn kill_group(process: &tokio::process::Child) {
-    if let Some(pid) = process.id().and_then(|pid| i32::try_from(pid).ok()) {
-        // The owned child has not been waited yet, so its PID and process-group id cannot be
-        // recycled before this signal.
-        kill_process_group(pid);
+impl ContainedProbe {
+    /// Starts the shim at `shim`, which starts `program` with `args` as `setup` says.
+    ///
+    /// The channel and the wait for the shim's exit are registered before the spawn.
+    pub(super) fn spawn(
+        shim: &'static Path,
+        program: &str,
+        args: &[String],
+        setup: super::Setup<'_>,
+    ) -> io::Result<Self> {
+        let (lifecycle, start) = PendingStart::new(shim)?;
+        let exits = ChildExits::new()?;
+        let wrapped = crate::containment::wrap(Path::new(program), args, STOP, None, None, &start);
+        let mut command = wrapped.command();
+        setup.apply(&mut command);
+        command.envs(wrapped.env);
+        // The shim leads a process group of its own, outside the terminal's foreground group.
+        command.process_group(0);
+        let child = start.spawn(&mut command)?;
+        Ok(Self {
+            shim: exits.own(child, None),
+            lifecycle,
+        })
     }
-}
 
-async fn wait_for_exit_without_reaping(pid: u32) -> io::Result<()> {
-    let mut child_signal =
-        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child()).ok();
-    loop {
-        if crate::child_process::has_exited(pid)? {
-            return Ok(());
+    /// Waits for the shim's report that it started the probe's command.
+    ///
+    /// It is cancel safe.
+    pub(super) async fn started(&mut self) -> io::Result<()> {
+        self.lifecycle.report().await?;
+        Ok(())
+    }
+
+    /// Waits until the shim exited, once it killed what the probe left in its process group, and
+    /// reaps it.
+    ///
+    /// It is cancel safe.
+    pub(super) async fn exited(&mut self) -> io::Result<ExitStatus> {
+        self.shim.wait().await
+    }
+
+    /// Closes the shim's channel, the shim's cue to stop the probe's processes, and waits until
+    /// the shim exited and is reaped.
+    pub(super) async fn stop(self) {
+        let Self {
+            mut shim,
+            lifecycle,
+        } = self;
+        drop(lifecycle);
+        if let Err(err) = shim.wait().await {
+            tracing::debug!(?err, "cannot wait for the probe's containment shim");
         }
-        if let Some(signal) = child_signal.as_mut() {
-            if signal.recv().await.is_none() {
-                child_signal = None;
-            }
-        } else {
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
     }
-}
-
-/// Waits for a child that leads its own process group, then kills what is left of the group
-/// before reaping the leader, while its pid still names the group.
-pub(crate) async fn wait_for_probe_status(
-    process: &mut tokio::process::Child,
-) -> Result<ExitStatus, io::Error> {
-    let Some(pid) = process.id() else {
-        return process.wait().await;
-    };
-    wait_for_exit_without_reaping(pid).await?;
-    if let Ok(pid) = i32::try_from(pid) {
-        kill_process_group(pid);
-    }
-    process.wait().await
-}
-
-fn kill_process_group(pid: i32) {
-    let pid = nix::unistd::Pid::from_raw(pid);
-    let _ = nix::sys::signal::killpg(pid, nix::sys::signal::Signal::SIGKILL);
-    let _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGKILL);
 }

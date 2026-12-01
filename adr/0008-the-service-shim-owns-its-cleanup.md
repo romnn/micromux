@@ -1,6 +1,6 @@
 # 8. The service's shim owns its cleanup from the command's start, and the supervisor only observes it
 
-**Status:** accepted · **Date:** 2026-12-01 · supersedes A10 of [ADR 6](0006-shared-resource-reservations.md), as [ADR 7](0007-reservations-are-requests-to-run.md) carries it over, for launches whose shim owns the cleanup · the watchdog, in its decision below, C3, and C5 for services without a cleanup, is superseded by [ADR 9](0009-the-owner-of-a-runs-processes-finishes-its-teardown.md)
+**Status:** accepted · **Date:** 2026-12-01 · supersedes A10 of [ADR 6](0006-shared-resource-reservations.md), as [ADR 7](0007-reservations-are-requests-to-run.md) carries it over, for launches whose shim owns the cleanup · the watchdog, in its decision below, C3, and C5 for services without a cleanup, is superseded by [ADR 9](0009-the-owner-of-a-runs-processes-finishes-its-teardown.md), and C5 for probes by [ADR 10](0010-probes-and-cleanups-are-owned-from-their-spawn.md)
 
 ## Context
 

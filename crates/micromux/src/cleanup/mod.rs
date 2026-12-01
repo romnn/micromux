@@ -26,11 +26,11 @@ use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use tokio::io::AsyncWriteExt as _;
 use tokio_util::sync::CancellationToken;
 
+use crate::child_process::OwnedChild;
 use crate::model::RunSink;
 use crate::scheduler::{LogUpdateKind, OutputStream, ServiceID};
 use crate::service::SpawnWorkingDirectory;
@@ -77,9 +77,6 @@ pub const WAITING_FOR_PREVIOUS_CLEANUP: &str = "waiting for the cleanup of";
 
 /// Longest partial line kept while waiting for its newline.
 const LINE_MAX_BYTES: usize = 16 * 1024;
-
-/// The byte that tells a cleanup-only shim to start its cleanup.
-const GO: u8 = b'\n';
 
 /// Where the cleanup files of a session's services live.
 ///
@@ -523,23 +520,12 @@ impl Cleanup {
             .stdin(Stdio::null())
             .stdout(stdout)
             .stderr(stderr);
-        platform::lead_own_group(&mut command);
-        let mut child = match command.spawn() {
+        let child = match OwnedChild::spawn(&mut command) {
             Ok(child) => child,
             Err(err) => return cannot_run(err.to_string()),
         };
-        let job = match platform::attach_job(&child) {
-            Ok(job) => job,
-            Err(error) => {
-                if let Err(err) = child.kill().and_then(|()| child.wait()) {
-                    tracing::warn!(?err, "cannot stop a cleanup that cannot be contained");
-                }
-                return cannot_run(error);
-            }
-        };
 
-        let DirectExit { status, timed_out } =
-            platform::wait_direct(&mut child, spec.timeout, stop_signal, job);
+        let DirectExit { status, timed_out } = wait_direct(child, spec.timeout, stop_signal);
 
         let ending = match &status {
             _ if timed_out => Ending::TimedOut(spec.timeout),
@@ -571,6 +557,51 @@ struct DirectExit {
     timed_out: bool,
 }
 
+/// Waits for a directly run cleanup, and stops it once it runs past `timeout`: `stop_signal`,
+/// then a kill after [`CLEANUP_STOP_GRACE`].
+///
+/// Whatever the cleanup leaves behind goes with it once it exited, see [`OwnedChild::finish`].
+fn wait_direct(mut child: OwnedChild, timeout: Duration, stop_signal: StopSignal) -> DirectExit {
+    // Whether the cleanup exited by `deadline`, or ever without one; only a status that another
+    // waiter took fails it, see `OwnedChild::has_exited`.
+    // The last check comes right at the deadline.
+    let exited_by = |child: &mut OwnedChild, deadline: Option<Instant>| -> std::io::Result<bool> {
+        loop {
+            if child.has_exited()? {
+                return Ok(true);
+            }
+            let now = Instant::now();
+            let wait = match deadline {
+                Some(deadline) if now >= deadline => return Ok(false),
+                Some(deadline) => EXIT_POLL_INTERVAL.min(deadline - now),
+                None => EXIT_POLL_INTERVAL,
+            };
+            std::thread::sleep(wait);
+        }
+    };
+    let timed_out = exited_by(&mut child, Instant::now().checked_add(timeout)).and_then(|exited| {
+        if exited {
+            return Ok(false);
+        }
+        child.stop(stop_signal);
+        // A cleanup still there once the grace period is over is killed by the finish.
+        exited_by(&mut child, Instant::now().checked_add(CLEANUP_STOP_GRACE))?;
+        Ok(true)
+    });
+    match timed_out {
+        Ok(timed_out) => DirectExit {
+            status: child.finish(),
+            timed_out,
+        },
+        // Another waiter took the cleanup's status, so its pid may name another process by now,
+        // and its group is never signalled again.
+        Err(err) => DirectExit {
+            status: Err(err),
+            timed_out: false,
+        },
+    }
+}
+
 /// Everything the run's task needs to run the cleanup of a run whose shim from before the offer
 /// does not own it, under a cleanup-only shim.
 pub(crate) struct CleanupTask {
@@ -592,22 +623,18 @@ pub(crate) struct PreparedCleanup {
 }
 
 enum Launch {
-    /// A cleanup-only shim that runs the command once it reads [`GO`] or its stdin closes.
-    Shim(Box<ShimProcess>),
+    /// A cleanup-only shim that runs the command once its stdin closes.
+    Shim(Box<platform::ShimProcess>),
     /// The cleanup-only shim could not be started.
     Failed(String),
-}
-
-struct ShimProcess {
-    child: tokio::process::Child,
-    go: Option<tokio::process::ChildStdin>,
 }
 
 impl CleanupTask {
     /// Starts the cleanup's log and its cleanup-only shim.
     ///
     /// The shim takes the cleanup lock and waits for [`PreparedCleanup::run`] to say go, or for
-    /// the supervisor to die, so a supervisor killed from here on still leaves the cleanup to it.
+    /// the supervisor or the run's task to be gone, which says go as well, so the cleanup runs
+    /// whatever happens to them from here on.
     pub(crate) fn prepare(mut self) -> PreparedCleanup {
         let Cleanup {
             spec,
@@ -627,38 +654,20 @@ impl CleanupTask {
                 .ok()
         });
         let wrapped = crate::containment::wrap_cleanup(self.shim, spec, *stop_signal);
-        let launch = self.spawn_shim(wrapped).unwrap_or_else(|err| {
-            let error = format!("cannot start the cleanup shim: {err}");
-            if let Some(files) = &self.cleanup.spec.files {
-                append_line(&files.log, &footer(&Ending::CannotRun(err.to_string())));
-            }
-            Launch::Failed(error)
-        });
+        let launch = platform::ShimProcess::spawn(&wrapped, &self.cleanup, self.fence.take())
+            .map(|shim| Launch::Shim(Box::new(shim)))
+            .unwrap_or_else(|err| {
+                let error = format!("cannot start the cleanup shim: {err}");
+                if let Some(files) = &self.cleanup.spec.files {
+                    append_line(&files.log, &footer(&Ending::CannotRun(err.to_string())));
+                }
+                Launch::Failed(error)
+            });
         PreparedCleanup {
             task: self,
             mirror,
             launch,
         }
-    }
-
-    fn spawn_shim(&mut self, wrapped: crate::containment::Wrapped) -> std::io::Result<Launch> {
-        let mut command = tokio::process::Command::from(wrapped.command());
-        // The shim's stdout is the locked fence, which it never writes to and its cleanup
-        // command never inherits, so the lock lasts until the shim exits.
-        let stdout = self.fence.take().map_or_else(Stdio::null, Stdio::from);
-        command
-            .envs(&self.cleanup.environment)
-            .envs(wrapped.env)
-            .current_dir(self.cleanup.working_dir.as_path())
-            .stdin(Stdio::piped())
-            .stdout(stdout)
-            .stderr(Stdio::null());
-        // Out of the terminal's foreground group, so a Ctrl-C meant for the supervisor does not
-        // interrupt the cleanup; and not killed on drop, so it outlives a supervisor that exits.
-        crate::health_check::lead_own_group(&mut command);
-        let mut child = command.spawn()?;
-        let go = child.stdin.take();
-        Ok(Launch::Shim(Box::new(ShimProcess { child, go })))
     }
 }
 
@@ -685,24 +694,21 @@ impl PreparedCleanup {
     }
 }
 
-async fn run_shim(cleanup: &Cleanup, ShimProcess { mut child, go }: ShimProcess) -> CleanupOutcome {
-    if let Some(mut go) = go {
-        // A shim that already exited has nothing to start; its exit status says why.
-        let _ = go.write_all(&[GO]).await;
-    }
+async fn run_shim(cleanup: &Cleanup, mut shim: platform::ShimProcess) -> CleanupOutcome {
+    shim.go();
     let started = tokio::time::Instant::now();
     let bound = cleanup
         .spec
         .timeout
         .saturating_add(CLEANUP_STOP_GRACE)
         .saturating_add(SHIM_SLACK);
-    let (status, error) = match tokio::time::timeout(bound, child.wait()).await {
+    let (status, error) = match tokio::time::timeout(bound, shim.wait()).await {
         Ok(Ok(status)) => (Some(status), None),
         Ok(Err(err)) => (None, Some(format!("cannot wait for the cleanup: {err}"))),
         Err(_) => {
             // Last resort for a shim that stopped enforcing its own timeout.
-            kill_group(&mut child);
-            let status = tokio::time::timeout(KILL_WAIT, child.wait())
+            shim.kill();
+            let status = tokio::time::timeout(KILL_WAIT, shim.wait())
                 .await
                 .ok()
                 .and_then(Result::ok);
@@ -723,12 +729,6 @@ async fn run_shim(cleanup: &Cleanup, ShimProcess { mut child, go }: ShimProcess)
         timed_out,
         error,
     }
-}
-
-/// Kills a cleanup-only shim together with the cleanup in its process group.
-fn kill_group(child: &mut tokio::process::Child) {
-    platform::kill_group(child);
-    let _ = child.start_kill();
 }
 
 fn ending_of(status: std::process::ExitStatus) -> Ending {
@@ -1130,6 +1130,168 @@ mod tests {
         let outcome = cleanup.run(|_| {});
 
         assert!(outcome.timed_out, "{outcome:?}");
+        Ok(())
+    }
+
+    /// Runs `script` as a direct cleanup in `directory` with a timeout of `timeout`, and returns
+    /// how it ended and how long that took.
+    ///
+    /// The timeout starts once the script created the file `ready`, so a script that sets up its
+    /// handling of the stop signal first never gets the signal before it is ready for it.
+    #[cfg(unix)]
+    fn run_direct(
+        directory: &std::path::Path,
+        script: &str,
+        timeout: Duration,
+    ) -> eyre::Result<(DirectExit, Duration)> {
+        let mut command = std::process::Command::new("sh");
+        command
+            .args(["-c", script])
+            .current_dir(directory)
+            .stdin(Stdio::null());
+        let child = OwnedChild::spawn(&mut command)?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !directory.join("ready").exists() {
+            eyre::ensure!(Instant::now() < deadline, "the cleanup never got ready");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let started = Instant::now();
+        let exit = wait_direct(child, timeout, StopSignal::Term);
+        Ok((exit, started.elapsed()))
+    }
+
+    /// A direct cleanup past its timeout gets the stop signal, and one that exits on it ends
+    /// there, within the grace period, with its own status.
+    #[cfg(unix)]
+    #[test]
+    fn a_cleanup_that_stops_on_the_signal_ends_within_the_grace_period() -> eyre::Result<()> {
+        use std::os::unix::process::ExitStatusExt as _;
+
+        let directory = tempfile::tempdir()?;
+
+        let (DirectExit { status, timed_out }, took) = run_direct(
+            directory.path(),
+            "trap 'echo term > stopped; exit 0' TERM; touch ready; while :; do sleep 0.05; done",
+            Duration::from_secs(1),
+        )?;
+
+        // The cleanup took the signal it was configured with and exited on it, well before the
+        // grace period would have run out.
+        let status = status?;
+        assert!(timed_out);
+        assert_eq!(status.code(), Some(0), "{status:?}, {:?}", status.signal());
+        assert_eq!(
+            std::fs::read_to_string(directory.path().join("stopped"))?,
+            "term\n"
+        );
+        assert!(
+            took < Duration::from_secs(1) + CLEANUP_STOP_GRACE,
+            "{took:?}"
+        );
+        Ok(())
+    }
+
+    /// A direct cleanup that ignores the stop signal is killed once the grace period is over, and
+    /// not before.
+    #[cfg(unix)]
+    #[test]
+    fn a_cleanup_that_ignores_the_signal_is_killed_after_the_grace_period() -> eyre::Result<()> {
+        use std::os::unix::process::ExitStatusExt as _;
+
+        let directory = tempfile::tempdir()?;
+        let timeout = Duration::from_millis(100);
+
+        let (DirectExit { status, timed_out }, took) = run_direct(
+            directory.path(),
+            "trap '' TERM; touch ready; while :; do sleep 0.05; done",
+            timeout,
+        )?;
+
+        let status = status?;
+        assert!(timed_out);
+        assert_eq!(status.signal(), Some(nix::libc::SIGKILL), "{status:?}");
+        assert!(took >= timeout + CLEANUP_STOP_GRACE, "{took:?}");
+        Ok(())
+    }
+
+    /// A cleanup-only shim whose run lost its task and its runtime before the go still runs the
+    /// cleanup, since its stdin closed, and is reaped once it exited, though nothing waits for it
+    /// on a runtime any more.
+    #[cfg(unix)]
+    #[test]
+    fn a_cleanup_only_shim_of_a_lost_run_is_reaped() -> eyre::Result<()> {
+        let directory = tempfile::tempdir()?;
+        // `bash` runs this stand-in for the cleanup-only shim as `__shim` from the cleanup's
+        // working directory: it records its pid, waits for the go, and runs the cleanup.
+        std::fs::write(
+            directory.path().join("__shim"),
+            indoc::indoc! {r#"
+                echo $$ > shim-pid
+                read -r _
+                "$MICROMUX_SHIM_ARG_0" "$MICROMUX_SHIM_ARG_1" "$MICROMUX_SHIM_ARG_2"
+            "#},
+        )?;
+        let service = crate::service::Service::new(
+            "svc",
+            directory.path(),
+            crate::test_util::service_config("svc", ("true", &[])),
+        )?;
+        let id = "svc".to_string();
+        let (_reader, writer) = crate::model::new([crate::test_util::initial_model_entry(&id)]);
+        writer.begin_run(&id, 1);
+        let task = CleanupTask {
+            cleanup: Cleanup {
+                spec: CleanupSpec {
+                    command: ["sh", "-c", "echo cleaned > cleaned"]
+                        .map(str::to_string)
+                        .to_vec(),
+                    timeout: Duration::from_secs(10),
+                    files: None,
+                },
+                run_generation: 1,
+                stop_signal: StopSignal::default(),
+                environment: HashMap::new(),
+                working_dir: service.spawn_working_directory()?,
+            },
+            shim: Path::new("/bin/bash"),
+            sink: writer.run_sink(&id, 1),
+            fence: None,
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let prepared = {
+            let _entered = runtime.enter();
+            task.prepare()
+        };
+        let pid_path = directory.path().join("shim-pid");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let shim = loop {
+            if let Ok(pid) = std::fs::read_to_string(&pid_path)
+                && let Ok(pid) = pid.trim().parse::<i32>()
+            {
+                break pid;
+            }
+            eyre::ensure!(Instant::now() < deadline, "the shim never wrote its pid");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+
+        // The run's task goes, and the runtime with it, before the go.
+        drop(prepared);
+        drop(runtime);
+        let reaped = || {
+            nix::sys::signal::kill(nix::unistd::Pid::from_raw(shim), None)
+                == Err(nix::errno::Errno::ESRCH)
+        };
+        while !reaped() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        assert!(reaped(), "the lost run's cleanup-only shim was not reaped");
+        assert_eq!(
+            std::fs::read_to_string(directory.path().join("cleaned"))?,
+            "cleaned\n"
+        );
         Ok(())
     }
 

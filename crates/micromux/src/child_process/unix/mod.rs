@@ -14,6 +14,8 @@
 //!
 //! It also tells whether a child exited without reaping it, so its owner can still signal its
 //! process group by the child's pid.
+//! It holds the children micromux waits for: one that a thread of its own owns, see
+//! [`OwnedChild`], and a shim that the supervisor waits for on its runtime, see [`ShimChild`].
 
 use std::ffi::OsStr;
 use std::io;
@@ -21,6 +23,13 @@ use std::os::unix::process::CommandExt as _;
 use std::process::Command;
 
 use nix::libc;
+
+mod owned;
+mod reaper;
+mod shim;
+
+pub(crate) use owned::OwnedChild;
+pub(crate) use shim::{ChildExits, ShimChild};
 
 cfg_select! {
     target_os = "linux" => {
@@ -75,29 +84,25 @@ pub(crate) fn pass_fd(command: &mut Command, fd: libc::c_int) {
 ///
 /// An unreaped child keeps its pid, so the number of the group it leads names no other group
 /// meanwhile.
+/// It checks once, even when interrupted, and leaves it to the caller whether to check again.
 ///
 /// # Errors
 ///
 /// Returns `ECHILD` when `pid` names no child of this process, such as one another waiter reaped,
-/// and any other error of `waitid`, such as one a syscall filter makes up, which says nothing about
-/// the child.
+/// and any other error of `waitid`, such as an interruption or one a syscall filter makes up,
+/// which says nothing about the child.
 pub(crate) fn has_exited(pid: u32) -> io::Result<bool> {
     let pid = i32::try_from(pid)
         .ok()
         .and_then(rustix::process::Pid::from_raw)
         .ok_or_else(|| io::Error::other("a child's pid must be positive"))?;
-    loop {
-        match rustix::process::waitid(
-            rustix::process::WaitId::Pid(pid),
-            rustix::process::WaitIdOptions::EXITED
-                | rustix::process::WaitIdOptions::NOWAIT
-                | rustix::process::WaitIdOptions::NOHANG,
-        ) {
-            Ok(status) => return Ok(status.is_some()),
-            Err(rustix::io::Errno::INTR) => {}
-            Err(err) => return Err(err.into()),
-        }
-    }
+    let status = rustix::process::waitid(
+        rustix::process::WaitId::Pid(pid),
+        rustix::process::WaitIdOptions::EXITED
+            | rustix::process::WaitIdOptions::NOWAIT
+            | rustix::process::WaitIdOptions::NOHANG,
+    )?;
+    Ok(status.is_some())
 }
 
 /// Sets the close-on-exec flag of `fd`, succeeding for an fd that is not open.

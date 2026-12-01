@@ -227,6 +227,23 @@ pub(crate) fn expand_survivors(seeds: &[ProcessStamp], groups: &HashSet<u32>) ->
     result
 }
 
+/// Returns the live members of the process group `group`, except the calling process, from one
+/// read of the process table.
+///
+/// A process that a member forks while the table is read can be missing.
+/// Enumeration failures degrade to an empty result, as in [`descendants`].
+pub(crate) fn group_members(group: u32) -> Vec<ProcessStamp> {
+    let own_pid = std::process::id();
+    platform::live_processes()
+        .into_iter()
+        .filter(|record| record.pid != own_pid && record.process_group == Some(group))
+        .map(|record| ProcessStamp {
+            pid: record.pid,
+            start_time: record.start_time,
+        })
+        .collect()
+}
+
 /// Delivers `signal` to `target` only if it is still the stamped process incarnation.
 ///
 /// Returns whether the signal was delivered.
