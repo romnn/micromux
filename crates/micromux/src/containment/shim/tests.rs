@@ -310,7 +310,14 @@ const IN_OWN_PROCESS: &str = "MICROMUX_TEST_SHIM_IN_OWN_PROCESS";
 /// The shim's stops reap every child of their process, and a stop that hit its own process
 /// group would end the test's process, which only a process of its own can tell.
 fn in_own_process(name: &str) -> eyre::Result<std::process::ExitStatus> {
-    Ok(std::process::Command::new(std::env::current_exe()?)
+    Ok(own_process(name)?.status()?)
+}
+
+/// The command that runs the test `name` of this module in a process of its own, with a null
+/// stdin, see [`in_own_process`].
+fn own_process(name: &str) -> eyre::Result<std::process::Command> {
+    let mut process = std::process::Command::new(std::env::current_exe()?);
+    process
         .args([
             "--exact",
             &format!("containment::shim::tests::{name}"),
@@ -318,8 +325,8 @@ fn in_own_process(name: &str) -> eyre::Result<std::process::ExitStatus> {
             "--test-threads=1",
         ])
         .env(IN_OWN_PROCESS, "1")
-        .stdin(Stdio::null())
-        .status()?)
+        .stdin(Stdio::null());
+    Ok(process)
 }
 
 /// Waits up to ten seconds for the pid that a process writes to `path`.
@@ -569,6 +576,63 @@ fn stop_a_finished_command_in_the_shims_group() -> eyre::Result<()> {
     drop(signals);
 
     assert!(matches!(ended, Some(Ended::Exited(0))), "{ended:?}");
+    Ok(())
+}
+
+/// Without a process table, a stop kills a command that shared the shim's process group and moved
+/// into a session of its own while it ran: its pid, which the unreaped command keeps, still
+/// reaches it.
+#[test]
+fn a_stop_without_a_process_table_reaches_a_command_that_left_the_shims_group() -> eyre::Result<()>
+{
+    // The stop's group kill ends the process that stops the command, so only its directory tells
+    // the command's pid.
+    let directory = tempfile::tempdir()?;
+    let status = own_process("stop_a_command_in_a_session_of_its_own")?
+        .current_dir(directory.path())
+        .status()?;
+    let command = pid_in(&directory.path().join("command.pid"))?;
+    let command_gone = gone(command);
+    if !command_gone {
+        let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(command), Signal::SIGKILL);
+    }
+
+    assert!(command_gone, "the command outlived the stop: {status}");
+    Ok(())
+}
+
+/// Stops a command that ignores the stop signal and moved from the group this process leads into
+/// a session of its own, without a process table, from this process, which watches its signals
+/// as the shim does.
+///
+/// It runs only in the process of
+/// [`a_stop_without_a_process_table_reaches_a_command_that_left_the_shims_group`], in a directory
+/// that the command writes its pid to.
+#[test]
+fn stop_a_command_in_a_session_of_its_own() -> eyre::Result<()> {
+    if std::env::var_os(IN_OWN_PROCESS).is_none() {
+        return Ok(());
+    }
+    rustix::process::setpgid(None, None)?;
+    let (sender, signals) = mpsc::channel();
+    watch_signals(sender)?;
+    let mut command = std::process::Command::new("perl");
+    command.args([
+        "-e",
+        indoc::indoc! {r#"
+            use POSIX;
+            $SIG{TERM} = "IGNORE";
+            POSIX::setsid() or die "$!";
+            open(my $f, ">", "command.pid") or die "$!"; print $f $$; close $f;
+            sleep 60;
+        "#},
+    ]);
+    let workload = Workload::spawn(&mut command, Placement::SharedGroup)?;
+    pid_in(Path::new("command.pid"))?;
+
+    // The kill of the group this process leads ends it.
+    stop_group(workload, Signal::SIGTERM, Duration::from_millis(200), None);
+    drop(signals);
     Ok(())
 }
 
