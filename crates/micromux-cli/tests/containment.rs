@@ -585,6 +585,56 @@ fn a_shim_without_the_channel_takes_the_supervisors_signal_as_the_stop() -> eyre
     Ok(())
 }
 
+/// A shim without the channel whose command exits after its supervisor's stop signal leaves what
+/// the command left in its group to that supervisor, which kills it only once the stop's grace
+/// period is over.
+#[test]
+fn a_shim_without_the_channel_leaves_a_signalled_stop_to_its_supervisor() -> eyre::Result<()> {
+    let directory = tempfile::tempdir()?;
+    // This test plays the supervisor from before the channel, under which the shim leads its own
+    // group, and signals the stop itself.
+    // The command takes a moment to exit on the signal, so the shim records the stop first, and
+    // leaves a worker in its group that ignores the signal.
+    let mut shim = KillGroupOnDrop(
+        shim(
+            std::process::id(),
+            &[
+                "sh",
+                "-c",
+                indoc::indoc! {r#"
+                    trap 'sleep 0.3; exit 0' TERM
+                    sh -c 'trap "" TERM; echo $$ > worker.pid; exec sleep 60' &
+                    echo $$ > command.pid
+                    while :; do sleep 0.05; done
+                "#},
+            ],
+        )
+        .args(["--stop-signal", "TERM", "--grace-ms", "60000"])
+        .current_dir(directory.path())
+        .stdin(Stdio::null())
+        .process_group(0)
+        .spawn()?,
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let command = read_pid(&directory.path().join("command.pid"), deadline)?;
+    let worker = read_pid(&directory.path().join("worker.pid"), deadline)?;
+
+    // The stop signal reaches the shim and the command, as the supervisor's group signal would.
+    kill(Pid::from_raw(i32::try_from(shim.0.id())?), Signal::SIGTERM)?;
+    kill(Pid::from_raw(command), Signal::SIGTERM)?;
+    let exited = exit_status(&mut shim.0, Duration::from_secs(30));
+    let worker_alive = alive(worker);
+    let _ = kill(Pid::from_raw(worker), Signal::SIGKILL);
+
+    // The shim exited as its command did, and the worker still has the stop's grace period.
+    assert!(exited?.success());
+    assert!(
+        worker_alive,
+        "the shim cut the supervisor's grace period short"
+    );
+    Ok(())
+}
+
 /// Waits up to `timeout` for `child` to exit.
 fn exit_status(
     child: &mut std::process::Child,

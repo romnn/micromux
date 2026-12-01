@@ -1,4 +1,4 @@
-use color_eyre::eyre;
+use color_eyre::eyre::{self, OptionExt as _};
 use similar_asserts::assert_eq;
 
 use super::super::*;
@@ -461,5 +461,41 @@ fn stop_a_worker_re_parented_away() -> eyre::Result<()> {
     // The worker left this process's tree, so only its group could reach it.
     assert_ne!(worker_parent, i32::try_from(std::process::id()).ok());
     assert!(worker_gone, "the worker outlived the stop");
+    Ok(())
+}
+
+/// The kill of what a command left in its group, once it exited on its own, reaps a child that
+/// died since the last reap, which the process table leaves out as a zombie.
+#[test]
+fn the_natural_exit_kill_reaps_what_died_since_the_last_reap() -> eyre::Result<()> {
+    let status = in_own_process("kill_group_members_after_an_unreaped_exit")?;
+
+    assert!(status.success(), "the kill left a zombie: {status}");
+    Ok(())
+}
+
+/// Kills what a command left in its group once the command is a zombie that nothing reaped yet.
+///
+/// It runs only in the process of [`the_natural_exit_kill_reaps_what_died_since_the_last_reap`].
+#[test]
+fn kill_group_members_after_an_unreaped_exit() -> eyre::Result<()> {
+    if std::env::var_os(IN_OWN_PROCESS).is_none() {
+        return Ok(());
+    }
+    let child = spawn(&mut std::process::Command::new("true"), Placement::OwnGroup)?;
+    let pid = child.pid.ok_or_eyre("the command has no pid")?;
+    let pid = u32::try_from(pid.as_raw_nonzero().get())?;
+    // The command's exit is seen without a reap, so it is a zombie the group's scan leaves out.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !crate::child_process::has_exited(pid)? {
+        eyre::ensure!(Instant::now() < deadline, "the command never exited");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let mut ended = None;
+    kill_group_members(child, &mut ended);
+
+    // The command was reaped, which recorded how it ended.
+    assert!(matches!(ended, Some(Ended::Exited(0))), "{ended:?}");
     Ok(())
 }

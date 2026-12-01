@@ -330,7 +330,7 @@ struct Offer<'a> {
 
 /// What ended the shim's watch over the command.
 enum Watch {
-    /// The command exited on its own, and nothing asked for the stop.
+    /// The command exited before the shim's stop was due.
     Exited,
     /// The stop was asked for, the supervisor is gone, or the terminal hung up.
     ///
@@ -347,6 +347,8 @@ enum Watch {
 /// [`finish_owned`].
 /// Any other shim kills what its command left in its process group once the command exited on
 /// its own, see [`kill_group_members`].
+/// A supervisor from before the channel that signalled its stop ends what is left itself, with
+/// the grace period of that stop.
 fn run(args: &ShimArgs, lifecycle: Option<ShimEnd>) -> i32 {
     let (sender, signals) = mpsc::channel();
     let mut supervisor = match lifecycle {
@@ -380,6 +382,15 @@ fn run(args: &ShimArgs, lifecycle: Option<ShimEnd>) -> i32 {
         Watch::Stop { supervisor_gone } => {
             stop(args, &supervisor, supervisor_gone, child, &mut ended);
         }
+        // The command exited after the stop signal of a supervisor from before the channel,
+        // which kills what is left itself once the stop's grace period is over.
+        Watch::Exited
+            if matches!(
+                supervisor,
+                Supervisor::Legacy {
+                    stop_signalled: Some(_)
+                }
+            ) => {}
         Watch::Exited => kill_group_members(child, &mut ended),
     }
     status(ended)
@@ -1058,33 +1069,29 @@ fn exit_of(status: WaitStatus) -> Option<Ended> {
 }
 
 /// Kills what the command left in its process group once it exited on its own: every member of
-/// the group but the shim, with `SIGKILL` at once, until none is left.
+/// the group but the shim, with `SIGKILL` at once, until none is left, and reaps what died.
 ///
 /// It is the boundary of what the owner of a direct run kills once its leader exited (ADR 9, D5),
 /// so a process that left the group, such as one in a session of its own, is left alone.
 /// The command shares the group the shim leads, whose number the live shim keeps, and the members
 /// are found in the process table, which spares the shim; without one nothing is killed.
 fn kill_group_members(child: Workload, ended: &mut Option<Ended>) {
-    let Some(group) = child.group else {
-        return;
-    };
-    let groups = std::iter::once(group).collect();
-    for _ in 0..1000 {
-        // The table's read leaves the shim out, and the filter the members' descendants in other
-        // groups.
-        let members = process_tree::expand_survivors(&[], &groups)
-            .into_iter()
-            .filter(|found| found.process_group == Some(group))
-            .collect::<Vec<_>>();
-        if members.is_empty() {
-            return;
+    if let Some(group) = child.group {
+        for _ in 0..1000 {
+            let members = process_tree::group_members(group);
+            if members.is_empty() {
+                break;
+            }
+            for member in members {
+                let _ = process_tree::send_signal(member, Signal::SIGKILL);
+            }
+            let _ = reap(child.pid, ended);
+            std::thread::sleep(Duration::from_millis(10));
         }
-        for member in members {
-            let _ = process_tree::send_signal(member.stamp, Signal::SIGKILL);
-        }
-        let _ = reap(child.pid, ended);
-        std::thread::sleep(Duration::from_millis(10));
     }
+    // A child that died since the last reap, such as an orphan the shim adopted, is a zombie
+    // that the table leaves out, and is reaped before the shim exits.
+    let _ = reap(child.pid, ended);
 }
 
 /// Stops every descendant and every member of the command's group: `stop_signal`, unless a

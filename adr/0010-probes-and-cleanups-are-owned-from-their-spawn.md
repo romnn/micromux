@@ -33,6 +33,7 @@ The class of bug is the one [ADR 9](0009-the-owner-of-a-runs-processes-finishes-
 - **Every shim kills what its command left in its process group once the command exited on its own**, at once, a probe's and a service's without a cleanup alike, as the owner of a direct run kills what its leader left in its group ([ADR 9](0009-the-owner-of-a-runs-processes-finishes-its-teardown.md), D5).
   What left the group, such as a process in a session of its own, is left alone; only a stop reaches it.
   A shim that owns the cleanup keeps stopping what the service left with the service's grace period, before the cleanup.
+  A supervisor from before the channel that signalled its stop kills what is left itself once its grace period is over, so its shim kills nothing when the command exits after that signal.
 - **The run waits for its probe without a deadline** before it ends its requests, which releases the cleanup; the shutdown's drain still bounds a shutdown.
 - **The cleanup-only shim's go is the end of its stdin**, which the supervisor closes, and which a supervisor or a run's task that is gone closes too.
 
@@ -54,7 +55,8 @@ The class of bug is the one [ADR 9](0009-the-owner-of-a-runs-processes-finishes-
 
 - *Why:* a probe's shim and that of a service without a cleanup get the same arguments, so one rule serves both without telling them apart.
   What a command leaves in its group once it exited on its own is not meant to run on, and a direct run ends it the same way.
-- *How:* the shim leads the group the command shares, so it kills each member but itself with `SIGKILL`, as it finds them in the process table, rather than the group by its number; the live shim keeps that number from naming another group.
+- *How:* the shim leads the group the command shares, so it kills each member but itself with `SIGKILL`, as one read of the process table finds them, rather than the group by its number; the live shim keeps that number from naming another group.
+  A member that died since the last reap is a zombie that the table leaves out, so the shim reaps once more before it exits.
 - *Rejected:* telling a probe's shim by its missing terminal, or by a flag for probes, which is a mode an older shim rejects; sweeping a probe's descendants outside its group on every natural exit, which reaches beyond what a direct run's owner kills.
 - *Consequence:* a service without a cleanup that leaves a process in its group when it exits on its own, one that ignores the terminal's hangup included, has that process killed.
 
@@ -70,6 +72,10 @@ A launcher for every child, a thread per contained attempt, a new lifecycle mess
 - When the run's task is lost or the supervisor dies, the probe's stop and the cleanup can overlap, as ADR 8's C2 accepts.
 - `session/git.rs` still runs `git` and `gh` through Tokio, so a registration that fails after their fork leaves them without an owner.
 - A shim from before this decision, which only a downgrade on macOS starts, leaves what a finished command left in its process group.
+- A member that forks after a pass of the natural-exit kill listed the process table, and exits before its row is read, leaves a child that the pass misses, which ends the kill when it finds no member.
+- A shim's sweeps give up after their last pass, so a process that survives every pass, such as one in uninterruptible I/O, outlives the shim, and the cleanup can run beside it.
+- On macOS, a child that an embedding spawns itself, without micromux's fork hook, before a probe's lifecycle socket or a cleanup's go pipe is marked close-on-exec can inherit the supervisor's end.
+  The probe then stops only once that copy closes or its command exits, and a cleanup-only shim may miss its go until the supervisor kills it past its timeout.
 
 ## References
 
