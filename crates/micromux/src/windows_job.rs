@@ -6,6 +6,17 @@ pub(crate) enum Error {
     Assign(#[source] win32job::JobError),
 }
 
+/// Creates a job that terminates every process it holds once it is closed.
+///
+/// # Errors
+///
+/// Returns an error when the job cannot be created.
+pub(crate) fn kill_on_close() -> Result<win32job::Job, Error> {
+    let mut limits = win32job::ExtendedLimitInfo::new();
+    limits.limit_kill_on_job_close();
+    win32job::Job::create_with_limit_info(&limits).map_err(Error::Create)
+}
+
 /// Attach a process to a kill-on-close job so dropping the job terminates remaining descendants.
 ///
 /// Assignment contains descendants created afterward. `portable-pty` exposes the process only
@@ -16,9 +27,7 @@ pub(crate) enum Error {
 ///
 /// Returns an error when the job cannot be created or the process cannot be assigned to it.
 pub(crate) fn attach_kill_on_close(process: isize) -> Result<win32job::Job, Error> {
-    let mut limits = win32job::ExtendedLimitInfo::new();
-    limits.limit_kill_on_job_close();
-    let job = win32job::Job::create_with_limit_info(&limits).map_err(Error::Create)?;
+    let job = kill_on_close()?;
     job.assign_process(process).map_err(Error::Assign)?;
     Ok(job)
 }
@@ -36,11 +45,12 @@ pub(crate) mod tests {
 
     use color_eyre::eyre;
 
-    /// The parent, which starts the descendant once the gate exists.
+    /// The parent, which starts the descendant once the gate exists, or at once without a gate.
     pub(crate) const PARENT_HELPER: &str = "windows_job::tests::job_tree_parent_helper";
     const DESCENDANT_HELPER: &str = "windows_job::tests::job_tree_descendant_helper";
     /// The file whose existence lets the parent start the descendant, once the job holds the
     /// parent.
+    /// Without it, the parent starts the descendant at once.
     pub(crate) const GATE_ENV: &str = "MICROMUX_WINDOWS_JOB_TEST_GATE";
     /// The file the descendant holds without sharing it.
     pub(crate) const HELD_FILE_ENV: &str = "MICROMUX_WINDOWS_JOB_TEST_HELD_FILE";
@@ -74,13 +84,14 @@ pub(crate) mod tests {
     #[test]
     #[ignore = "spawned by dropping_job_terminates_an_attached_process_tree"]
     fn job_tree_parent_helper() -> eyre::Result<()> {
-        let gate = required_path(GATE_ENV)?;
         let deadline = Instant::now() + HELPER_TIMEOUT;
-        while !gate.exists() {
-            if Instant::now() >= deadline {
-                eyre::bail!("timed out waiting for the job-assignment gate");
+        if let Some(gate) = std::env::var_os(GATE_ENV).map(PathBuf::from) {
+            while !gate.exists() {
+                if Instant::now() >= deadline {
+                    eyre::bail!("timed out waiting for the job-assignment gate");
+                }
+                std::thread::sleep(Duration::from_millis(10));
             }
-            std::thread::sleep(Duration::from_millis(10));
         }
 
         let mut descendant = helper_command(DESCENDANT_HELPER)?
