@@ -100,7 +100,7 @@ A better liveness check, or an acknowledged handoff, still leaves a moment in wh
 ## References
 
 - `crates/micromux/src/containment/lifecycle.rs`: the records, `PendingStart::offer_cleanup`, `Lifecycle::request_stop`, `Lifecycle::end_requests`, `ShimEnd::next_request`
-- `crates/micromux/src/containment/shim/mod.rs`: `run`, `start`, `lock_owned_cleanup`, `finish_owned`, `wait_for_the_end_of_requests`, `Placement`, `clean_up`, `stop_group`
+- `crates/micromux/src/containment/shim/mod.rs`: `run`, `start`, `lock_owned_cleanup`, `finish_owned`, `wait_for_the_end_of_requests`, `clean_up`, `stop_group`; `crates/micromux/src/containment/shim/workload/mod.rs`: `Placement`
 - `crates/micromux/src/scheduler/pty/run/mod.rs`: the offer, `OwnedCleanup`, `Probe`
 - `crates/micromux/src/health_check/mod.rs`: `run_loop`'s check before a probe
 - `crates/micromux/src/cleanup/mod.rs`: `LogMirror`; `crates/micromux/src/cleanup/unix.rs`: `try_lock`, `record_deadline`

@@ -1,4 +1,4 @@
-use color_eyre::eyre::{self, OptionExt as _};
+use color_eyre::eyre;
 use similar_asserts::assert_eq;
 
 use super::super::*;
@@ -382,17 +382,10 @@ fn group_stop_in_a_group_the_shim_leads() -> eyre::Result<()> {
             "trap '' TERM; echo $$ > command.pid; while :; do sleep 0.05; done",
         ])
         .current_dir(directory.path());
-    let child = spawn(&mut command, Placement::OwnGroup)?;
+    let workload = Workload::spawn(&mut command, Placement::OwnGroup)?;
     pid_in(&directory.path().join("command.pid"))?;
 
-    let mut ended = None;
-    stop_group(
-        child,
-        Signal::SIGTERM,
-        Duration::from_millis(200),
-        None,
-        &mut ended,
-    );
+    let ended = stop_group(workload, Signal::SIGTERM, Duration::from_millis(200), None);
 
     assert!(
         matches!(ended, Some(Ended::Signaled(signal)) if signal == Signal::SIGKILL as i32),
@@ -431,11 +424,11 @@ fn stop_a_worker_re_parented_away() -> eyre::Result<()> {
             "},
         ])
         .current_dir(directory.path());
-    let child = spawn(&mut command, Placement::OwnGroup)?;
+    let mut workload = Workload::spawn(&mut command, Placement::OwnGroup)?;
     let worker = pid_in(&directory.path().join("worker.pid"))?;
-    let mut ended = None;
-    while ended.is_none() {
-        reap(child.pid, &mut ended);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !workload.has_exited() {
+        eyre::ensure!(Instant::now() < deadline, "the command never exited");
         std::thread::sleep(Duration::from_millis(10));
     }
     // Linux tells the worker's parent; elsewhere the check is left out.
@@ -446,13 +439,7 @@ fn stop_a_worker_re_parented_away() -> eyre::Result<()> {
             fields.split_whitespace().nth(1)?.parse::<i32>().ok()
         });
 
-    clean_up(
-        Signal::SIGTERM,
-        Duration::from_secs(5),
-        None,
-        child,
-        &mut ended,
-    );
+    clean_up(Signal::SIGTERM, Duration::from_secs(5), None, workload);
     let worker_gone = gone(worker);
     if !worker_gone {
         let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(worker), Signal::SIGKILL);
@@ -482,20 +469,385 @@ fn kill_group_members_after_an_unreaped_exit() -> eyre::Result<()> {
     if std::env::var_os(IN_OWN_PROCESS).is_none() {
         return Ok(());
     }
-    let child = spawn(&mut std::process::Command::new("true"), Placement::OwnGroup)?;
-    let pid = child.pid.ok_or_eyre("the command has no pid")?;
-    let pid = u32::try_from(pid.as_raw_nonzero().get())?;
+    let mut workload =
+        Workload::spawn(&mut std::process::Command::new("true"), Placement::OwnGroup)?;
     // The command's exit is seen without a reap, so it is a zombie the group's scan leaves out.
     let deadline = Instant::now() + Duration::from_secs(10);
-    while !crate::child_process::has_exited(pid)? {
+    while !workload.has_exited() {
         eyre::ensure!(Instant::now() < deadline, "the command never exited");
         std::thread::sleep(Duration::from_millis(10));
     }
 
-    let mut ended = None;
-    kill_group_members(child, &mut ended);
+    let ended = kill_group_members(workload);
 
     // The command was reaped, which recorded how it ended.
     assert!(matches!(ended, Some(Ended::Exited(0))), "{ended:?}");
+    Ok(())
+}
+
+/// Whether `pid` names no child of this process any more, which its reap leaves behind.
+fn reaped(pid: u32) -> bool {
+    crate::child_process::has_exited(pid)
+        .is_err_and(|err| err.raw_os_error() == Some(nix::libc::ECHILD))
+}
+
+/// Waits up to ten seconds until the child `pid` exited, which leaves it unreaped.
+fn exited(pid: u32) -> eyre::Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !crate::child_process::has_exited(pid)? {
+        eyre::ensure!(Instant::now() < deadline, "{pid} never exited");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Ok(())
+}
+
+/// The shim's waits for its other children reap them on Linux, where they include the orphans it
+/// adopted, and never reap the command, which stays waitable for the kills of its group.
+#[test]
+fn the_shims_waits_leave_the_command_waitable() -> eyre::Result<()> {
+    let status = in_own_process("reap_the_children_beside_a_command")?;
+
+    assert!(status.success(), "a wait reaped the wrong child: {status}");
+    Ok(())
+}
+
+/// Reaps the shim's other children beside a command that runs, and once it exited.
+///
+/// It runs only in the process of [`the_shims_waits_leave_the_command_waitable`].
+#[test]
+fn reap_the_children_beside_a_command() -> eyre::Result<()> {
+    if std::env::var_os(IN_OWN_PROCESS).is_none() {
+        return Ok(());
+    }
+    let directory = tempfile::tempdir()?;
+    let mut command = std::process::Command::new("sh");
+    command
+        .args(["-c", "echo $$ > command.pid; exec sleep 60"])
+        .current_dir(directory.path());
+    let workload = Workload::spawn(&mut command, Placement::OwnGroup)?;
+    let command_pid = u32::try_from(pid_in(&directory.path().join("command.pid"))?)?;
+    // Another child of this process, which stands for an orphan the shim adopted.
+    let other = std::process::Command::new("true").spawn()?.id();
+    exited(other)?;
+
+    // While the command runs
+    workload.reap_others();
+    let other_reaped = reaped(other);
+
+    // Once the command exited
+    workload.signal(Signal::SIGKILL);
+    exited(command_pid)?;
+    workload.reap_others();
+    let command_waitable = crate::child_process::has_exited(command_pid);
+    let ended = workload.finish();
+    reap_children();
+
+    // Linux reaps the other child; macOS adopts no orphan, so the wait leaves its children alone.
+    assert_eq!(other_reaped, cfg!(target_os = "linux"));
+    // The command stayed waitable until its finish, which reaped it.
+    assert!(
+        matches!(command_waitable, Ok(true)),
+        "a wait reaped the command: {command_waitable:?}"
+    );
+    assert!(
+        matches!(ended, Some(Ended::Signaled(signal)) if signal == Signal::SIGKILL as i32),
+        "{ended:?}"
+    );
+    assert!(reaped(command_pid), "the finish left the command unreaped");
+    Ok(())
+}
+
+/// A command that exits on `SIGTERM`, with a member of its process group that ignores the signal
+/// and writes `reaped` once the command is reaped: `kill -0` finds an unreaped command, a zombie
+/// included.
+const WATCHED_COMMAND: &str = indoc::indoc! {r#"
+    sh -c 'trap "" TERM; echo $$ > member.pid; while kill -0 "$1" 2>/dev/null; do sleep 0.01; done; echo reaped > reaped' member "$$" &
+    while [ ! -s member.pid ]; do sleep 0.01; done
+    exec sleep 60
+"#};
+
+/// A stop reaps a command that exits on the stop signal only once it no longer scans or signals
+/// the command's process group, with a process table and without one: until then the unreaped
+/// command keeps the group's number from naming another group.
+#[test]
+fn a_stop_reaps_the_command_after_the_last_use_of_its_group() -> eyre::Result<()> {
+    let status = in_own_process("stop_a_group_whose_command_exits_first")?;
+
+    assert!(
+        status.success(),
+        "a stop reaped the command too early: {status}"
+    );
+    Ok(())
+}
+
+/// Stops [`WATCHED_COMMAND`] through the sweep that reads the process table and through the one
+/// without it.
+///
+/// It runs only in the process of [`a_stop_reaps_the_command_after_the_last_use_of_its_group`].
+#[test]
+fn stop_a_group_whose_command_exits_first() -> eyre::Result<()> {
+    if std::env::var_os(IN_OWN_PROCESS).is_none() {
+        return Ok(());
+    }
+    let grace = Duration::from_millis(500);
+    stop_watched_command("with a process table", |workload| {
+        clean_up(Signal::SIGTERM, grace, None, workload)
+    })?;
+    stop_watched_command("without a process table", |workload| {
+        stop_group(workload, Signal::SIGTERM, grace, None)
+    })
+}
+
+/// Starts [`WATCHED_COMMAND`] in a process group of its own, stops it with `stop`, and checks that
+/// the command was reaped only once its group's member was gone.
+fn stop_watched_command(
+    sweep: &str,
+    stop: impl FnOnce(Workload) -> Option<Ended>,
+) -> eyre::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let mut command = std::process::Command::new("sh");
+    command
+        .args(["-c", WATCHED_COMMAND])
+        .current_dir(directory.path());
+    let workload = Workload::spawn(&mut command, Placement::OwnGroup)?;
+    let member = pid_in(&directory.path().join("member.pid"))?;
+
+    let ended = stop(workload);
+    let member_gone = gone(member);
+    if !member_gone {
+        let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(member), Signal::SIGKILL);
+    }
+
+    // The member saw the command unreaped until the stop killed the member itself.
+    assert!(
+        !directory.path().join("reaped").exists(),
+        "{sweep}: the command was reaped while a member of its group lived"
+    );
+    assert!(member_gone, "{sweep}: the member outlived the stop");
+    assert!(
+        matches!(ended, Some(Ended::Signaled(signal)) if signal == Signal::SIGTERM as i32),
+        "{sweep}: {ended:?}"
+    );
+    Ok(())
+}
+
+/// Without a process table, a stop gives the members of a command's own process group the whole
+/// grace period, though the command exits at once: the shim cannot tell whether a member is left
+/// while it keeps the command unreaped for the group's kill.
+#[test]
+fn a_stop_without_a_process_table_leaves_the_group_its_grace_period() -> eyre::Result<()> {
+    let status = in_own_process("stop_a_group_whose_member_stops_slowly")?;
+
+    assert!(
+        status.success(),
+        "the stop cut the member's grace period short: {status}"
+    );
+    Ok(())
+}
+
+/// Stops a command that exits on the stop signal at once, with a member of its group that takes a
+/// moment to stop, without a process table.
+///
+/// It runs only in the process of
+/// [`a_stop_without_a_process_table_leaves_the_group_its_grace_period`].
+#[test]
+fn stop_a_group_whose_member_stops_slowly() -> eyre::Result<()> {
+    if std::env::var_os(IN_OWN_PROCESS).is_none() {
+        return Ok(());
+    }
+    let directory = tempfile::tempdir()?;
+    let mut command = std::process::Command::new("sh");
+    command
+        .args([
+            "-c",
+            indoc::indoc! {r#"
+                sh -c 'trap "sleep 0.2; echo done > done; exit" TERM; echo $$ > member.pid; while :; do sleep 0.01; done' &
+                while [ ! -s member.pid ]; do sleep 0.01; done
+                exec sleep 60
+            "#},
+        ])
+        .current_dir(directory.path());
+    let workload = Workload::spawn(&mut command, Placement::OwnGroup)?;
+    let member = pid_in(&directory.path().join("member.pid"))?;
+
+    let ended = stop_group(workload, Signal::SIGTERM, Duration::from_secs(1), None);
+    let member_gone = gone(member);
+
+    assert!(
+        directory.path().join("done").exists(),
+        "the member was killed before it stopped"
+    );
+    assert!(member_gone, "the member outlived the stop");
+    assert!(
+        matches!(ended, Some(Ended::Signaled(signal)) if signal == Signal::SIGTERM as i32),
+        "{ended:?}"
+    );
+    Ok(())
+}
+
+/// A command that exits on its own stays unreaped through the watch, until the kill of what it
+/// left in its group ended, which leaves alone the session the command made for itself.
+#[test]
+fn a_natural_exit_reaps_the_command_after_its_group() -> eyre::Result<()> {
+    let status = in_own_process("watch_a_command_exit_on_its_own")?;
+
+    assert!(
+        status.success(),
+        "the command was reaped before its group: {status}"
+    );
+    Ok(())
+}
+
+/// Watches a command in the group this process leads, as a shim without an offer runs it, until
+/// it exits on its own, and kills what it left in the group.
+///
+/// The command leaves a member in the group, then moves to a session of its own, which makes it
+/// the leader of a group that its pid numbers, and leaves a daemon there.
+///
+/// It runs only in the process of [`a_natural_exit_reaps_the_command_after_its_group`].
+#[test]
+fn watch_a_command_exit_on_its_own() -> eyre::Result<()> {
+    if std::env::var_os(IN_OWN_PROCESS).is_none() {
+        return Ok(());
+    }
+    rustix::process::setpgid(None, None)?;
+    let directory = tempfile::tempdir()?;
+    let mut command = std::process::Command::new("perl");
+    command
+        .args([
+            "-e",
+            indoc::indoc! {r#"
+                use POSIX;
+                sub sleeper {
+                    my $pid = fork() // die "$!";
+                    exec "sleep", "60" if $pid == 0;
+                    open(my $f, ">", $_[0]) or die "$!"; print $f $pid; close $f;
+                }
+                sleeper("member.pid");
+                POSIX::setsid() or die "$!";
+                sleeper("daemon.pid");
+                open(my $f, ">", "command.pid") or die "$!"; print $f $$; close $f;
+                exit 3;
+            "#},
+        ])
+        .current_dir(directory.path());
+    let mut workload = Workload::spawn(&mut command, Placement::SharedGroup)?;
+    let command_pid = u32::try_from(pid_in(&directory.path().join("command.pid"))?)?;
+    let member = pid_in(&directory.path().join("member.pid"))?;
+    let daemon = pid_in(&directory.path().join("daemon.pid"))?;
+    // This process's parent stands for the supervisor, which stays alive.
+    let parent = rustix::process::getppid().ok_or_else(|| eyre::eyre!("no parent"))?;
+    let args = ShimArgs {
+        supervisor: parent.as_raw_nonzero().get().cast_unsigned(),
+        stop_signal: Signal::SIGTERM,
+        grace: Duration::from_secs(1),
+        program: OsString::from("perl"),
+        args: Vec::new(),
+        cleanup: None,
+        carriers: Vec::new(),
+        fence: None,
+        lifecycle_fd: None,
+    };
+    let mut supervisor = Supervisor::Legacy {
+        stop_signalled: None,
+    };
+    let (_sender, signals) = mpsc::channel();
+
+    let watched = watch(&args, &mut supervisor, &mut workload, &signals);
+    let unreaped = crate::child_process::has_exited(command_pid);
+    let ended = kill_group_members(workload);
+    let member_gone = gone(member);
+    // A kill of the daemon would land within moments, and a zombie counts as gone.
+    let daemon = u32::try_from(daemon)?;
+    let daemon_alive = (0..20).all(|_| {
+        std::thread::sleep(Duration::from_millis(10));
+        crate::process_tree::stamp(daemon).is_some()
+    });
+    let daemon = daemon.cast_signed();
+    let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(daemon), Signal::SIGKILL);
+
+    assert!(matches!(watched, Watch::Exited), "the watch saw a stop");
+    assert!(
+        matches!(unreaped, Ok(true)),
+        "the watch reaped the command: {unreaped:?}"
+    );
+    assert!(member_gone, "the group's member outlived the command");
+    assert!(
+        daemon_alive,
+        "the kill reached the session the command made for itself"
+    );
+    assert!(matches!(ended, Some(Ended::Exited(3))), "{ended:?}");
+    assert!(reaped(command_pid), "the command was left unreaped");
+    Ok(())
+}
+
+/// A stop leaves alone a process that only the process group a descendant was seen in reaches: a
+/// group that emptied may have its number taken by an unrelated group.
+#[test]
+fn a_stop_spares_the_group_a_descendant_was_seen_in() -> eyre::Result<()> {
+    let status = in_own_process("stop_beside_a_process_in_a_descendants_group")?;
+
+    assert!(
+        status.success(),
+        "the stop swept a descendant's group: {status}"
+    );
+    Ok(())
+}
+
+/// Stops a command whose descendant leads a process group of its own, which a process outside
+/// this process's tree joined.
+///
+/// It runs only in the process of [`a_stop_spares_the_group_a_descendant_was_seen_in`].
+#[test]
+fn stop_beside_a_process_in_a_descendants_group() -> eyre::Result<()> {
+    if std::env::var_os(IN_OWN_PROCESS).is_none() {
+        return Ok(());
+    }
+    let directory = tempfile::tempdir()?;
+    // The descendant leads a group of its own in this session, and outlives the stop signal.
+    let mut command = std::process::Command::new("sh");
+    command
+        .args([
+            "-c",
+            indoc::indoc! {r#"
+                perl -e '$SIG{TERM} = "IGNORE"; setpgrp(0, 0) or die "$!"; open(my $f, ">", "descendant.pid"); print $f $$; close $f; sleep 60' &
+                wait
+            "#},
+        ])
+        .current_dir(directory.path());
+    let workload = Workload::spawn(&mut command, Placement::OwnGroup)?;
+    let descendant = pid_in(&directory.path().join("descendant.pid"))?;
+    // The outsider joins the descendant's group, and its parent exits at once, which re-parents
+    // it away from this process's tree.
+    let mut parent = std::process::Command::new("sh")
+        .args([
+            "-c",
+            r#"perl -e 'setpgrp(0, $ARGV[0]) or die "$!"; open(my $f, ">", "outsider.pid"); print $f $$; close $f; sleep 60' "$1" &"#,
+            "sh",
+            &descendant.to_string(),
+        ])
+        .current_dir(directory.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    parent.wait()?;
+    let outsider = pid_in(&directory.path().join("outsider.pid"))?;
+
+    let ended = clean_up(Signal::SIGTERM, Duration::from_millis(200), None, workload);
+    // A zombie counts as gone.
+    let outsider_alive = crate::process_tree::stamp(u32::try_from(outsider)?).is_some();
+    for pid in [outsider, descendant] {
+        let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), Signal::SIGKILL);
+    }
+
+    assert!(
+        outsider_alive,
+        "the stop killed a process that only the descendant's group reached"
+    );
+    assert!(
+        matches!(ended, Some(Ended::Signaled(signal)) if signal == Signal::SIGTERM as i32),
+        "{ended:?}"
+    );
     Ok(())
 }

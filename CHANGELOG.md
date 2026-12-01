@@ -4,6 +4,9 @@
 
 - **On Windows, a process that a health probe or a `cleanup` starts in its first moments is now
   ended with it.** The probe or cleanup runs only once its job holds it.
+- **Stopping a contained service no longer risks killing an unrelated process group that took
+  over the number of one of the service's groups.** Where micromux cannot read the process table,
+  a service with a `cleanup` now takes its whole `stop_grace_period` to stop.
 - **A service without a `cleanup`, or a health probe, that exits on its own no longer leaves
   processes running in its process group.** A daemon it moved into a session of its own, such as
   with `setsid`, keeps running.

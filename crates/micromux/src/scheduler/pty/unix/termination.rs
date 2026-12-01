@@ -4,7 +4,6 @@
 //! Everything here blocks, on the process table and on the grace periods, so it runs on the
 //! thread that owns the leader, see [`super::owner`].
 
-use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use nix::errno::Errno;
@@ -117,10 +116,10 @@ impl ProcessTarget {
     /// names the leader.
     ///
     /// Converges with [`reap_retained`] on the same final operation: expand the retained stamps
-    /// and recorded groups, then SIGKILL the expanded set.
+    /// and the leader's group, then SIGKILL the expanded set.
     /// The expansion is what recovers workers forked since the snapshot whose forker has already
     /// died: the fresh walk from the still-live leader cannot see them, because they reparented
-    /// away; only their recorded group still names them.
+    /// away; only the leader's group still names them, when they are in it.
     ///
     /// Consumes the retained set, and records the stamps it signalled, so [`verify_reaped`] can
     /// retry failed deliveries and report leaks.
@@ -140,21 +139,16 @@ impl ProcessTarget {
         }
         self.signal_leader(Signal::SIGKILL);
         let retained = std::mem::take(&mut self.retained);
-        let mut groups: HashSet<u32> = retained
-            .iter()
-            .filter_map(|descendant| descendant.process_group)
-            .collect();
-        // The leader's group joins unconditionally, closing the narrow window where a
-        // member forked between the walk above and the killpg's delivery.
-        groups.extend(leader_group);
         let stamps: Vec<ProcessStamp> =
             retained.iter().map(|descendant| descendant.stamp).collect();
+        // The leader's group is scanned unconditionally, closing the narrow window where a
+        // member forked between the walk above and the killpg's delivery.
         // Members of the leader's own group need no individual delivery — the killpg
         // above already reached them and SIGKILL cannot be blocked — but re-signaling
         // them by stamp is harmless, so the expanded set is killed uniformly.
-        for survivor in crate::process_tree::expand_survivors(&stamps, &groups) {
-            let _ = crate::process_tree::send_signal(survivor.stamp, Signal::SIGKILL);
-            self.unverified.push(survivor.stamp);
+        for survivor in crate::process_tree::expand_survivors(&stamps, leader_group) {
+            let _ = crate::process_tree::send_signal(survivor, Signal::SIGKILL);
+            self.unverified.push(survivor);
         }
     }
 
@@ -310,15 +304,6 @@ fn retain_alive(survivors: &mut Vec<ProcessStamp>) {
     survivors.retain(|&stamp| crate::process_tree::is_alive(stamp));
 }
 
-/// Expands surviving stamps to descendants forked since the snapshot, see
-/// [`crate::process_tree::expand_survivors`].
-fn expand_survivors(survivors: &[ProcessStamp], groups: &HashSet<u32>) -> Vec<ProcessStamp> {
-    crate::process_tree::expand_survivors(survivors, groups)
-        .into_iter()
-        .map(|survivor| survivor.stamp)
-        .collect()
-}
-
 /// Delivers `signal` to each stamp.
 fn signal_stamps(survivors: &[ProcessStamp], signal: Signal) {
     for &stamp in survivors {
@@ -340,10 +325,12 @@ fn signal_stamps(survivors: &[ProcessStamp], signal: Signal) {
 /// already exited are noticed immediately, so the common case — the whole group died
 /// with the graceful signal — adds no delay beyond one expansion scan.
 ///
-/// `leader_group` joins the recorded groups even when the retained set is empty: a
-/// single-process leader whose stop-signal handler forks an in-group helper and exits
-/// leaves nothing in the snapshot, and only group membership can still find the
-/// helper. The scan this costs on every requested termination is milliseconds.
+/// `leader_group` is scanned even when the retained set is empty: a single-process leader whose
+/// stop-signal handler forks an in-group helper and exits leaves nothing in the snapshot, and
+/// only group membership can still find the helper.
+/// The scan this costs on every requested termination is milliseconds.
+/// It is the only group scanned: a group that a retained descendant was seen in may have emptied
+/// since, and its number may name an unrelated group by now.
 ///
 /// Expansion discoveries share the original deadline rather than being killed on
 /// sight: some received the graceful signal (forked between the snapshot and the
@@ -359,12 +346,7 @@ pub(super) fn reap_retained(
     leader_group: Option<u32>,
     kill_at: Option<Instant>,
 ) -> Vec<ProcessStamp> {
-    let mut groups: HashSet<u32> = retained
-        .iter()
-        .filter_map(|descendant| descendant.process_group)
-        .collect();
-    groups.extend(leader_group);
-    if retained.is_empty() && groups.is_empty() {
+    if retained.is_empty() && leader_group.is_none() {
         return Vec::new();
     }
     let mut survivors: Vec<ProcessStamp> = retained
@@ -379,7 +361,7 @@ pub(super) fn reap_retained(
         loop {
             retain_alive(&mut survivors);
             if survivors.is_empty() {
-                survivors = expand_survivors(&survivors, &groups);
+                survivors = crate::process_tree::expand_survivors(&survivors, leader_group);
                 if survivors.is_empty() {
                     return Vec::new();
                 }
@@ -393,12 +375,12 @@ pub(super) fn reap_retained(
     } else {
         retain_alive(&mut survivors);
     }
-    // The snapshot aged while the grace elapsed: an escapee may have forked workers
-    // the stamps do not name. One final expansion recovers them — live descendants of
-    // the surviving roots, plus members of the recorded process groups even when the
-    // forker itself is already gone. Forks racing this scan remain the documented
-    // best-effort residual.
-    survivors = expand_survivors(&survivors, &groups);
+    // The snapshot aged while the grace elapsed: an escapee may have forked workers the stamps do
+    // not name.
+    // One final expansion recovers them: live descendants of the surviving roots, plus members
+    // of the leader's process group even when the forker itself is already gone.
+    // Forks racing this scan remain the documented best-effort residual.
+    survivors = crate::process_tree::expand_survivors(&survivors, leader_group);
     if survivors.is_empty() {
         return Vec::new();
     }

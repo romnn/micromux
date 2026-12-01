@@ -388,6 +388,44 @@ fn an_owner_whose_task_is_gone_sweeps_and_reaps_its_child() -> eyre::Result<()> 
     Ok(())
 }
 
+/// The sweep leaves alone the process group that a retained descendant was seen in: once the
+/// group emptied, its number may name an unrelated group, whose members are no one's to kill.
+#[test]
+fn the_sweep_spares_the_group_a_descendant_was_seen_in() -> eyre::Result<()> {
+    use std::os::unix::process::CommandExt as _;
+
+    // A descendant seen alive, which exited since.
+    let mut descendant = std::process::Command::new("sleep").arg("60").spawn()?;
+    let seen = crate::process_tree::stamp(descendant.id())
+        .ok_or_eyre("expected a stamp for the live descendant")?;
+    descendant.kill()?;
+    descendant.wait()?;
+    // A stranger that leads the group whose number the descendant's record names, as one would
+    // whose group took the number over.
+    let mut stranger = std::process::Command::new("sleep")
+        .arg("60")
+        .process_group(0)
+        .spawn()?;
+
+    let killed = reap_retained(
+        &"svc".to_string(),
+        RunId::new(17),
+        vec![crate::process_tree::Descendant {
+            stamp: seen,
+            process_group: Some(stranger.id()),
+        }],
+        None,
+        None,
+    );
+    let stranger_alive = stranger.try_wait()?.is_none();
+    let _ = stranger.kill();
+    let _ = stranger.wait();
+
+    assert_eq!(killed, Vec::new());
+    assert!(stranger_alive, "the sweep killed the stranger");
+    Ok(())
+}
+
 /// A descendant that outlived the service must be force-killed by the cleanup
 /// task rather than leaking silently — and so must the worker it forked after
 /// the retained snapshot, which only the pre-kill expansion can discover.

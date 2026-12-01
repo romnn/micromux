@@ -11,12 +11,12 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use nix::sys::signal::Signal;
-use rustix::process::{Pid, WaitOptions, WaitStatus};
+use rustix::process::Pid;
 
 use super::lifecycle::{self, Request, ShimEnd};
 use super::{CLEANUP_VARIABLE_PREFIX, COMMAND_VARIABLE_PREFIX};
 use crate::cleanup::{CLEANUP_STOP_GRACE, EXIT_TIMED_OUT, Ending};
-use crate::process_tree::{self, Descendant};
+use crate::process_tree::{self, ProcessStamp};
 
 /// Writes a diagnostic line to the shim's stderr, the service's terminal, as `eprintln!` does.
 ///
@@ -31,6 +31,9 @@ macro_rules! diagnose {
 
 #[cfg(test)]
 mod tests;
+mod workload;
+
+use workload::{Placement, Workload, become_subreaper, reap_children};
 
 /// How often the shim checks whether the supervisor still lives.
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -365,23 +368,20 @@ fn run(args: &ShimArgs, lifecycle: Option<ShimEnd>) -> i32 {
         },
     };
     let Started {
-        child,
+        mut workload,
         fence: _fence,
         lock,
     } = match start(args, &mut supervisor, sender) {
         Ok(started) => started,
         Err(status) => return status,
     };
-    let mut ended = None;
-    let watch = watch(args, &mut supervisor, child, &signals, &mut ended);
+    let watch = watch(args, &mut supervisor, &mut workload, &signals);
     // A natural exit and a stop reach the same cleanup.
     if let Supervisor::Offered(offer) = &mut supervisor {
-        return finish_owned(args, offer, lock.as_ref(), child, &mut ended);
+        return finish_owned(args, offer, lock.as_ref(), workload);
     }
-    match watch {
-        Watch::Stop { supervisor_gone } => {
-            stop(args, &supervisor, supervisor_gone, child, &mut ended);
-        }
+    let ended = match watch {
+        Watch::Stop { supervisor_gone } => stop(args, &supervisor, supervisor_gone, workload),
         // The command exited after the stop signal of a supervisor from before the channel,
         // which kills what is left itself once the stop's grace period is over.
         Watch::Exited
@@ -390,20 +390,22 @@ fn run(args: &ShimArgs, lifecycle: Option<ShimEnd>) -> i32 {
                 Supervisor::Legacy {
                     stop_signalled: Some(_)
                 }
-            ) => {}
-        Watch::Exited => kill_group_members(child, &mut ended),
-    }
+            ) =>
+        {
+            workload.finish()
+        }
+        Watch::Exited => kill_group_members(workload),
+    };
     status(ended)
 }
 
-/// Forwards the signals other processes send to the shim, reaps, and returns once the command
-/// exited on its own or the stop is due.
+/// Forwards the signals other processes send to the shim, reaps the orphans it adopted, and
+/// returns once the command exited on its own, which leaves it unreaped, or the stop is due.
 fn watch(
     args: &ShimArgs,
     supervisor: &mut Supervisor,
-    child: Workload,
+    workload: &mut Workload,
     signals: &mpsc::Receiver<Received>,
-    ended: &mut Option<Ended>,
 ) -> Watch {
     // Only a terminal hangs up; healthchecks run without one.
     let terminal = std::io::stdin().is_terminal();
@@ -427,20 +429,15 @@ fn watch(
                     && sender.is_some_and(|sender| sender != 0 && Some(sender) != own_pid)
                     && !sender.is_some_and(in_own_group)
                     && signal != Signal::SIGCHLD
-                    && ended.is_none()
-                    && let Some(pid) = child.pid
                 {
-                    let _ = nix::sys::signal::kill(
-                        nix::unistd::Pid::from_raw(pid.as_raw_nonzero().get()),
-                        signal,
-                    );
+                    workload.signal(signal);
                 }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             // The signal watcher ended; keep polling at the same pace.
             Err(mpsc::RecvTimeoutError::Disconnected) => std::thread::sleep(POLL_INTERVAL),
         }
-        let _ = reap(child.pid, ended);
+        workload.reap_others();
 
         // The stop request, the supervisor's death and the hangup are all checked here, so
         // whichever comes first enters the one stop.
@@ -456,109 +453,15 @@ fn watch(
         if stop_requested || supervisor_gone || hung_up() {
             return Watch::Stop { supervisor_gone };
         }
-        if ended.is_some() {
+        if workload.has_exited() {
             return Watch::Exited;
         }
     }
 }
 
-/// A command the shim started, and the process group that its stop reaches.
-#[derive(Debug, Clone, Copy)]
-struct Workload {
-    pid: Option<Pid>,
-    /// The command's process group, which the stop sweeps along with the shim's descendants: one
-    /// of its own, or the shim's when the shim leads it; `None` when the command shares a group
-    /// that the shim does not lead.
-    group: Option<u32>,
-}
-
-/// Where a command the shim starts runs.
-#[derive(Debug, Clone, Copy)]
-enum Placement {
-    /// In the shim's process group, which a supervisor from before the shim owned the cleanup
-    /// signals, or kills as a whole.
-    SharedGroup,
-    /// In a process group of its own, so no stop of the command signals the shim, which owns the
-    /// cleanup that follows.
-    /// On the shim's terminal it is the foreground group, which the terminal's signals reach.
-    OwnGroup,
-    /// In a session of its own, and so in a group of its own, without a controlling terminal, as
-    /// the cleanup that the shim owns runs: the service's terminal cannot stop it.
-    OwnSession,
-}
-
-/// Spawns `command` where `placement` says.
-fn spawn(command: &mut std::process::Command, placement: Placement) -> std::io::Result<Workload> {
-    match placement {
-        Placement::SharedGroup => {}
-        Placement::OwnGroup => lead_own_group(command),
-        Placement::OwnSession => lead_own_session(command),
-    }
-    let child = command.spawn()?;
-    let group = match placement {
-        Placement::OwnGroup | Placement::OwnSession => Some(child.id()),
-        // The shim's group is the command's only when the shim leads it, as the session leader
-        // of a PTY or a probe in a group of its own does; otherwise it is the caller's.
-        Placement::SharedGroup => (rustix::process::getpgrp() == rustix::process::getpid())
-            .then(|| u32::try_from(rustix::process::getpgrp().as_raw_nonzero().get()).ok())
-            .flatten(),
-    };
-    Ok(Workload {
-        pid: i32::try_from(child.id()).ok().and_then(Pid::from_raw),
-        group,
-    })
-}
-
-/// Has `command` lead a process group of its own, and on the shim's terminal makes that group
-/// the foreground group, so the terminal's signals, such as an interrupt typed into it, reach the
-/// command as they do in a group it shares with the shim.
-fn lead_own_group(command: &mut std::process::Command) {
-    use nix::sys::signal::{SigSet, SigmaskHow, sigprocmask};
-
-    let hook = || -> std::io::Result<()> {
-        rustix::process::setpgid(None, None)?;
-        if rustix::termios::isatty(rustix::stdio::stdin()) {
-            // A background group that takes the terminal gets `SIGTTOU`, which would stop the
-            // command before its exec.
-            let mut ttou = SigSet::empty();
-            ttou.add(Signal::SIGTTOU);
-            let mut previous = SigSet::empty();
-            sigprocmask(SigmaskHow::SIG_BLOCK, Some(&ttou), Some(&mut previous))?;
-            let foreground =
-                rustix::termios::tcsetpgrp(rustix::stdio::stdin(), rustix::process::getpid());
-            sigprocmask(SigmaskHow::SIG_SETMASK, Some(&previous), None)?;
-            foreground?;
-        }
-        Ok(())
-    };
-    #[expect(
-        unsafe_code,
-        reason = "the hook makes only async-signal-safe calls and allocates nothing, as code \
-                  between fork and exec must while the shim's signal thread runs"
-    )]
-    unsafe {
-        std::os::unix::process::CommandExt::pre_exec(command, hook);
-    }
-}
-
-/// Has `command` lead a session of its own, which leaves it without a controlling terminal.
-fn lead_own_session(command: &mut std::process::Command) {
-    #[expect(
-        unsafe_code,
-        reason = "the hook makes one async-signal-safe call and allocates nothing, as code between \
-                  fork and exec must while the shim's signal thread runs"
-    )]
-    unsafe {
-        std::os::unix::process::CommandExt::pre_exec(command, || {
-            rustix::process::setsid()?;
-            Ok(())
-        });
-    }
-}
-
 /// What [`start`] leaves running.
 struct Started {
-    child: Workload,
+    workload: Workload,
     /// The locked fence, which the shim holds for as long as it runs.
     fence: Option<File>,
     /// The cleanup's lock, which a shim that owns the cleanup holds from before the command's
@@ -625,8 +528,8 @@ fn start(
         Supervisor::Offered(_) => Placement::OwnGroup,
         Supervisor::Channel(_) | Supervisor::Legacy { .. } => Placement::SharedGroup,
     };
-    let child = match spawn(&mut command, placement) {
-        Ok(child) => child,
+    let workload = match Workload::spawn(&mut command, placement) {
+        Ok(workload) => workload,
         Err(err) => {
             diagnose!(
                 "micromux: cannot run `{}`: {err}",
@@ -641,7 +544,11 @@ fn start(
         Supervisor::Offered(Offer { lifecycle, .. }) => lifecycle.report_started_owning_cleanup(),
         Supervisor::Legacy { .. } => {}
     }
-    Ok(Started { child, fence, lock })
+    Ok(Started {
+        workload,
+        fence,
+        lock,
+    })
 }
 
 /// Takes the lock of the cleanup that the shim owns, before the command's start, waiting while
@@ -681,14 +588,13 @@ fn lock_owned_cleanup(
 
 /// Stops the command's processes and runs the service's cleanup when the supervisor is gone,
 /// which `supervisor_gone` already tells when it saw a different parent, for a shim that does not
-/// own the cleanup.
+/// own the cleanup, and returns how the command ended.
 fn stop(
     args: &ShimArgs,
     supervisor: &Supervisor,
     supervisor_gone: bool,
-    child: Workload,
-    ended: &mut Option<Ended>,
-) {
+    workload: Workload,
+) -> Option<Ended> {
     // Claim the cleanup's lock before the teardown, so a restarted session waits for all of
     // it, not just for the cleanup command.
     let lock = args.cleanup.as_ref().and_then(|cleanup| {
@@ -700,7 +606,7 @@ fn stop(
         Supervisor::Channel(_) | Supervisor::Offered(_) => None,
         Supervisor::Legacy { stop_signalled } => *stop_signalled,
     };
-    clean_up(args.stop_signal, args.grace, stop_signalled, child, ended);
+    let ended = clean_up(args.stop_signal, args.grace, stop_signalled, workload);
     // A live supervisor runs the cleanup itself once it reaps this shim, and exiting releases
     // the lock before it can.
     // It keeps its end of the channel until then, so a closed end means it died, as does a
@@ -730,6 +636,7 @@ fn stop(
         );
         drop(lock);
     }
+    ended
 }
 
 /// Finishes a run whose cleanup the shim owns, once the command exited or the stop is due, and
@@ -747,16 +654,15 @@ fn finish_owned(
         run_generation,
     }: &mut Offer<'_>,
     lock: Option<&File>,
-    child: Workload,
-    ended: &mut Option<Ended>,
+    workload: Workload,
 ) -> i32 {
     // The deadlines a restarted session reads are its wait budget, which the wait for the end of
     // the requests can outlast.
     if let Some(lock) = lock {
         crate::cleanup::record_deadline(lock, args.grace + cleanup.timeout);
     }
-    clean_up(args.stop_signal, args.grace, None, child, ended);
-    lifecycle.report_service_ended(exit_code(*ended));
+    let ended = clean_up(args.stop_signal, args.grace, None, workload);
+    lifecycle.report_service_ended(exit_code(ended));
     wait_for_the_end_of_requests(lifecycle, args.supervisor);
     if let Some(lock) = lock {
         crate::cleanup::record_deadline(lock, cleanup.timeout);
@@ -776,7 +682,7 @@ fn finish_owned(
         Placement::OwnSession,
     );
     lifecycle.report_cleanup(&ending);
-    status(*ended)
+    status(ended)
 }
 
 /// Waits until the supervisor ends its requests, which it does once the run's probe ended.
@@ -934,12 +840,13 @@ fn run_cleanup(
             for carrier in carriers {
                 command.env_remove(carrier);
             }
-            spawn(&mut command, placement).map_err(|err| Ending::CannotRun(err.to_string()))
+            Workload::spawn(&mut command, placement)
+                .map_err(|err| Ending::CannotRun(err.to_string()))
         }
         None => Err(Ending::CannotRun("the command is empty".to_string())),
     };
     let (ending, status) = match spawned {
-        Ok(child) => wait_for_cleanup(child, cleanup.timeout, stop_signal),
+        Ok(workload) => wait_for_cleanup(workload, cleanup.timeout, stop_signal),
         Err(ending) => (ending, EXIT_CANNOT_RUN),
     };
     if let Some(log) = &mut log {
@@ -948,14 +855,17 @@ fn run_cleanup(
     (ending, status)
 }
 
-/// Waits for the cleanup `child` up to `timeout`, stops what it leaves behind, and returns how
+/// Waits for the cleanup `workload` up to `timeout`, stops what it leaves behind, and returns how
 /// it ended with the shim's exit status for it.
-fn wait_for_cleanup(child: Workload, timeout: Duration, stop_signal: Signal) -> (Ending, i32) {
+fn wait_for_cleanup(
+    mut workload: Workload,
+    timeout: Duration,
+    stop_signal: Signal,
+) -> (Ending, i32) {
     let deadline = Instant::now() + timeout;
-    let mut ended = None;
     let timed_out = loop {
-        let _ = reap(child.pid, &mut ended);
-        if ended.is_some() {
+        workload.reap_others();
+        if workload.has_exited() {
             break false;
         }
         if Instant::now() >= deadline {
@@ -969,7 +879,7 @@ fn wait_for_cleanup(child: Workload, timeout: Duration, stop_signal: Signal) -> 
     } else {
         Duration::ZERO
     };
-    clean_up(stop_signal, grace, None, child, &mut ended);
+    let ended = clean_up(stop_signal, grace, None, workload);
 
     match ended {
         _ if timed_out => (Ending::TimedOut(timeout), EXIT_TIMED_OUT),
@@ -1043,64 +953,44 @@ fn hung_up(fd: BorrowedFd<'_>) -> bool {
             .is_some_and(|events| events.contains(PollFlags::POLLHUP))
 }
 
-/// Reaps every exited child, recording the main command's status, and returns whether any
-/// child is left, which on Linux also covers adopted orphans.
-///
-/// It waits for any child, whatever its process group, as a command in a group of its own is.
-fn reap(child: Option<Pid>, ended: &mut Option<Ended>) -> bool {
-    loop {
-        match rustix::process::wait(WaitOptions::NOHANG) {
-            Ok(Some((pid, status))) => {
-                if Some(pid) == child {
-                    *ended = exit_of(status).or(*ended);
-                }
-            }
-            Err(rustix::io::Errno::CHILD) => return false,
-            Ok(None) | Err(_) => return true,
-        }
-    }
-}
-
-fn exit_of(status: WaitStatus) -> Option<Ended> {
-    status
-        .exit_status()
-        .map(Ended::Exited)
-        .or_else(|| status.terminating_signal().map(Ended::Signaled))
-}
-
 /// Kills what the command left in its process group once it exited on its own: every member of
-/// the group but the shim, with `SIGKILL` at once, until none is left, and reaps what died.
+/// the group but the shim, with `SIGKILL` at once, until none is left, then reaps the command and
+/// what died, and returns how the command ended.
 ///
 /// It is the boundary of what the owner of a direct run kills once its leader exited (ADR 9, D5),
 /// so a process that left the group, such as one in a session of its own, is left alone.
 /// The command shares the group the shim leads, whose number the live shim keeps, and the members
 /// are found in the process table, which spares the shim; without one nothing is killed.
-fn kill_group_members(child: Workload, ended: &mut Option<Ended>) {
-    if let Some(group) = child.group {
-        for _ in 0..1000 {
-            let members = process_tree::group_members(group);
-            if members.is_empty() {
-                break;
-            }
-            for member in members {
-                let _ = process_tree::send_signal(member, Signal::SIGKILL);
-            }
-            let _ = reap(child.pid, ended);
-            std::thread::sleep(Duration::from_millis(10));
+fn kill_group_members(workload: Workload) -> Option<Ended> {
+    for _ in 0..1000 {
+        let members = workload.group_members();
+        if members.is_empty() {
+            break;
         }
+        for member in members {
+            process_tree::send_signal(member, Signal::SIGKILL);
+        }
+        workload.reap_others();
+        std::thread::sleep(Duration::from_millis(10));
     }
+    let ended = workload.finish();
     // A child that died since the last reap, such as an orphan the shim adopted, is a zombie
     // that the table leaves out, and is reaped before the shim exits.
-    let _ = reap(child.pid, ended);
+    reap_children();
+    ended
 }
 
-/// Stops every descendant and every member of the command's group: `stop_signal`, unless a
-/// supervisor without the lifecycle channel already delivered it within `grace` at
-/// `stop_signalled`, then SIGKILL after `grace`, until none is left.
+/// Stops every descendant and every member of the command's group, and reaps the command:
+/// `stop_signal`, unless a supervisor without the lifecycle channel already delivered it within
+/// `grace` at `stop_signalled`, then SIGKILL after `grace`, until none is left, and returns how
+/// the command ended.
 ///
-/// Every process seen is remembered with its group: a process whose parent exits is
-/// re-parented away from the shim on macOS, where only its recorded identity and group still
-/// reach it.
+/// Every process seen is remembered: a process whose parent exits is re-parented away from the
+/// shim on macOS, where only its recorded identity, or the command's group, still reaches it.
+/// A group the command leads is scanned only while the unreaped command keeps its number from
+/// naming another group.
+/// A group that a descendant was seen in is never scanned: once it emptied, its number may name
+/// an unrelated group.
 /// Without a process table, as in a PID namespace whose `/proc` is the host's, the stop goes
 /// to the command's group as a whole, see [`stop_group`].
 ///
@@ -1110,26 +1000,25 @@ fn clean_up(
     stop_signal: Signal,
     grace: Duration,
     stop_signalled: Option<Instant>,
-    child: Workload,
-    ended: &mut Option<Ended>,
-) {
+    workload: Workload,
+) -> Option<Ended> {
     let Some(own) = process_tree::stamp(std::process::id()) else {
-        stop_group(child, stop_signal, grace, stop_signalled, ended);
-        return;
+        return stop_group(workload, stop_signal, grace, stop_signalled);
     };
-    let mut retained: Vec<Descendant> = Vec::new();
-    // The newest group of a process seen before wins, so the forced pass scans the group it
-    // is in.
-    let observe = |retained: &mut Vec<Descendant>| {
+    let mut retained: Vec<ProcessStamp> = Vec::new();
+    let observe = |retained: &mut Vec<ProcessStamp>| {
         for descendant in process_tree::descendants(own) {
-            match retained
-                .iter_mut()
-                .find(|seen| seen.stamp == descendant.stamp)
-            {
-                Some(seen) => seen.process_group = descendant.process_group,
-                None => retained.push(descendant),
+            if !retained.contains(&descendant.stamp) {
+                retained.push(descendant.stamp);
             }
         }
+    };
+    // The shim seeds the graceful pass's expansion, and is never signalled itself.
+    let others = |found: Vec<ProcessStamp>| {
+        found
+            .into_iter()
+            .filter(|found| found.pid != own.pid)
+            .collect::<Vec<_>>()
     };
 
     // Graceful pass: one signal to each descendant and each other member of the command's group
@@ -1139,36 +1028,26 @@ fn clean_up(
     let deadline = match stop_signalled {
         Some(signalled) if signalled.elapsed() < grace => signalled + grace,
         _ => {
-            let targets =
-                process_tree::expand_survivors(&[own], &child.group.into_iter().collect())
-                    .into_iter()
-                    .filter(|target| target.stamp.pid != own.pid)
-                    .collect::<Vec<_>>();
+            let targets = others(workload.expand(&[own]));
             // Nothing found means the process table could not be read, or nothing is left;
             // the group signal then reaches what it can, the shim at worst when the command
             // shares its group, which only observes its copy.
-            if targets.is_empty()
-                && let Some(group) = child.group.and_then(|group| i32::try_from(group).ok())
-            {
-                let _ = nix::sys::signal::killpg(nix::unistd::Pid::from_raw(group), stop_signal);
+            if targets.is_empty() {
+                workload.signal_group(stop_signal);
             }
-            for target in &targets {
-                let _ = process_tree::send_signal(target.stamp, stop_signal);
+            for &target in &targets {
+                process_tree::send_signal(target, stop_signal);
             }
-            // Each is remembered at once with the group the same read saw, since one whose
-            // parent exits on the signal is re-parented away from the shim on macOS before
-            // the next walk.
+            // Each is remembered at once, since one whose parent exits on the signal is
+            // re-parented away from the shim on macOS before the next walk.
             retained.extend(targets);
             Instant::now() + grace
         }
     };
     while Instant::now() < deadline {
         observe(&mut retained);
-        let _ = reap(child.pid, ended);
-        if retained
-            .iter()
-            .all(|descendant| !process_tree::is_alive(descendant.stamp))
-        {
+        workload.reap_others();
+        if retained.iter().all(|&stamp| !process_tree::is_alive(stamp)) {
             break;
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -1176,89 +1055,115 @@ fn clean_up(
 
     // Forced pass: one process at a time, never the group, so the shim survives to reap and
     // to catch processes forked in the meantime.
+    // The command's group is scanned too, for members whose parent already exited: the group
+    // the shim leads and the command shares throughout, a group the command leads only while
+    // the unreaped command keeps its number.
+    // Once a scan finds nothing, the command's finish reaps it, and the pass goes on until the
+    // shim has no child left.
+    let shared_group = workload.shared_group();
+    let mut workload = Some(workload);
+    let mut ended = None;
     for _ in 0..1000 {
         observe(&mut retained);
-        let stamps = retained
-            .iter()
-            .map(|descendant| descendant.stamp)
-            .collect::<Vec<_>>();
-        // The command's group is scanned too, for members whose parent already exited; the
-        // shim itself is the one member spared, when the command shares its group.
-        let groups = retained
-            .iter()
-            .filter_map(|descendant| descendant.process_group)
-            .chain(child.group)
-            .collect();
-        let survivors = process_tree::expand_survivors(&stamps, &groups)
-            .into_iter()
-            .filter(|survivor| survivor.stamp.pid != own.pid)
-            .collect::<Vec<_>>();
-        if survivors.is_empty() && !reap(child.pid, ended) {
-            return;
+        let survivors = others(match &workload {
+            Some(workload) => workload.expand(&retained),
+            None => process_tree::expand_survivors(&retained, shared_group),
+        });
+        if survivors.is_empty() {
+            match workload.take() {
+                Some(command) => {
+                    ended = command.finish();
+                    continue;
+                }
+                None if !reap_children() => return ended,
+                None => {}
+            }
         }
         for survivor in survivors {
-            let _ = process_tree::send_signal(survivor.stamp, Signal::SIGKILL);
+            process_tree::send_signal(survivor, Signal::SIGKILL);
         }
-        let _ = reap(child.pid, ended);
+        match &workload {
+            Some(workload) => workload.reap_others(),
+            None => {
+                reap_children();
+            }
+        }
         std::thread::sleep(Duration::from_millis(10));
     }
+    // The pass gave up on what survived it.
+    workload.map_or(ended, Workload::finish)
 }
 
-/// Stops the command's processes without a process table: `stop_signal` to the command's group,
-/// unless a supervisor without the lifecycle channel already delivered it within `grace` at
-/// `stop_signalled`, then SIGKILL to the group once `grace` is over and a child is left.
+/// Stops the command's processes without a process table: `stop_signal` to the process group
+/// that a stop of the command reaches, unless a supervisor without the lifecycle channel already
+/// delivered it within `grace` at `stop_signalled`, then SIGKILL to the group once `grace` is over
+/// and something is left, and returns how the command ended.
 ///
-/// A command in a group of its own takes the group's SIGKILL alone.
-/// One that shares the group the shim leads takes the shim with it, as the supervisor's group
-/// kill does.
+/// Without the table, the shim tells only from its children whether something is left, and an
+/// exited command that it keeps unreaped hides the children that exited after it.
+/// A command that shares the group the shim leads, whose number the shim keeps, is reaped as soon
+/// as it exited, and the group is killed only when a child is left; the kill takes the shim with
+/// it, as the supervisor's group kill does.
+/// Any other command stays unreaped until `grace` is over, however early it exits, since only it
+/// keeps the number of its group, which is killed then.
 /// A command without a group of its own or of the shim's reaches only the command itself.
 /// On Linux the shim is a subreaper, so having no child left means that no descendant is
 /// left; on macOS a group member re-parented away is spared once the shim has no child.
 fn stop_group(
-    child: Workload,
+    workload: Workload,
     stop_signal: Signal,
     grace: Duration,
     stop_signalled: Option<Instant>,
-    ended: &mut Option<Ended>,
-) {
-    let group = child.group.and_then(|group| i32::try_from(group).ok());
-    let signal = |signal: Signal, ended: &Option<Ended>| match (group, child.pid) {
-        (Some(group), _) => {
-            let _ = nix::sys::signal::killpg(nix::unistd::Pid::from_raw(group), signal);
-        }
-        // The command's pid names it until it is reaped.
-        (None, Some(pid)) if ended.is_none() => {
-            let _ = nix::sys::signal::kill(
-                nix::unistd::Pid::from_raw(pid.as_raw_nonzero().get()),
-                signal,
-            );
-        }
-        (None, _) => {}
-    };
+) -> Option<Ended> {
     let deadline = match stop_signalled {
         Some(signalled) if signalled.elapsed() < grace => signalled + grace,
         _ => {
-            signal(stop_signal, ended);
+            workload.signal_group(stop_signal);
             Instant::now() + grace
         }
     };
+    let shared_group = workload.shared_group();
+    let mut workload = Some(workload);
+    let mut ended = None;
     while Instant::now() < deadline {
-        if !reap(child.pid, ended) {
-            return;
+        if shared_group.is_some()
+            && let Some(command) = workload.take_if(Workload::has_exited)
+        {
+            ended = command.finish();
+        }
+        match &workload {
+            Some(workload) => workload.reap_others(),
+            None if !reap_children() => return ended,
+            None => {}
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    if reap(child.pid, ended) {
-        signal(Signal::SIGKILL, ended);
+    match workload {
+        Some(command) => {
+            command.signal_group(Signal::SIGKILL);
+            ended = command.finish();
+        }
+        None => {
+            if reap_children()
+                && let Some(group) = shared_group
+                && let Err(err) = nix::sys::signal::killpg(
+                    nix::unistd::Pid::from_raw(group.cast_signed()),
+                    Signal::SIGKILL,
+                )
+            {
+                tracing::debug!(?err, group, "cannot kill the shim's group");
+            }
+        }
     }
     // A shim that signalled only its command, or whose group kill failed, reaps what it can
     // before it exits.
     for _ in 0..100 {
-        if !reap(child.pid, ended) {
-            return;
+        if !reap_children() {
+            break;
         }
         std::thread::sleep(Duration::from_millis(10));
     }
+    ended
 }
 
 /// The shim's own exit status for how the command ended.
@@ -1271,24 +1176,5 @@ fn status(ended: Option<Ended>) -> i32 {
             128 + signal
         }
         None => 1,
-    }
-}
-
-cfg_select! {
-    target_os = "linux" => {
-        /// Makes the shim the subreaper of its descendants, so one that detaches is re-parented
-        /// to the shim and stays reachable.
-        fn become_subreaper() {
-            if let Err(err) =
-                rustix::process::set_child_subreaper(Some(rustix::process::getpid()))
-            {
-                diagnose!("micromux shim: cannot become a subreaper: {err}");
-            }
-        }
-    }
-    _ => {
-        /// Does nothing, since macOS has no subreaper: a descendant orphaned before the stop
-        /// escapes.
-        fn become_subreaper() {}
     }
 }
