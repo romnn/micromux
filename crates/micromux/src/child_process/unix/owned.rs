@@ -11,7 +11,7 @@ use crate::spec::StopSignal;
 /// A child that a thread of its own owns, which leads a process group of its own.
 ///
 /// The owner stops the group while the child is unreaped, so the child's pid names the group, and
-/// only [`Self::finish`] reaps it, after the last kill of the group.
+/// only [`Self::finish`] reaps it, after the last kill of the group and of the child.
 pub(crate) struct OwnedChild {
     child: Child,
     /// Whether another waiter took the child's status, after which its pid may name another
@@ -71,13 +71,13 @@ impl OwnedChild {
         self.signal_group(signal.to_nix());
     }
 
-    /// Kills the child's process group.
-    pub(crate) fn kill(&mut self) {
-        self.signal_group(Signal::SIGKILL);
-    }
-
-    /// Kills what is left of the child's process group, reaps the child, and returns how it
-    /// ended.
+    /// Kills what is left of the child's process group and the child, waits for the child, and
+    /// returns how it ended.
+    ///
+    /// The child is killed by its pid too, since it may have moved to another group in its
+    /// session; until the reap its pid names only the child.
+    /// The wait needs no exit check first, so a check that keeps failing cannot hold up a stopped
+    /// child's reap.
     ///
     /// # Errors
     ///
@@ -86,7 +86,10 @@ impl OwnedChild {
         if self.retired {
             return Err(io::Error::other("another waiter took the child's status"));
         }
-        self.kill();
+        self.signal_group(Signal::SIGKILL);
+        if let Err(err) = self.child.kill() {
+            tracing::debug!(?err, "cannot kill the child");
+        }
         self.child.wait()
     }
 
@@ -102,5 +105,51 @@ impl OwnedChild {
                 "cannot signal the child's process group"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::process::ExitStatusExt as _;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    use color_eyre::eyre;
+    use similar_asserts::assert_eq;
+
+    use super::OwnedChild;
+
+    /// The finish kills a child that moved from its own process group to another one in its
+    /// session, which the kill of the child's group misses, so the wait that follows ends.
+    #[test]
+    fn the_finish_kills_a_child_that_left_its_group() -> eyre::Result<()> {
+        let directory = tempfile::tempdir()?;
+        // The child joins this process's group, which is in its session, and says so once it did.
+        let mut command = Command::new("perl");
+        command
+            .args([
+                "-e",
+                r#"setpgrp(0, getpgrp(getppid())) or die "$!"; open(my $f, ">", "moved"); close $f; exec "sleep", "60""#,
+            ])
+            .current_dir(directory.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let child = OwnedChild::spawn(&mut command)?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !directory.path().join("moved").exists() {
+            eyre::ensure!(Instant::now() < deadline, "the child never left its group");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // The finish runs on a thread of its own, so a wait for a child it missed fails the test
+        // instead of hanging it.
+        let (finished_tx, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || finished_tx.send(child.finish()));
+        let status = finished.recv_timeout(Duration::from_secs(10))??;
+
+        // The child died of the finish's kill, though no group the finish signals holds it.
+        assert_eq!(status.signal(), Some(nix::libc::SIGKILL), "{status}");
+        Ok(())
     }
 }

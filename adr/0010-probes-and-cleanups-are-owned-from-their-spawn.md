@@ -22,7 +22,8 @@ The class of bug is the one [ADR 9](0009-the-owner-of-a-runs-processes-finishes-
   `PendingStart::spawn` takes the shim's end and closes the launch's copy after the spawn, so nothing fallible follows a successful spawn.
 - **Two kinds of owner, one type each in `child_process`.**
   An `OwnedChild` is a child that a thread of its own owns, a direct probe's or a direct cleanup's: it leads a process group of its own on Unix, and on Windows sits in a kill-on-close job, outside which it is killed and waited for.
-  Its owner observes its exit without reaping it, stops its group while it is unreaped, and only its finish reaps it, after a last kill of what it left.
+  Its owner observes its exit without reaping it, stops its group while it is unreaped, and only its finish reaps it, after a last kill of what it left and of the child itself, which may have moved to another group.
+  Once a stop is due to end in a kill, the owner goes to the finish at once, whose wait needs no exit check, so a check that keeps failing cannot hold up the reap.
   A `ShimChild` is a containment shim that the supervisor waits for on its runtime, a service's, a probe's or a cleanup-only one; dropped before its reap, it goes to the reaper with the run's fence, and nothing signals it but the last resort against a cleanup-only shim past its timeout.
 - **A direct probe's owner is a thread of its own**, started before the spawn.
   The closing of its task's stop channel is the stop, by the task or by the task's loss, and it reports the probe's end only after the last kill and the reap.

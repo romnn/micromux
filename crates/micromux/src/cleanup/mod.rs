@@ -584,10 +584,9 @@ fn wait_direct(mut child: OwnedChild, timeout: Duration, stop_signal: StopSignal
             return Ok(false);
         }
         child.stop(stop_signal);
-        if !exited_by(&mut child, Instant::now().checked_add(CLEANUP_STOP_GRACE))? {
-            child.kill();
-            exited_by(&mut child, None)?;
-        }
+        // A cleanup still there once the grace period is over is killed by the finish, whose wait
+        // needs no check that may keep failing.
+        exited_by(&mut child, Instant::now().checked_add(CLEANUP_STOP_GRACE))?;
         Ok(true)
     });
     match timed_out {

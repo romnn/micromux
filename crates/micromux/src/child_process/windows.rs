@@ -58,7 +58,7 @@ impl OwnedChild {
     }
 
     /// Closes the child's job, which terminates its process tree, and terminates the child.
-    pub(crate) fn kill(&mut self) {
+    fn kill(&mut self) {
         drop(self.job.take());
         if let Err(err) = self.child.kill() {
             tracing::debug!(?err, "cannot kill the child");

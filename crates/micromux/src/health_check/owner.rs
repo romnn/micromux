@@ -91,16 +91,11 @@ fn own(
     };
     report(spawned, Ok(()));
 
-    let mut killed = false;
     // A probe whose status another waiter took is retired, which its finish reports.
+    // Once the stop is asked for, the finish kills the probe and waits for it at once.
     while let Ok(false) = child.has_exited() {
-        if killed {
-            std::thread::sleep(EXIT_POLL_INTERVAL);
-        } else if let Err(mpsc::RecvTimeoutError::Disconnected) =
-            stop.recv_timeout(EXIT_POLL_INTERVAL)
-        {
-            child.kill();
-            killed = true;
+        if let Err(mpsc::RecvTimeoutError::Disconnected) = stop.recv_timeout(EXIT_POLL_INTERVAL) {
+            break;
         }
     }
     report(ended, child.finish());
