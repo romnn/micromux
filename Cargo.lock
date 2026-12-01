@@ -427,7 +427,7 @@ source = "git+https://github.com/romnn/clippy-shim.git?branch=main#da77262527376
 
 [[package]]
 name = "clippy-wrapper"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "clippy-shim",
 ]
@@ -1541,7 +1541,7 @@ checksum = "c2a86d3146ed3995b5913c414f6664344b9617457320782e64f0bb44afd49d74"
 
 [[package]]
 name = "micromux"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "alacritty_terminal",
  "chrono",
@@ -1584,7 +1584,7 @@ dependencies = [
 
 [[package]]
 name = "micromux-cli"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "chrono",
  "clap",
@@ -1616,7 +1616,7 @@ dependencies = [
 
 [[package]]
 name = "micromux-control"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "base64 0.23.1",
  "color-eyre",
@@ -1639,7 +1639,7 @@ dependencies = [
 
 [[package]]
 name = "micromux-mcp"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "chrono",
  "color-eyre",
@@ -1664,7 +1664,7 @@ dependencies = [
 
 [[package]]
 name = "micromux-proxy"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "bytes",
  "color-eyre",
@@ -1691,7 +1691,7 @@ dependencies = [
 
 [[package]]
 name = "micromux-tui"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "ansi-to-tui",
  "chrono",
@@ -2602,7 +2602,7 @@ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
 name = "screenshot"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "indoc",
  "portable-pty",
@@ -3046,7 +3046,7 @@ dependencies = [
 
 [[package]]
 name = "test-ports"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "nix 0.31.3",
 ]

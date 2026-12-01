@@ -4,7 +4,7 @@ default-members = ["crates/micromux-cli"]
 resolver = "3"
 
 [workspace.package]
-version = "0.5.2"
+version = "0.5.3"
 edition = "2024"
 authors = ["romnn <contact@romnn.com>"]
 description = "Micromux is a local process supervisor with a terminal UI"

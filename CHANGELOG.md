@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v0.5.3
+
 - **A contained service without a `cleanup` whose `command` moved into a session of its own,
   such as with `setsid`, is now stopped where micromux cannot read the process table.**
 - **On Windows, a process that a health probe or a `cleanup` starts in its first moments is now
