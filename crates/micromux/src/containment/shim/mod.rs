@@ -1102,8 +1102,8 @@ fn clean_up(
 /// Without the table, the shim tells only from its children whether something is left, and an
 /// exited command that it keeps unreaped hides the children that exited after it.
 /// A command that shares the group the shim leads, whose number the shim keeps, is reaped as soon
-/// as it exited, and the group is killed only when a child is left; the kill takes the shim with
-/// it, as the supervisor's group kill does.
+/// as it exited, even at the deadline, and the group is killed only when a child is left; the
+/// kill takes the shim with it, as the supervisor's group kill does.
 /// Any other command stays unreaped until `grace` is over, however early it exits, since only it
 /// keeps the number of its group, which is killed then.
 /// A command without a group of its own or of the shim's reaches only the command itself.
@@ -1125,7 +1125,9 @@ fn stop_group(
     let shared_group = workload.shared_group();
     let mut workload = Some(workload);
     let mut ended = None;
-    while Instant::now() < deadline {
+    // Each check comes before the deadline's, so a command that exited by the deadline is reaped,
+    // with a grace period of zero too.
+    loop {
         if shared_group.is_some()
             && let Some(command) = workload.take_if(Workload::has_exited)
         {
@@ -1135,6 +1137,9 @@ fn stop_group(
             Some(workload) => workload.reap_others(),
             None if !reap_children() => return ended,
             None => {}
+        }
+        if Instant::now() >= deadline {
+            break;
         }
         std::thread::sleep(Duration::from_millis(20));
     }

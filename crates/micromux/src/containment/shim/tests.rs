@@ -557,6 +557,46 @@ fn reap_the_children_beside_a_command() -> eyre::Result<()> {
     Ok(())
 }
 
+/// Without a process table, a cleanup-only shim whose cleanup exited reports how it ended: the
+/// stop that follows has no grace period, and kills the group that the shim shares with the
+/// cleanup, the shim included, only when a child is left.
+#[test]
+fn a_finished_cleanup_without_a_process_table_spares_its_shim() -> eyre::Result<()> {
+    let status = in_own_process("stop_a_finished_command_in_the_shims_group")?;
+
+    assert!(status.success(), "the stop killed the shim: {status}");
+    Ok(())
+}
+
+/// Stops a command that exited in the group this process leads, which watches its signals as a
+/// cleanup-only shim does, without a process table and without a grace period.
+///
+/// It runs only in the process of [`a_finished_cleanup_without_a_process_table_spares_its_shim`].
+#[test]
+fn stop_a_finished_command_in_the_shims_group() -> eyre::Result<()> {
+    if std::env::var_os(IN_OWN_PROCESS).is_none() {
+        return Ok(());
+    }
+    rustix::process::setpgid(None, None)?;
+    let (sender, signals) = mpsc::channel();
+    watch_signals(sender)?;
+    let mut workload = Workload::spawn(
+        &mut std::process::Command::new("true"),
+        Placement::SharedGroup,
+    )?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !workload.has_exited() {
+        eyre::ensure!(Instant::now() < deadline, "the command never exited");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let ended = stop_group(workload, Signal::SIGTERM, Duration::ZERO, None);
+    drop(signals);
+
+    assert!(matches!(ended, Some(Ended::Exited(0))), "{ended:?}");
+    Ok(())
+}
+
 /// A command that exits on `SIGTERM`, with a member of its process group that ignores the signal
 /// and writes `reaped` once the command is reaped: `kill -0` finds an unreaped command, a zombie
 /// included.
