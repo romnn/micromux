@@ -100,8 +100,9 @@ impl RunChild {
                     // A signal's death reads as 1.
                     Ok(status) => status.code().unwrap_or(1),
                     Err(err) => {
-                        // Only another waiter in this process takes the status, which breaks the
-                        // ownership this relies on.
+                        // Another waiter in this process took the status, which breaks the
+                        // ownership this relies on, or the wait failed and left the shim to the
+                        // reaper.
                         tracing::error!(?err, pid, "cannot wait for the containment shim");
                         -1
                     }
