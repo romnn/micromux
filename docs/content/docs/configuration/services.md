@@ -220,14 +220,14 @@ services:
 
 **Status.** The service's timeline records `CleanupStarted`, then `CleanupFinished` or `CleanupFailed` with the exit code or the timeout, and its status carries `last_cleanup`: the run it followed, whether it succeeded, its exit code, and whether it timed out. The MCP `diagnose` tool reports every service whose last cleanup failed. A failure is only reported: it never blocks a restart or the session.
 
-**When micromux dies.** If micromux is killed, `SIGKILL` included, while a service runs, the service's shim stops the service's processes and then runs the cleanup itself. A cleanup micromux had already started keeps running and finishes, bounded by its timeout. A session started again on the same config waits for such cleanups before it starts any service, and says so: `waiting for the cleanup of infra from the previous session (up to 81 s)`. Each shim records how long its stop and cleanup can still take, and the session waits that long, at least the longest stop grace period plus cleanup timeout of the config's services, or the defaults if those are longer; when a cleanup still runs after that, the session fails to start and points to the cleanup's log. The MCP `start_session` tool waits along with the session, for as long as the wait is bounded.
+**When micromux dies.** The service's shim, not micromux, runs the cleanup: it takes the cleanup over as the service starts, and runs it once the service's processes are gone, whether micromux still runs or not. While micromux runs, the cleanup starts once the service's healthcheck has stopped. If micromux is killed, `SIGKILL` included, while a service runs, as it ends, or during its cleanup, the shim stops the service's processes and runs or finishes the cleanup, bounded by its timeout. A session started again on the same config waits for such cleanups before it starts any service, and says so: `waiting for the cleanup of infra from the previous session (up to 81 s)`. Each shim records how long its stop and cleanup are expected to take, and the session waits that long, at least the longest stop grace period plus cleanup timeout of the config's services, or the defaults if those are longer; when a cleanup still runs after that, the session fails to start and points to the cleanup's log. The MCP `start_session` tool waits along with the session, for as long as the wait is bounded.
 
 **Exiting at once.** While a session shuts down, micromux names the services whose cleanups it is still waiting for. A second Ctrl-C exits micromux at once, leaving the remaining stops and cleanups to the shims, each still bounded by its stop grace period or timeout.
 
 Known gaps:
 
-- micromux killed in the microseconds between a service's process exiting on its own and micromux noticing runs no cleanup for it.
-- A process that exits on its own can leave processes outside its process group running; micromux does not sweep them before the cleanup runs.
+- When micromux is killed while a service's healthcheck still runs, the cleanup can start before the healthcheck's process has stopped.
+- A process that exits on its own can leave processes running that micromux does not sweep before the cleanup runs: on macOS those it detached whose parent already exited, and on Windows all of them.
 - On macOS, processes that a timed-out cleanup detached from its process tree can escape the kill.
 - On Windows there is no shim: micromux runs the cleanup itself, and micromux exiting kills a cleanup that is still running.
 

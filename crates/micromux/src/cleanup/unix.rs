@@ -9,15 +9,24 @@ use std::time::Duration;
 use super::{CLEANUP_LOCK_SLACK, CLEANUP_STOP_GRACE};
 use crate::spec::StopSignal;
 
-/// Takes the cleanup lock at `path` if nobody holds it, for at most `hold` plus
-/// [`CLEANUP_LOCK_SLACK`].
+/// Takes the cleanup lock at `path` if nobody holds it, for about `hold` plus
+/// [`CLEANUP_LOCK_SLACK`], see [`record_deadline`].
 ///
-/// Returns `None` when it is held, or cannot be opened.
-pub(crate) fn try_lock(path: &Path, hold: Duration) -> Option<File> {
-    let file = super::open_lock(path).ok()?;
-    file.try_lock().ok()?;
-    record_deadline(&file, hold);
-    Some(file)
+/// Returns `None` when another holder has it.
+///
+/// # Errors
+///
+/// Returns an error when the lock file cannot be opened or locked.
+pub(crate) fn try_lock(path: &Path, hold: Duration) -> std::io::Result<Option<File>> {
+    let file = super::open_lock(path)?;
+    match file.try_lock() {
+        Ok(()) => {
+            record_deadline(&file, hold);
+            Ok(Some(file))
+        }
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(err)) => Err(err),
+    }
 }
 
 /// Takes the cleanup lock at `path`, waiting for its holder to release it, for at most `hold`
@@ -33,10 +42,12 @@ pub(crate) fn lock(path: &Path, hold: Duration) -> std::io::Result<File> {
     Ok(file)
 }
 
-/// Records in the held lock `file` that its holder holds it for at most `hold` plus
-/// [`CLEANUP_LOCK_SLACK`] from now, as Unix milliseconds, so a starting session knows how long to
-/// wait for it.
+/// Records in the held lock `file` that its holder expects to hold it for `hold` plus
+/// [`CLEANUP_LOCK_SLACK`] from now, as Unix milliseconds, which a starting session waits for it at
+/// most.
 ///
+/// The deadline is the session's wait budget, an estimate rather than a bound: a shim that owns a
+/// cleanup holds the lock while it waits for its supervisor's go, which has no deadline.
 /// A deadline that cannot be recorded leaves the session to its own estimate.
 pub(crate) fn record_deadline(file: &File, hold: Duration) {
     use std::io::Seek as _;
@@ -52,7 +63,12 @@ pub(crate) fn record_deadline(file: &File, hold: Duration) {
         .and_then(|()| file.rewind())
         .and_then(|()| write!(file, "{millis}"))
     {
-        eprintln!("micromux shim: cannot record the cleanup lock's deadline: {err}");
+        // The shim's terminal hangs up with a supervisor that died, where `eprintln!` would panic
+        // and end the shim before its cleanup.
+        let _ = writeln!(
+            std::io::stderr(),
+            "micromux shim: cannot record the cleanup lock's deadline: {err}"
+        );
     }
 }
 

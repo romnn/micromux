@@ -1,17 +1,21 @@
 //! Running a service's `cleanup` command after each of its processes exits.
 //!
-//! The supervisor runs a run's cleanup from the run's task, after the process exited and before
-//! the run is reported as exited, so a restart or a shutdown waits for it.
-//! Under containment it hands the command to a cleanup-only shim, which keeps running when the
-//! supervisor dies; without containment it runs the command itself.
-//! A service shim whose supervisor died runs the cleanup on its own (see [`crate::containment`]).
+//! A run's cleanup runs after the process exited and before the run is reported as exited, so a
+//! restart or a shutdown waits for it.
+//! Under containment the service's shim owns the cleanup from the command's start on: it runs the
+//! cleanup once the service's processes are gone, whether the supervisor still lives or not, and
+//! reports how it ended (see [`crate::containment`]).
+//! A shim from before that leaves the cleanup of a live supervisor's run to the supervisor, which
+//! runs it under a cleanup-only shim that keeps running when the supervisor dies.
+//! Without containment the supervisor runs the command itself, from the run's task.
 //!
 //! Each service with a cleanup keeps two files in the user's state directory:
 //!
 //! - `<service>.log` holds the output of the latest cleanup, framed by a header and a footer
 //!   line; the supervisor also mirrors it into the run's log as `[cleanup]` lines.
-//! - `<service>.lock` is held exclusively while a cleanup runs under containment, so a restarted
-//!   session can wait for a cleanup the previous session left to its shims.
+//! - `<service>.lock` is held exclusively while a cleanup runs under containment, by a shim that
+//!   owns the cleanup from before its command starts, so a restarted session can wait for a
+//!   cleanup the previous session left to its shims.
 
 use std::collections::HashMap;
 use std::ffi::OsStr;
@@ -49,7 +53,7 @@ pub(crate) const CLEANUP_STOP_GRACE: Duration = Duration::from_secs(5);
 pub(crate) const EXIT_TIMED_OUT: i32 = 124;
 
 /// How often the supervisor mirrors new cleanup output into the run's log.
-const TAIL_INTERVAL: Duration = Duration::from_millis(200);
+pub(crate) const TAIL_INTERVAL: Duration = Duration::from_millis(200);
 
 /// Slack the supervisor allows a cleanup-only shim beyond its own timeout and stop grace before
 /// it kills the shim's process group.
@@ -407,12 +411,13 @@ pub(crate) struct CleanupOutcome {
     pub(crate) exit_code: Option<i32>,
     /// Whether it ran past its timeout and was stopped.
     pub(crate) timed_out: bool,
-    /// Why it could not be started, or had to be killed by the supervisor.
+    /// Why it could not be started, had to be killed by the supervisor, or how it ended is
+    /// unknown.
     pub(crate) error: Option<String>,
 }
 
 impl CleanupOutcome {
-    fn failed(error: String) -> Self {
+    pub(crate) fn failed(error: String) -> Self {
         Self {
             exit_code: None,
             timed_out: false,
@@ -449,7 +454,8 @@ impl CleanupOutcome {
     }
 }
 
-/// Everything the run's task needs to run the run's cleanup, captured once its process exited.
+/// Everything the run's task needs to run the cleanup of a run whose shim does not own it,
+/// captured once its process exited.
 pub(crate) struct CleanupTask {
     pub(crate) spec: CleanupSpec,
     pub(crate) run_generation: u64,
@@ -716,7 +722,7 @@ async fn tail_while<T>(
 }
 
 /// Mirrors a cleanup log into the run's log, line by line.
-struct LogTail {
+pub(crate) struct LogTail {
     /// Read handle positioned after what was already mirrored.
     file: File,
     partial: Vec<u8>,
@@ -736,7 +742,19 @@ impl LogTail {
         })
     }
 
-    fn poll(&mut self, sink: &RunSink) {
+    /// Mirrors a shim's cleanup log at `path` from `offset` on, past the header the shim wrote,
+    /// which stays out of the run's log; the log itself is left as it is.
+    pub(crate) fn attach(path: &Path, offset: u64) -> std::io::Result<Self> {
+        let mut file = File::open(path)?;
+        std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(offset))?;
+        Ok(Self {
+            file,
+            partial: Vec::new(),
+        })
+    }
+
+    /// Mirrors the lines written since the last poll.
+    pub(crate) fn poll(&mut self, sink: &RunSink) {
         let mut appended = Vec::new();
         if let Err(err) = self.file.read_to_end(&mut appended) {
             tracing::debug!(?err, "cannot read the cleanup log");
@@ -754,7 +772,8 @@ impl LogTail {
         }
     }
 
-    fn finish(mut self, sink: &RunSink) {
+    /// Mirrors what is left, a last line without its newline included.
+    pub(crate) fn finish(mut self, sink: &RunSink) {
         self.poll(sink);
         if !self.partial.is_empty() {
             emit(sink, &self.partial);
@@ -883,7 +902,7 @@ mod tests {
 
         let directory = tempfile::tempdir()?;
         let held = files_in(directory.path(), "db");
-        let holder = try_lock(&held.lock, Duration::ZERO)
+        let holder = try_lock(&held.lock, Duration::ZERO)?
             .ok_or_else(|| eyre::eyre!("the lock was taken"))?;
 
         // Recorded deadline later than the session's estimate
@@ -911,7 +930,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), wait).await???;
 
         // Recorded deadline already past
-        let mut holder = try_lock(&held.lock, Duration::ZERO)
+        let mut holder = try_lock(&held.lock, Duration::ZERO)?
             .ok_or_else(|| eyre::eyre!("the lock was taken"))?;
         holder.set_len(0)?;
         holder.rewind()?;

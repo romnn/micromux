@@ -299,3 +299,167 @@ fn fences_travel_to_the_service_shim() -> Result<(), String> {
     assert_eq!(parsed.fence.as_deref(), Some(fence));
     Ok(())
 }
+
+/// The environment variable that has a test run its scenario, which its own test sets only for a
+/// process of its own, see [`in_own_process`].
+const IN_OWN_PROCESS: &str = "MICROMUX_TEST_SHIM_IN_OWN_PROCESS";
+
+/// Runs the test `name` of this module in a process of its own, with a null stdin, and returns
+/// whether it passed.
+///
+/// The shim's stops reap every child of their process, and a stop that hit its own process
+/// group would end the test's process, which only a process of its own can tell.
+fn in_own_process(name: &str) -> eyre::Result<std::process::ExitStatus> {
+    Ok(std::process::Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            &format!("containment::shim::tests::{name}"),
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(IN_OWN_PROCESS, "1")
+        .stdin(Stdio::null())
+        .status()?)
+}
+
+/// Waits up to ten seconds for the pid that a process writes to `path`.
+fn pid_in(path: &Path) -> eyre::Result<i32> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(pid) = std::fs::read_to_string(path)
+            .ok()
+            .and_then(|pid| pid.trim().parse().ok())
+        {
+            return Ok(pid);
+        }
+        eyre::ensure!(
+            Instant::now() < deadline,
+            "{} was never written",
+            path.display()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Waits up to ten seconds for `pid` to be gone.
+fn gone(pid: i32) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_ok() {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    true
+}
+
+/// A command in a group of its own takes the stop's group signals alone when the process table
+/// cannot be read: the shim, which leads its own group and owns the cleanup that follows, survives
+/// them.
+#[test]
+fn the_group_stop_spares_the_shim() -> eyre::Result<()> {
+    let status = in_own_process("group_stop_in_a_group_the_shim_leads")?;
+
+    assert!(status.success(), "the stop ended the shim: {status}");
+    Ok(())
+}
+
+/// Stops a command that ignores the stop signal through its group, as a shim without a process
+/// table does, from a process that leads its own group as the shim does.
+///
+/// It runs only in the process of [`the_group_stop_spares_the_shim`].
+#[test]
+fn group_stop_in_a_group_the_shim_leads() -> eyre::Result<()> {
+    if std::env::var_os(IN_OWN_PROCESS).is_none() {
+        return Ok(());
+    }
+    rustix::process::setpgid(None, None)?;
+    let directory = tempfile::tempdir()?;
+    let mut command = std::process::Command::new("sh");
+    command
+        .args([
+            "-c",
+            "trap '' TERM; echo $$ > command.pid; while :; do sleep 0.05; done",
+        ])
+        .current_dir(directory.path());
+    let child = spawn(&mut command, Placement::OwnGroup)?;
+    pid_in(&directory.path().join("command.pid"))?;
+
+    let mut ended = None;
+    stop_group(
+        child,
+        Signal::SIGTERM,
+        Duration::from_millis(200),
+        None,
+        &mut ended,
+    );
+
+    assert!(
+        matches!(ended, Some(Ended::Signaled(signal)) if signal == Signal::SIGKILL as i32),
+        "{ended:?}"
+    );
+    Ok(())
+}
+
+/// The stop reaches a worker in the command's group that is no longer the shim's descendant, as
+/// one re-parented away from the shim on macOS is, through the group alone.
+#[test]
+fn the_stop_reaches_the_commands_group_beyond_the_shims_tree() -> eyre::Result<()> {
+    let status = in_own_process("stop_a_worker_re_parented_away")?;
+
+    assert!(status.success(), "the worker outlived the stop: {status}");
+    Ok(())
+}
+
+/// Starts a command whose worker stays in its group while its parent exits, which re-parents it
+/// away from this process, a subreaper of nothing, and stops the command.
+///
+/// It runs only in the process of [`the_stop_reaches_the_commands_group_beyond_the_shims_tree`].
+#[test]
+fn stop_a_worker_re_parented_away() -> eyre::Result<()> {
+    if std::env::var_os(IN_OWN_PROCESS).is_none() {
+        return Ok(());
+    }
+    let directory = tempfile::tempdir()?;
+    let mut command = std::process::Command::new("sh");
+    command
+        .args([
+            "-c",
+            indoc::indoc! {r"
+                sh -c 'echo $$ > worker.pid; exec sleep 60' &
+                while [ ! -s worker.pid ]; do sleep 0.01; done
+            "},
+        ])
+        .current_dir(directory.path());
+    let child = spawn(&mut command, Placement::OwnGroup)?;
+    let worker = pid_in(&directory.path().join("worker.pid"))?;
+    let mut ended = None;
+    while ended.is_none() {
+        reap(child.pid, &mut ended);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Linux tells the worker's parent; elsewhere the check is left out.
+    let worker_parent = std::fs::read_to_string(format!("/proc/{worker}/stat"))
+        .ok()
+        .and_then(|stat| {
+            let (_, fields) = stat.rsplit_once(')')?;
+            fields.split_whitespace().nth(1)?.parse::<i32>().ok()
+        });
+
+    clean_up(
+        Signal::SIGTERM,
+        Duration::from_secs(5),
+        None,
+        child,
+        &mut ended,
+    );
+    let worker_gone = gone(worker);
+    if !worker_gone {
+        let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(worker), Signal::SIGKILL);
+    }
+
+    // The worker left this process's tree, so only its group could reach it.
+    assert_ne!(worker_parent, i32::try_from(std::process::id()).ok());
+    assert!(worker_gone, "the worker outlived the stop");
+    Ok(())
+}

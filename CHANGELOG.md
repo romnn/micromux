@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **A service's cleanup is no longer lost when micromux dies as the service ends.** The
+  service's containment shim now runs the `cleanup` itself, and a restarted session waits for it.
 - **An attached TUI no longer mixes a restarted session's old log lines with the new session's
   lines.**
 - **A service that is slow to start no longer freezes the rest of the session.** A start that

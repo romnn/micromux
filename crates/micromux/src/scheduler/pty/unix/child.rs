@@ -13,12 +13,15 @@ use tokio::signal::unix::{Signal, SignalKind};
 
 use super::reaper::{Orphan, Reaper};
 use super::termination::{LeaderIdentity, ProcessTarget};
-use crate::containment::{Lifecycle, PendingStart};
+use crate::containment::{Lifecycle, PendingStart, Report};
 use crate::scheduler::pty::{ChildEvent, Error};
 use crate::scheduler::{RunId, ServiceID};
 
 /// How long a shim may take past the grace period to kill what is left and exit, which takes it
-/// milliseconds, before it is force-killed itself.
+/// milliseconds, before its stop is overdue.
+///
+/// An overdue shim is force-killed itself, unless it may own the run's cleanup, see the
+/// [run's task](super::super::run).
 const SHIM_STOP_MARGIN: Duration = Duration::from_secs(5);
 
 /// What a launch registers with the runtime before its child exists, since a registration that
@@ -62,7 +65,7 @@ enum Owner {
     /// A containment shim, which stops the service's processes itself.
     ///
     /// The shim reads the channel's end of file as the supervisor's death too, after which it
-    /// also runs the service's cleanup.
+    /// also runs the service's cleanup, as a shim that owns the cleanup always does.
     Contained(Lifecycle),
 }
 
@@ -116,8 +119,8 @@ impl RunChild {
         }
     }
 
-    /// Waits for the child's next event: while `report` asks for it, the report of a contained
-    /// run's shim, and else the child's exit, after which it is reaped.
+    /// Waits for the child's next event: while `report` asks for it, the next report of a
+    /// contained run's shim, and else the child's exit, after which it is reaped.
     ///
     /// It is cancel safe, and once the child exited it never returns again.
     pub(in crate::scheduler::pty) async fn next(&mut self, report: bool) -> ChildEvent {
@@ -164,13 +167,15 @@ impl RunChild {
         }
     }
 
-    /// Reads what is left of a contained run's report once the shim was reaped, see
+    /// Reads the next report a contained run's shim queued, once the shim was reaped, see
     /// [`Lifecycle::report_after_exit`]; `None` for a direct child.
-    pub(in crate::scheduler::pty) fn report_after_exit(&mut self) -> Option<std::io::Result<()>> {
+    pub(in crate::scheduler::pty) fn report_after_exit(
+        &mut self,
+    ) -> Option<std::io::Result<Report>> {
         self.lifecycle().map(Lifecycle::report_after_exit)
     }
 
-    /// Asks the child to stop, and returns the deadline for its force kill.
+    /// Asks the child to stop, and returns the deadline past which its stop is overdue.
     ///
     /// The shim of a contained run stops the service itself, so the supervisor signals nothing.
     pub(in crate::scheduler::pty) async fn stop(

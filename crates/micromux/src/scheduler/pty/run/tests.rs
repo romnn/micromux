@@ -1,5 +1,6 @@
-//! A run's task on its own, with direct launches and with contained ones under a stand-in shim
-//! whose report a test holds back.
+//! A run's task on its own, with direct launches and with contained ones under stand-in shims
+//! whose reports a test holds back: one from before the shim owned the cleanup, and one that owns
+//! it.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -24,8 +25,8 @@ use crate::test_util::{service_config, spanned_string};
 /// whose command exits at once does.
 /// For `failed-stay` it stays after its `failed` report, ignoring its channel, as a suspended shim
 /// would.
-/// Otherwise it waits for its channel's end of file, which it records as `closed` before it
-/// exits.
+/// Otherwise it waits for its channel's end of file, keeping what it read before in `received`,
+/// and records the end of file as `closed` before it exits.
 /// It ignores its terminal's hangup, which a closed terminal sends the session leader.
 const SHIM: &str = indoc::indoc! {r#"
     for fd; do :; done
@@ -41,8 +42,61 @@ const SHIM: &str = indoc::indoc! {r#"
         failed) printf '\002\002\000\000\000' >&"$fd"; exit 127 ;;
         failed-stay) printf '\002\002\000\000\000' >&"$fd"; exec sleep 60 ;;
     esac
-    cat <&"$fd" > /dev/null
+    cat <&"$fd" > received
     echo closed >> "$SHIM_LOG"
+"#};
+
+/// A stand-in for a shim that owns the cleanup, which `bash` runs as `__shim` as [`SHIM`].
+///
+/// It records its pid, and in `$SHIM_LOG` each request it reads (`offer`, `stop`, `go`, or
+/// `closed` for an end of file), then waits while `$SHIM_HOLD` exists, and reports a start that
+/// owns the cleanup.
+/// Its service ends on the request it reads next, or on its own once `end` exists when
+/// `$SHIM_ENDS_ON_ITS_OWN` is set, with exit code 3, which it reports.
+/// Then it reads the go, and cleans up: with a log, it writes the header
+/// `micromux: cleanup after run 1` and reports it, then the output `line one` and `line two`, the
+/// latter without a newline.
+/// It waits while `hold-cleanup` exists, reports that the cleanup exited with 0, and records
+/// `done`.
+/// It ignores its terminal's hangup and its stop signals, and lives on when the supervisor's end
+/// closes, as the shim does.
+const OWNING_SHIM: &str = indoc::indoc! {r#"
+    for fd; do :; done
+    log_file=
+    while [ $# -gt 0 ]; do
+        if [ "$1" = --cleanup-log ]; then log_file=$2; fi
+        shift
+    done
+    echo $$ > "$SHIM_PID"
+    trap '' HUP TERM INT PIPE
+    request() {
+        case "$(dd bs=9 count=1 <&"$fd" 2>/dev/null | od -An -tu1 | awk '{ print $1 }')" in
+            1) echo offer ;;
+            2) echo stop ;;
+            3) echo go ;;
+            '') echo closed ;;
+            *) echo unknown ;;
+        esac >> "$SHIM_LOG"
+    }
+    request
+    while [ -e "$SHIM_HOLD" ]; do sleep 0.01; done
+    printf '\003\000\000\000\000' >&"$fd"
+    if [ -n "$SHIM_ENDS_ON_ITS_OWN" ]; then
+        while [ ! -e end ]; do sleep 0.01; done
+    else
+        request
+    fi
+    printf '\004\003\000\000\000' >&"$fd"
+    request
+    if [ -n "$log_file" ]; then
+        header='micromux: cleanup after run 1'
+        echo "$header" > "$log_file"
+        printf "\\005\\$(printf %03o $((${#header} + 1)))\\000\\000\\000" >&"$fd"
+        printf 'line one\nline two' >> "$log_file"
+    fi
+    while [ -e hold-cleanup ]; do sleep 0.01; done
+    printf '\006\000\000\000\000' >&"$fd"
+    echo done >> "$SHIM_LOG"
 "#};
 
 /// The program the run's task starts its shim with.
@@ -55,8 +109,17 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> eyre::Result<Self> {
+        Self::with_shim(SHIM)
+    }
+
+    /// A fixture whose shim owns the cleanup, see [`OWNING_SHIM`].
+    fn owning() -> eyre::Result<Self> {
+        Self::with_shim(OWNING_SHIM)
+    }
+
+    fn with_shim(shim: &str) -> eyre::Result<Self> {
         let dir = tempfile::tempdir()?;
-        std::fs::write(dir.path().join("__shim"), SHIM)?;
+        std::fs::write(dir.path().join("__shim"), shim)?;
         Ok(Self { dir })
     }
 
@@ -112,13 +175,19 @@ impl Fixture {
     fn read(&self, name: &str) -> String {
         std::fs::read_to_string(self.path(name)).unwrap_or_default()
     }
+
+    /// Creates the file `name`.
+    fn touch(&self, name: &str) -> eyre::Result<()> {
+        Ok(std::fs::write(self.path(name), "")?)
+    }
 }
 
-/// A run's task, with the queue of its notices.
+/// A run's task, with the queue of its notices and the session's model.
 struct Run {
     events_rx: mpsc::UnboundedReceiver<ProcessEvent>,
     terminate: CancellationToken,
     task: tokio::task::JoinHandle<()>,
+    model: crate::model::SessionModelReader,
 }
 
 /// Spawns the run of `service`, under the stand-in shim when `contained`.
@@ -134,7 +203,8 @@ fn run(service: Service, contained: bool) -> Run {
 /// `launch_deadline`.
 fn run_by(service: Service, contained: bool, launch_deadline: tokio::time::Instant) -> Run {
     let (events_tx, events_rx) = mpsc::unbounded_channel();
-    let (_reader, writer) = crate::model::new([crate::test_util::initial_model_entry(&service.id)]);
+    let (model, writer) = crate::model::new([crate::test_util::initial_model_entry(&service.id)]);
+    writer.begin_run(&service.id, 1);
     let terminate = CancellationToken::new();
     let task = spawn_run(RunParams {
         sink: writer.run_sink(&service.id, 1),
@@ -152,6 +222,7 @@ fn run_by(service: Service, contained: bool, launch_deadline: tokio::time::Insta
         events_rx,
         terminate,
         task,
+        model,
     }
 }
 
@@ -159,15 +230,37 @@ fn run_by(service: Service, contained: bool, launch_deadline: tokio::time::Insta
 async fn until_end(run: &mut Run) -> eyre::Result<(Vec<ProcessEvent>, RunEnd)> {
     let mut events = Vec::new();
     loop {
+        match next_event(run).await? {
+            ProcessEvent::Exited { end, .. } => return Ok((events, end)),
+            event => events.push(event),
+        }
+    }
+}
+
+/// Receives the run's next notice, apart from its reader's end, which is not the run's.
+async fn next_event(run: &mut Run) -> eyre::Result<ProcessEvent> {
+    loop {
         let event = tokio::time::timeout(Duration::from_secs(20), run.events_rx.recv())
             .await?
             .ok_or_eyre("the run ended without reporting it")?;
-        match event {
-            ProcessEvent::Exited { end, .. } => return Ok((events, end)),
-            // The reader's end is not the run's.
-            ProcessEvent::LogReaderFinished { .. } => {}
-            event => events.push(event),
+        if !matches!(event, ProcessEvent::LogReaderFinished { .. }) {
+            return Ok(event);
         }
+    }
+}
+
+/// Receives the run's notices until the one that `wanted` matches, and returns those before it.
+async fn until(
+    run: &mut Run,
+    wanted: impl Fn(&ProcessEvent) -> bool,
+) -> eyre::Result<Vec<ProcessEvent>> {
+    let mut events = Vec::new();
+    loop {
+        let event = next_event(run).await?;
+        if wanted(&event) {
+            return Ok(events);
+        }
+        events.push(event);
     }
 }
 
@@ -209,6 +302,25 @@ fn reaped(pid: i32) -> bool {
 /// Whether `event` is a start report.
 fn is_started(event: &ProcessEvent) -> bool {
     matches!(event, ProcessEvent::Started { .. })
+}
+
+/// Whether `event` reports the start of the run's cleanup.
+fn is_cleanup_started(event: &ProcessEvent) -> bool {
+    matches!(event, ProcessEvent::CleanupStarted { .. })
+}
+
+/// Whether `event` reports the run's stop.
+fn is_killed(event: &ProcessEvent) -> bool {
+    matches!(event, ProcessEvent::Killed { .. })
+}
+
+/// The outcome of a cleanup that exited with 0.
+fn cleaned() -> crate::cleanup::CleanupOutcome {
+    crate::cleanup::CleanupOutcome {
+        exit_code: Some(0),
+        timed_out: false,
+        error: None,
+    }
 }
 
 /// A run stopped before its launch spawned anything never spawns, and ends without a process or
@@ -298,11 +410,15 @@ async fn a_started_report_after_a_stop_runs_the_cleanup_once() -> eyre::Result<(
 
 /// A shim that never reports and outstays its stop is force-killed, after which its run runs no
 /// cleanup.
+///
+/// Its service has no cleanup, so the shim was offered none and its stop's watchdog is lethal.
 #[tokio::test]
 async fn a_shim_killed_without_a_report_runs_no_cleanup() -> eyre::Result<()> {
     let fixture = Fixture::new()?;
     fixture.hold()?;
-    let mut run = run(fixture.service("silent", "sleep 60", "none")?, true);
+    let mut service = fixture.service("silent", "sleep 60", "none")?;
+    service.spec.cleanup = None;
+    let mut run = run(service, true);
     let shim = pid_in(&fixture.path("shim-pid")).await?;
 
     run.terminate.cancel();
@@ -586,5 +702,279 @@ fn a_contained_run_that_loses_its_task_leaves_its_shim_to_stop_unsignalled() -> 
             assert_eq!(fixture.read("shim-log"), "closed\n", "{context}");
         }
     }
+    Ok(())
+}
+
+/// A probe that runs until it is stopped, and records its pid in `probe-pid`.
+///
+/// It leaves a process in a group of its own, whose pid is in `holder-pid`, that holds the
+/// probe's output open, so the probe ends only once its output's drain timed out, a quarter of a
+/// second after the probe's process was killed.
+fn probe_until_stopped() -> crate::HealthcheckSpec {
+    crate::HealthcheckSpec {
+        test: [
+            "bash",
+            "-c",
+            "echo $$ > probe-pid; set -m; sleep 60 & echo $! > holder-pid; exec sleep 60",
+        ]
+        .map(str::to_string)
+        .to_vec(),
+        timeout: Duration::from_secs(60),
+        ..crate::HealthcheckSpec::default()
+    }
+}
+
+/// Waits until the shim logged the go, and returns whether the run's probe had ended by then,
+/// as its finished attempt in the model tells; then kills the probe's output holder.
+async fn probe_ended_at_the_go(fixture: &Fixture, run: &Run, id: &str) -> eyre::Result<bool> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !fixture.read("shim-log").lines().any(|line| line == "go") {
+        eyre::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "the shim never got the go"
+        );
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    let ended = run
+        .model
+        .healthchecks(id)
+        .last()
+        .is_some_and(|attempt| attempt.result.is_some());
+    let holder = pid_in(&fixture.path("holder-pid")).await?;
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(holder),
+        nix::sys::signal::Signal::SIGKILL,
+    )?;
+    Ok(ended)
+}
+
+/// Only a contained service with a cleanup is offered it: the shim of one without finds nothing
+/// on its channel before the stop.
+#[tokio::test]
+async fn only_a_service_with_a_cleanup_is_offered_it() -> eyre::Result<()> {
+    let with = Fixture::new()?;
+    let mut with_run = run(with.service("with", "sleep 60", "started")?, true);
+    let without = Fixture::new()?;
+    let mut service = without.service("without", "sleep 60", "started")?;
+    service.spec.cleanup = None;
+    let mut without_run = run(service, true);
+
+    for run in [&mut with_run, &mut without_run] {
+        until(run, is_started).await?;
+        run.terminate.cancel();
+        until_end(run).await?;
+    }
+
+    // The offer is its tag, then the run's generation, 1, in native byte order.
+    let mut offer = vec![1];
+    offer.extend(1_u64.to_ne_bytes());
+    assert_eq!(std::fs::read(with.path("received"))?, offer);
+    assert_eq!(std::fs::read(without.path("received"))?, Vec::<u8>::new());
+    Ok(())
+}
+
+/// A stop before the start report closes the channel, which a shim from before the offer reads as
+/// the stop, and which leaves a shim that owns the cleanup to run it without a go.
+/// Such a shim may own the cleanup, so its stop's watchdog never kills it, not even past the
+/// margin that a shim without the cleanup gets.
+#[tokio::test]
+async fn a_stop_before_the_start_closes_the_channel_and_spares_the_owner() -> eyre::Result<()> {
+    let fixture = Fixture::owning()?;
+    fixture.hold()?;
+    let mut run = run(fixture.service("early", "sleep 60", "")?, true);
+    let shim = pid_in(&fixture.path("shim-pid")).await?;
+
+    // The stop comes before the shim's start report, which it holds past the old margin of the
+    // grace period and five seconds.
+    run.terminate.cancel();
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    let killed_early = nix::sys::signal::kill(nix::unistd::Pid::from_raw(shim), None).is_err();
+    fixture.release()?;
+    let (events, end) = until_end(&mut run).await?;
+
+    assert!(!killed_early, "the shim was killed before its start report");
+    // The shim read the stop as an end of file, and so its go.
+    assert_eq!(fixture.read("shim-log"), "offer\nclosed\nclosed\ndone\n");
+    assert!(
+        !events.iter().any(is_started),
+        "a stopped run reported its start"
+    );
+    assert!(events.iter().any(is_cleanup_started), "{events:?}");
+    assert_eq!(end.exit_code, Some(3));
+    assert_eq!(end.cleanup, Some(cleaned()));
+    assert!(reaped(shim), "the shim was not reaped");
+    Ok(())
+}
+
+/// A stop after the start report of a shim that owns the cleanup is a request that keeps the
+/// channel open, and the go follows once the run's probe ended.
+#[tokio::test]
+async fn a_stop_after_the_start_is_a_request_and_the_go_follows_the_probe() -> eyre::Result<()> {
+    let fixture = Fixture::owning()?;
+    let mut service = fixture.service("stopped", "sleep 60", "")?;
+    service.spec.healthcheck = Some(probe_until_stopped());
+    let mut run = run(service, true);
+    let shim = pid_in(&fixture.path("shim-pid")).await?;
+    let started = until(&mut run, is_started).await?;
+    pid_in(&fixture.path("probe-pid")).await?;
+
+    run.terminate.cancel();
+    let probe_ended = probe_ended_at_the_go(&fixture, &run, "stopped").await?;
+    let (events, end) = until_end(&mut run).await?;
+
+    assert!(started.is_empty(), "{started:?}");
+    assert!(probe_ended, "the go came before the probe ended");
+    assert_eq!(fixture.read("shim-log"), "offer\nstop\ngo\ndone\n");
+    let killed = events.iter().position(is_killed);
+    let cleanup_started = events.iter().position(is_cleanup_started);
+    assert!(killed.is_some() && killed < cleanup_started, "{events:?}");
+    assert_eq!(end.exit_code, Some(3));
+    assert_eq!(end.cleanup, Some(cleaned()));
+    assert!(reaped(shim), "the shim was not reaped");
+    Ok(())
+}
+
+/// A service that ends on its own under a shim that owns the cleanup reads as stopping at once,
+/// while the cleanup still runs, and the go reaches the shim only once the probe ended.
+#[tokio::test]
+async fn a_service_that_ends_on_its_own_is_cleaned_up_after_its_probe() -> eyre::Result<()> {
+    let fixture = Fixture::owning()?;
+    let mut service = fixture.service("ending", "sleep 60", "")?;
+    service.spec.healthcheck = Some(probe_until_stopped());
+    service
+        .spec
+        .environment
+        .insert("SHIM_ENDS_ON_ITS_OWN".to_string(), "1".to_string());
+    let mut run = run(service, true);
+    let shim = pid_in(&fixture.path("shim-pid")).await?;
+    until(&mut run, is_started).await?;
+    pid_in(&fixture.path("probe-pid")).await?;
+
+    // The service ends while its probe runs, and the cleanup holds.
+    fixture.touch("hold-cleanup")?;
+    fixture.touch("end")?;
+    let before = until(&mut run, is_cleanup_started).await?;
+    let probe_ended = probe_ended_at_the_go(&fixture, &run, "ending").await?;
+    let cleaning = fixture.read("shim-log");
+    std::fs::remove_file(fixture.path("hold-cleanup"))?;
+    let (after, end) = until_end(&mut run).await?;
+
+    // The scheduler learned of the cleanup while it ran, not once the shim was reaped.
+    assert_eq!(cleaning, "offer\ngo\n");
+    assert!(probe_ended, "the go came before the probe ended");
+    assert!(!before.iter().any(is_killed), "{before:?}");
+    assert!(after.is_empty(), "{after:?}");
+    assert_eq!(fixture.read("shim-log"), "offer\ngo\ndone\n");
+    assert_eq!(end.exit_code, Some(3));
+    assert_eq!(end.cleanup, Some(cleaned()));
+    assert!(reaped(shim), "the shim was not reaped");
+    Ok(())
+}
+
+/// A shim that owns the cleanup is never killed by its stop's watchdog, which only reports the
+/// overrun, even past the whole budget of the stop and the cleanup.
+#[tokio::test]
+async fn an_owned_cleanup_past_its_budget_is_left_to_finish() -> eyre::Result<()> {
+    let fixture = Fixture::owning()?;
+    let mut service = fixture.service("slow", "sleep 60", "")?;
+    // The shortest budget: the grace period, the probe's stop, the cleanup's timeout, and the
+    // fixed margins, about 17 seconds.
+    if let Some(cleanup) = &mut service.spec.cleanup {
+        cleanup.timeout = Duration::from_millis(100);
+    }
+    let mut run = run(service, true);
+    let shim = pid_in(&fixture.path("shim-pid")).await?;
+    until(&mut run, is_started).await?;
+
+    fixture.touch("hold-cleanup")?;
+    run.terminate.cancel();
+    until(&mut run, is_cleanup_started).await?;
+    tokio::time::sleep(Duration::from_secs(19)).await;
+    let killed = nix::sys::signal::kill(nix::unistd::Pid::from_raw(shim), None).is_err();
+    std::fs::remove_file(fixture.path("hold-cleanup"))?;
+    let (_, end) = until_end(&mut run).await?;
+
+    assert!(
+        !killed,
+        "the watchdog killed the shim that owns the cleanup"
+    );
+    assert_eq!(fixture.read("shim-log"), "offer\nstop\ngo\ndone\n");
+    assert_eq!(end.cleanup, Some(cleaned()));
+    assert!(reaped(shim), "the shim was not reaped");
+    Ok(())
+}
+
+/// The cleanup's log is mirrored into the run's log from past the header that the shim wrote,
+/// whole before the run's end, and left as it is: never truncated by the supervisor, and never
+/// opened before the shim wrote the header, while it held the previous cleanup's output.
+#[tokio::test]
+async fn the_cleanup_log_is_mirrored_whole_from_its_header() -> eyre::Result<()> {
+    let fixture = Fixture::owning()?;
+    let mut service = fixture.service("logged", "sleep 60", "")?;
+    if let Some(cleanup) = &mut service.spec.cleanup {
+        cleanup.files = Some(crate::spec::CleanupFiles {
+            log: fixture.path("cleanup.log"),
+            lock: fixture.path("cleanup.lock"),
+        });
+    }
+    service
+        .spec
+        .environment
+        .insert("SHIM_ENDS_ON_ITS_OWN".to_string(), "1".to_string());
+    std::fs::write(fixture.path("cleanup.log"), "old output\n")?;
+    fixture.touch("end")?;
+    let mut run = run(service, true);
+
+    let (_, end) = until_end(&mut run).await?;
+    let mirrored = run
+        .model
+        .logs("logged", None)
+        .into_iter()
+        .map(|line| line.line)
+        .filter(|line| line.starts_with("[cleanup]"))
+        .collect::<Vec<_>>();
+
+    assert_eq!(mirrored, ["[cleanup] line one", "[cleanup] line two"]);
+    assert_eq!(
+        fixture.read("cleanup.log"),
+        "micromux: cleanup after run 1\nline one\nline two"
+    );
+    assert_eq!(end.cleanup, Some(cleaned()));
+    Ok(())
+}
+
+/// A run whose task is lost while the supervisor lives on ends its probe, and leaves the cleanup
+/// to the shim that owns it, which reads the closed channel as the stop and as the go.
+#[tokio::test]
+async fn a_lost_run_ends_its_probe_and_leaves_the_cleanup_to_its_owner() -> eyre::Result<()> {
+    let fixture = Fixture::owning()?;
+    let mut service = fixture.service("lost-owner", "sleep 60", "")?;
+    service.spec.healthcheck = Some(probe_until_stopped());
+    let mut run = run(service, true);
+    let shim = pid_in(&fixture.path("shim-pid")).await?;
+    until(&mut run, is_started).await?;
+    let probe = pid_in(&fixture.path("probe-pid")).await?;
+
+    run.task.abort();
+    let aborted = (&mut run.task).await;
+    // The probe's teardown runs on the runtime, which this test's waits leave free.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while nix::sys::signal::kill(nix::unistd::Pid::from_raw(probe), None).is_ok()
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let probe_gone = nix::sys::signal::kill(nix::unistd::Pid::from_raw(probe), None).is_err();
+    let shim_reaped = reaped(shim);
+    let holder = pid_in(&fixture.path("holder-pid")).await?;
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(holder),
+        nix::sys::signal::Signal::SIGKILL,
+    )?;
+
+    assert!(aborted.is_err_and(|err| err.is_cancelled()));
+    assert!(probe_gone, "the lost run's probe still runs");
+    assert!(shim_reaped, "the shim was not reaped");
+    assert_eq!(fixture.read("shim-log"), "offer\nclosed\nclosed\ndone\n");
     Ok(())
 }

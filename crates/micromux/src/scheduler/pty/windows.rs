@@ -314,7 +314,7 @@ impl RunChild {
         reason = "the Unix child of a contained run reads its shim's report; one signature keeps \
                   the caller portable"
     )]
-    pub(super) fn report_after_exit(&mut self) -> Option<io::Result<()>> {
+    pub(super) fn report_after_exit(&mut self) -> Option<io::Result<crate::containment::Report>> {
         None
     }
 

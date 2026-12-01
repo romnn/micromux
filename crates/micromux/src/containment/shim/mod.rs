@@ -13,10 +13,21 @@ use std::time::{Duration, Instant};
 use nix::sys::signal::Signal;
 use rustix::process::{Pid, WaitOptions, WaitStatus};
 
-use super::lifecycle::{self, ShimEnd};
+use super::lifecycle::{self, Request, ShimEnd};
 use super::{CLEANUP_VARIABLE_PREFIX, COMMAND_VARIABLE_PREFIX};
 use crate::cleanup::{CLEANUP_STOP_GRACE, EXIT_TIMED_OUT, Ending};
 use crate::process_tree::{self, Descendant};
+
+/// Writes a diagnostic line to the shim's stderr, the service's terminal, as `eprintln!` does.
+///
+/// It drops a line that cannot be written, where `eprintln!` panics: once the supervisor died, the
+/// terminal has hung up, and the shim still has the service's teardown and the cleanup to finish.
+macro_rules! diagnose {
+    ($($arg:tt)*) => {{
+        // Nobody is left to read a diagnostic that cannot be written.
+        let _ = writeln!(std::io::stderr(), $($arg)*);
+    }};
+}
 
 #[cfg(test)]
 mod tests;
@@ -64,7 +75,7 @@ pub(super) unsafe fn run_shim(args: impl Iterator<Item = OsString>) -> i32 {
     )]
     let closed = unsafe { crate::child_process::close_inherited_fds(keep) };
     if let Err(err) = closed {
-        eprintln!("micromux shim: cannot close inherited fds: {err}");
+        diagnose!("micromux shim: cannot close inherited fds: {err}");
         return EXIT_CANNOT_RUN;
     }
     match invocation {
@@ -80,7 +91,7 @@ pub(super) unsafe fn run_shim(args: impl Iterator<Item = OsString>) -> i32 {
                     match adopted {
                         Ok(lifecycle) => Some(lifecycle),
                         Err(err) => {
-                            eprintln!("micromux shim: cannot use the lifecycle channel: {err}");
+                            diagnose!("micromux shim: cannot use the lifecycle channel: {err}");
                             return EXIT_USAGE;
                         }
                     }
@@ -91,7 +102,7 @@ pub(super) unsafe fn run_shim(args: impl Iterator<Item = OsString>) -> i32 {
         }
         Ok(Invocation::CleanupOnly(args)) => run_cleanup_only(&args),
         Err(message) => {
-            eprintln!("micromux shim: {message}");
+            diagnose!("micromux shim: {message}");
             EXIT_USAGE
         }
     }
@@ -100,7 +111,8 @@ pub(super) unsafe fn run_shim(args: impl Iterator<Item = OsString>) -> i32 {
 /// What a shim invocation asks for.
 #[derive(Debug)]
 enum Invocation {
-    /// Run a service or probe command and clean up after it should the supervisor die.
+    /// Run a service or probe command and clean up after it, when the supervisor dies or offers
+    /// the shim the service's cleanup.
     Supervise(ShimArgs),
     /// Run a service's cleanup after one of its processes exited.
     CleanupOnly(CleanupOnlyArgs),
@@ -113,7 +125,8 @@ struct ShimArgs {
     grace: Duration,
     program: OsString,
     args: Vec<OsString>,
-    /// The service's cleanup, which the shim runs itself once the supervisor is gone.
+    /// The service's cleanup, which the shim runs itself once the supervisor is gone, and always
+    /// once the supervisor offered it.
     cleanup: Option<Cleanup>,
     /// The variables that carried the commands, which neither command inherits.
     carriers: Vec<OsString>,
@@ -289,9 +302,35 @@ struct Received {
 enum Supervisor {
     /// Over the lifecycle channel; the supervisor sends the service no signal itself.
     Channel(ShimEnd),
+    /// Over the lifecycle channel, from a supervisor that offered the shim the service's cleanup,
+    /// which the shim then owns; the run's generation names the run in the cleanup's log.
+    Offered {
+        lifecycle: ShimEnd,
+        run_generation: u64,
+    },
     /// By signalling the process group itself, as a supervisor from before the channel does,
     /// with when the shim received that signal.
     Legacy { stop_signalled: Option<Instant> },
+}
+
+impl Supervisor {
+    /// The shim's end of the lifecycle channel, unless the supervisor is from before it.
+    fn lifecycle(&self) -> Option<&ShimEnd> {
+        match self {
+            Self::Channel(lifecycle) | Self::Offered { lifecycle, .. } => Some(lifecycle),
+            Self::Legacy { .. } => None,
+        }
+    }
+}
+
+/// What ended the shim's watch over the command.
+enum Watch {
+    /// The command exited on its own, and nothing asked for the stop.
+    Exited,
+    /// The stop was asked for, the supervisor is gone, or the terminal hung up.
+    ///
+    /// `supervisor_gone` already tells that the shim saw a different parent.
+    Stop { supervisor_gone: bool },
 }
 
 /// Runs a service's or probe's command and stops its processes when asked to, when its
@@ -299,27 +338,71 @@ enum Supervisor {
 ///
 /// `lifecycle` is the shim's end of the lifecycle channel, which a supervisor from before the
 /// channel does not pass.
+/// A shim whose supervisor offered it the service's cleanup also runs the cleanup, see
+/// [`finish_owned`].
 fn run(args: &ShimArgs, lifecycle: Option<ShimEnd>) -> i32 {
     let (sender, signals) = mpsc::channel();
-    let Started {
-        child,
-        fence: _fence,
-    } = match start(args, lifecycle.as_ref(), sender) {
-        Ok(started) => started,
-        Err(status) => return status,
-    };
     let mut supervisor = match lifecycle {
-        Some(lifecycle) => Supervisor::Channel(lifecycle),
+        Some(mut lifecycle) => match lifecycle.offer().filter(|_| args.cleanup.is_some()) {
+            Some(run_generation) => Supervisor::Offered {
+                lifecycle,
+                run_generation,
+            },
+            None => Supervisor::Channel(lifecycle),
+        },
         None => Supervisor::Legacy {
             stop_signalled: None,
         },
     };
+    let Started {
+        child,
+        fence: _fence,
+        lock,
+    } = match start(args, &mut supervisor, sender) {
+        Ok(started) => started,
+        Err(status) => return status,
+    };
+    let mut ended = None;
+    let watch = watch(args, &mut supervisor, child, &signals, &mut ended);
+    // A natural exit and a stop reach the same cleanup.
+    if let (
+        Supervisor::Offered {
+            lifecycle,
+            run_generation,
+        },
+        Some(cleanup),
+    ) = (&mut supervisor, &args.cleanup)
+    {
+        return finish_owned(Owned {
+            args,
+            cleanup,
+            lifecycle,
+            run_generation: *run_generation,
+            lock: lock.as_ref(),
+            child,
+            ended: &mut ended,
+        });
+    }
+    if let Watch::Stop { supervisor_gone } = watch {
+        stop(args, &supervisor, supervisor_gone, child, &mut ended);
+    }
+    status(ended)
+}
+
+/// Forwards the signals other processes send to the shim, reaps, and returns once the command
+/// exited on its own or the stop is due.
+fn watch(
+    args: &ShimArgs,
+    supervisor: &mut Supervisor,
+    child: Workload,
+    signals: &mpsc::Receiver<Received>,
+    ended: &mut Option<Ended>,
+) -> Watch {
     // Only a terminal hangs up; healthchecks run without one.
     let terminal = std::io::stdin().is_terminal();
     let own_pid = i32::try_from(std::process::id()).ok();
     let hung_up = || terminal && hung_up(std::io::stdin().as_fd());
 
-    let mut ended = None;
     loop {
         match signals.recv_timeout(POLL_INTERVAL) {
             Ok(Received { signal, sender }) => {
@@ -327,7 +410,7 @@ fn run(args: &ShimArgs, lifecycle: Option<ShimEnd>) -> i32 {
                     sender.is_some_and(|sender| u32::try_from(sender) == Ok(args.supervisor));
                 // The kernel's hangup signal can name the dying supervisor as its sender on
                 // some systems, so a signal that comes with a hangup is never the stop.
-                if let Supervisor::Legacy { stop_signalled } = &mut supervisor
+                if let Supervisor::Legacy { stop_signalled } = supervisor
                     && from_supervisor
                     && signal == args.stop_signal
                     && !hung_up()
@@ -338,10 +421,10 @@ fn run(args: &ShimArgs, lifecycle: Option<ShimEnd>) -> i32 {
                     && !sender.is_some_and(in_own_group)
                     && signal != Signal::SIGCHLD
                     && ended.is_none()
-                    && let Some(child) = child
+                    && let Some(pid) = child.pid
                 {
                     let _ = nix::sys::signal::kill(
-                        nix::unistd::Pid::from_raw(child.as_raw_nonzero().get()),
+                        nix::unistd::Pid::from_raw(pid.as_raw_nonzero().get()),
                         signal,
                     );
                 }
@@ -350,43 +433,123 @@ fn run(args: &ShimArgs, lifecycle: Option<ShimEnd>) -> i32 {
             // The signal watcher ended; keep polling at the same pace.
             Err(mpsc::RecvTimeoutError::Disconnected) => std::thread::sleep(POLL_INTERVAL),
         }
-        let _ = reap(child, &mut ended);
+        let _ = reap(child.pid, ended);
 
         // The stop request, the supervisor's death and the hangup are all checked here, so
         // whichever comes first enters the one stop.
-        let stop_requested = match &supervisor {
+        let stop_requested = match supervisor {
             Supervisor::Channel(lifecycle) => lifecycle.stop_requested(),
+            Supervisor::Offered { lifecycle, .. } => matches!(
+                lifecycle.next_request(),
+                Some(Request::Stop | Request::Closed)
+            ),
             Supervisor::Legacy { .. } => false,
         };
         let supervisor_gone = !supervisor_alive(args.supervisor);
         if stop_requested || supervisor_gone || hung_up() {
-            stop(args, &supervisor, supervisor_gone, child, &mut ended);
-            return status(ended);
+            return Watch::Stop { supervisor_gone };
         }
         if ended.is_some() {
-            return status(ended);
+            return Watch::Exited;
         }
+    }
+}
+
+/// A command the shim started, and the process group that its stop reaches.
+#[derive(Debug, Clone, Copy)]
+struct Workload {
+    pid: Option<Pid>,
+    /// The command's process group, which the stop sweeps along with the shim's descendants: one
+    /// of its own, or the shim's when the shim leads it; `None` when the command shares a group
+    /// that the shim does not lead.
+    group: Option<u32>,
+}
+
+/// Where a command the shim starts runs.
+#[derive(Debug, Clone, Copy)]
+enum Placement {
+    /// In the shim's process group, which a supervisor from before the shim owned the cleanup
+    /// signals, or kills as a whole.
+    SharedGroup,
+    /// In a process group of its own, so no stop of the command signals the shim, which owns the
+    /// cleanup that follows.
+    /// On the shim's terminal it is the foreground group, which the terminal's signals reach.
+    OwnGroup,
+}
+
+/// Spawns `command` where `placement` says.
+fn spawn(command: &mut std::process::Command, placement: Placement) -> std::io::Result<Workload> {
+    if let Placement::OwnGroup = placement {
+        lead_own_group(command);
+    }
+    let child = command.spawn()?;
+    let group = match placement {
+        Placement::OwnGroup => Some(child.id()),
+        // The shim's group is the command's only when the shim leads it, as the session leader
+        // of a PTY or a probe in a group of its own does; otherwise it is the caller's.
+        Placement::SharedGroup => (rustix::process::getpgrp() == rustix::process::getpid())
+            .then(|| u32::try_from(rustix::process::getpgrp().as_raw_nonzero().get()).ok())
+            .flatten(),
+    };
+    Ok(Workload {
+        pid: i32::try_from(child.id()).ok().and_then(Pid::from_raw),
+        group,
+    })
+}
+
+/// Has `command` lead a process group of its own, and on the shim's terminal makes that group
+/// the foreground group, so the terminal's signals, such as an interrupt typed into it, reach the
+/// command as they do in a group it shares with the shim.
+fn lead_own_group(command: &mut std::process::Command) {
+    use nix::sys::signal::{SigSet, SigmaskHow, sigprocmask};
+
+    let hook = || -> std::io::Result<()> {
+        rustix::process::setpgid(None, None)?;
+        if rustix::termios::isatty(rustix::stdio::stdin()) {
+            // A background group that takes the terminal gets `SIGTTOU`, which would stop the
+            // command before its exec.
+            let mut ttou = SigSet::empty();
+            ttou.add(Signal::SIGTTOU);
+            let mut previous = SigSet::empty();
+            sigprocmask(SigmaskHow::SIG_BLOCK, Some(&ttou), Some(&mut previous))?;
+            let foreground =
+                rustix::termios::tcsetpgrp(rustix::stdio::stdin(), rustix::process::getpid());
+            sigprocmask(SigmaskHow::SIG_SETMASK, Some(&previous), None)?;
+            foreground?;
+        }
+        Ok(())
+    };
+    #[expect(
+        unsafe_code,
+        reason = "the hook makes only async-signal-safe calls and allocates nothing, as code \
+                  between fork and exec must while the shim's signal thread runs"
+    )]
+    unsafe {
+        std::os::unix::process::CommandExt::pre_exec(command, hook);
     }
 }
 
 /// What [`start`] leaves running.
 struct Started {
-    child: Option<Pid>,
+    child: Workload,
     /// The locked fence, which the shim holds for as long as it runs.
     fence: Option<File>,
+    /// The cleanup's lock, which a shim that owns the cleanup holds from before the command's
+    /// start for as long as it runs.
+    lock: Option<File>,
 }
 
-/// Starts the command, after the shim watches its signals and locked the fence, and reports to
-/// the supervisor whether it did.
+/// Starts the command, after the shim watches its signals and locked the fence, and the cleanup
+/// it owns, and reports to the supervisor whether it did.
 ///
 /// Returns the shim's exit status when it could not start the command.
 fn start(
     args: &ShimArgs,
-    lifecycle: Option<&ShimEnd>,
+    supervisor: &mut Supervisor,
     signals: mpsc::Sender<Received>,
 ) -> Result<Started, i32> {
-    let fail = |cause: Option<&std::io::Error>| {
-        if let Some(lifecycle) = lifecycle {
+    let fail = |supervisor: &Supervisor, cause: Option<&std::io::Error>| {
+        if let Some(lifecycle) = supervisor.lifecycle() {
             lifecycle.report_failure(cause);
         }
     };
@@ -395,8 +558,8 @@ fn start(
 
     // Handlers, unlike a blocked mask, are reset to the defaults in the command at exec.
     if let Err(err) = watch_signals(signals) {
-        eprintln!("micromux shim: cannot watch signals: {err}");
-        fail(Some(&err));
+        diagnose!("micromux shim: cannot watch signals: {err}");
+        fail(supervisor, Some(&err));
         return Err(EXIT_CANNOT_RUN);
     }
 
@@ -405,13 +568,27 @@ fn start(
     let fence = match args.fence.as_deref().map(lock_fence).transpose() {
         Ok(fence) => fence,
         Err(err) => {
-            eprintln!("micromux shim: cannot lock the resource fence: {err}");
-            fail(Some(&err));
+            diagnose!("micromux shim: cannot lock the resource fence: {err}");
+            fail(supervisor, Some(&err));
             return Err(EXIT_CANNOT_RUN);
         }
     };
+    // A shim that owns the cleanup holds its lock from before the command's start, so a
+    // restarted session waits for the cleanup however the supervisor ends.
+    let lock = match (&mut *supervisor, &args.cleanup) {
+        (Supervisor::Offered { lifecycle, .. }, Some(cleanup)) => {
+            match lock_owned_cleanup(args, cleanup, lifecycle) {
+                Ok(lock) => lock,
+                Err(cause) => {
+                    fail(supervisor, cause.as_ref());
+                    return Err(EXIT_CANNOT_RUN);
+                }
+            }
+        }
+        _ => None,
+    };
     if !supervisor_alive(args.supervisor) {
-        fail(None);
+        fail(supervisor, None);
         return Err(1);
     }
     let mut command = std::process::Command::new(&args.program);
@@ -419,42 +596,82 @@ fn start(
     for carrier in &args.carriers {
         command.env_remove(carrier);
     }
-    let child = match command.spawn() {
+    let placement = match supervisor {
+        Supervisor::Offered { .. } => Placement::OwnGroup,
+        Supervisor::Channel(_) | Supervisor::Legacy { .. } => Placement::SharedGroup,
+    };
+    let child = match spawn(&mut command, placement) {
         Ok(child) => child,
         Err(err) => {
-            eprintln!(
+            diagnose!(
                 "micromux: cannot run `{}`: {err}",
                 args.program.to_string_lossy()
             );
-            fail(Some(&err));
+            fail(supervisor, Some(&err));
             return Err(EXIT_CANNOT_RUN);
         }
     };
-    if let Some(lifecycle) = lifecycle {
-        lifecycle.report_started();
+    match supervisor {
+        Supervisor::Channel(lifecycle) => lifecycle.report_started(),
+        Supervisor::Offered { lifecycle, .. } => lifecycle.report_started_owning_cleanup(),
+        Supervisor::Legacy { .. } => {}
     }
-    Ok(Started {
-        child: i32::try_from(child.id()).ok().and_then(Pid::from_raw),
-        fence,
-    })
+    Ok(Started { child, fence, lock })
+}
+
+/// Takes the lock of the cleanup that the shim owns, before the command's start, waiting while
+/// another holder has it until the supervisor asks for the stop or is gone.
+///
+/// Returns `None` for a cleanup without a lock, as a user without a state directory has.
+/// Fails, with the cause when one is known, once the lock cannot be taken: a cleanup that a
+/// restarted session would not wait for must not be owned.
+fn lock_owned_cleanup(
+    args: &ShimArgs,
+    cleanup: &Cleanup,
+    lifecycle: &mut ShimEnd,
+) -> Result<Option<File>, Option<std::io::Error>> {
+    let Some(path) = cleanup.lock.as_deref() else {
+        return Ok(None);
+    };
+    loop {
+        match crate::cleanup::try_lock(path, args.grace + cleanup.timeout) {
+            Ok(Some(lock)) => return Ok(Some(lock)),
+            Ok(None) => {}
+            Err(err) => {
+                diagnose!("micromux shim: cannot lock {}: {err}", path.display());
+                return Err(Some(err));
+            }
+        }
+        if matches!(
+            lifecycle.next_request(),
+            Some(Request::Stop | Request::Closed)
+        ) || !supervisor_alive(args.supervisor)
+        {
+            return Err(None);
+        }
+        lifecycle.wait(POLL_INTERVAL);
+    }
 }
 
 /// Stops the command's processes and runs the service's cleanup when the supervisor is gone,
-/// which `supervisor_gone` already tells when it saw a different parent.
+/// which `supervisor_gone` already tells when it saw a different parent, for a shim that does not
+/// own the cleanup.
 fn stop(
     args: &ShimArgs,
     supervisor: &Supervisor,
     supervisor_gone: bool,
-    child: Option<Pid>,
+    child: Workload,
     ended: &mut Option<Ended>,
 ) {
     // Claim the cleanup's lock before the teardown, so a restarted session waits for all of
     // it, not just for the cleanup command.
     let lock = args.cleanup.as_ref().and_then(|cleanup| {
         crate::cleanup::try_lock(cleanup.lock.as_deref()?, args.grace + cleanup.timeout)
+            .ok()
+            .flatten()
     });
     let stop_signalled = match supervisor {
-        Supervisor::Channel(_) => None,
+        Supervisor::Channel(_) | Supervisor::Offered { .. } => None,
         Supervisor::Legacy { stop_signalled } => *stop_signalled,
     };
     clean_up(args.stop_signal, args.grace, stop_signalled, child, ended);
@@ -467,13 +684,107 @@ fn stop(
     if let Some(cleanup) = &args.cleanup
         && (supervisor_gone
             || match supervisor {
-                Supervisor::Channel(lifecycle) => {
+                Supervisor::Channel(lifecycle) | Supervisor::Offered { lifecycle, .. } => {
                     lifecycle.supervisor_closed() || !supervisor_alive(args.supervisor)
                 }
                 Supervisor::Legacy { .. } => supervisor_exits(args.supervisor),
             })
     {
-        let _ = run_cleanup(cleanup, args.stop_signal, &args.carriers, true, lock);
+        let lock = lock.or_else(|| lock_or_report(cleanup));
+        let log = open_cleanup_log(
+            cleanup,
+            Some(&crate::cleanup::header(None, &cleanup.command)),
+        );
+        let _ = run_cleanup(
+            cleanup,
+            args.stop_signal,
+            &args.carriers,
+            log,
+            Placement::SharedGroup,
+        );
+        drop(lock);
+    }
+}
+
+/// What [`finish_owned`] needs.
+struct Owned<'a> {
+    args: &'a ShimArgs,
+    cleanup: &'a Cleanup,
+    lifecycle: &'a mut ShimEnd,
+    run_generation: u64,
+    /// The cleanup's lock, which the shim holds until it returns.
+    lock: Option<&'a File>,
+    child: Workload,
+    ended: &'a mut Option<Ended>,
+}
+
+/// Finishes a run whose cleanup the shim owns, once the command exited or the stop is due, and
+/// returns the shim's exit status.
+///
+/// A natural exit and a stop reach the same teardown and cleanup: the shim stops what is left of
+/// the service's processes, reports their end, waits for the supervisor's go, runs the cleanup,
+/// and reports how it ended.
+/// It holds the cleanup's lock and the fence until it has reaped the cleanup.
+fn finish_owned(owned: Owned<'_>) -> i32 {
+    let Owned {
+        args,
+        cleanup,
+        lifecycle,
+        run_generation,
+        lock,
+        child,
+        ended,
+    } = owned;
+    // The deadlines a restarted session reads are its wait budget, which the go's wait can
+    // outlast.
+    if let Some(lock) = lock {
+        crate::cleanup::record_deadline(lock, args.grace + cleanup.timeout);
+    }
+    clean_up(args.stop_signal, args.grace, None, child, ended);
+    lifecycle.report_service_ended(exit_code(*ended));
+    wait_for_go(lifecycle, args.supervisor);
+    if let Some(lock) = lock {
+        crate::cleanup::record_deadline(lock, cleanup.timeout);
+    }
+
+    let header = crate::cleanup::header(Some(run_generation), &cleanup.command);
+    let log = open_cleanup_log(cleanup, Some(&header));
+    if log.is_some() {
+        // The header's line, with its newline.
+        lifecycle.report_log_ready(header.len().saturating_add(1));
+    }
+    let (ending, _) = run_cleanup(
+        cleanup,
+        args.stop_signal,
+        &args.carriers,
+        log,
+        Placement::OwnGroup,
+    );
+    lifecycle.report_cleanup(&ending);
+    status(*ended)
+}
+
+/// Waits for the supervisor's go, which it sends once the run's probe ended.
+///
+/// The wait has no deadline, since a probe that still runs may use what the cleanup tears down.
+/// A closed channel counts as the go: a supervisor or a run's task that is gone sends none, and
+/// the probe's own shim stops the probe once its channel closes as well.
+fn wait_for_go(lifecycle: &mut ShimEnd, supervisor: u32) {
+    while !matches!(
+        lifecycle.next_request(),
+        Some(Request::Go | Request::Closed)
+    ) && supervisor_alive(supervisor)
+    {
+        lifecycle.wait(POLL_INTERVAL);
+    }
+}
+
+/// The exit code that a supervisor reads from a shim that exits as its command did, where a
+/// signal's death reads as 1.
+fn exit_code(ended: Option<Ended>) -> i32 {
+    match ended {
+        Some(Ended::Exited(code)) => code,
+        Some(Ended::Signaled(_)) | None => 1,
     }
 }
 
@@ -489,7 +800,7 @@ fn run_cleanup_only(args: &CleanupOnlyArgs) -> i32 {
     // Absorbs the stop signal that stopping the cleanup sends to the shim's own group.
     let (sender, signals) = mpsc::channel();
     if let Err(err) = watch_signals(sender) {
-        eprintln!("micromux shim: cannot watch signals: {err}");
+        diagnose!("micromux shim: cannot watch signals: {err}");
         return EXIT_CANNOT_RUN;
     }
     let lock = lock_or_report(&args.cleanup);
@@ -503,7 +814,16 @@ fn run_cleanup_only(args: &CleanupOnlyArgs) -> i32 {
     if let Some(lock) = &lock {
         crate::cleanup::record_deadline(lock, args.cleanup.timeout);
     }
-    let status = run_cleanup(&args.cleanup, args.stop_signal, &args.carriers, false, lock);
+    // The cleanup runs in this shim's group, which the supervisor kills as a whole should the
+    // shim stop enforcing the cleanup's timeout.
+    let (_, status) = run_cleanup(
+        &args.cleanup,
+        args.stop_signal,
+        &args.carriers,
+        open_cleanup_log(&args.cleanup, None),
+        Placement::SharedGroup,
+    );
+    drop(lock);
     drop(signals);
     status
 }
@@ -543,7 +863,7 @@ fn lock_or_report(cleanup: &Cleanup) -> Option<File> {
     let path = cleanup.lock.as_deref()?;
     crate::cleanup::lock(path, cleanup.timeout)
         .inspect_err(|err| {
-            eprintln!(
+            diagnose!(
                 "micromux shim: cannot lock {}: {err}; running the cleanup unlocked",
                 path.display()
             );
@@ -551,35 +871,39 @@ fn lock_or_report(cleanup: &Cleanup) -> Option<File> {
         .ok()
 }
 
-/// Runs `cleanup` to completion in the shim's own process group and returns its status, 124
-/// once it ran past its timeout.
+/// Opens the cleanup's log for the cleanup's output: afresh with `header` as its first line, or
+/// for appending to the header the supervisor wrote.
+fn open_cleanup_log(cleanup: &Cleanup, header: Option<&str>) -> Option<File> {
+    let path = cleanup.log.as_deref()?;
+    let opened = crate::cleanup::open_log(path, header.is_some()).and_then(|mut log| {
+        if let Some(header) = header {
+            writeln!(log, "{header}")?;
+        }
+        Ok(log)
+    });
+    opened
+        .inspect_err(|err| {
+            diagnose!("micromux shim: cannot open {}: {err}", path.display());
+        })
+        .ok()
+}
+
+/// Runs `cleanup` to completion where `placement` says, with its output in `log`, and returns
+/// how it ended with the shim's exit status for it, 124 once it ran past its timeout.
 ///
-/// Its output goes to the cleanup log, which `fresh` truncates and opens with a header, and
-/// which gets a footer saying how it ended.
-/// `lock` is the cleanup lock when the caller already holds it; otherwise it is taken here.
+/// The log gets a footer saying how the cleanup ended.
 /// Whatever the cleanup leaves behind is stopped with it, and a cleanup past its timeout gets
 /// the stop signal and [`CLEANUP_STOP_GRACE`] before it is killed.
 ///
-/// The caller has watched its signals, so the stop signal sent to the shim's own group does
-/// not end the shim, and on Linux it is a subreaper, so detached processes stay reachable.
+/// The caller has watched its signals, so a stop signal sent to the shim's own group does not
+/// end the shim, and on Linux it is a subreaper, so detached processes stay reachable.
 fn run_cleanup(
     cleanup: &Cleanup,
     stop_signal: Signal,
     carriers: &[OsString],
-    fresh: bool,
-    lock: Option<File>,
-) -> i32 {
-    let lock = lock.or_else(|| lock_or_report(cleanup));
-    let mut log = cleanup.log.as_deref().and_then(|path| {
-        crate::cleanup::open_log(path, fresh)
-            .inspect_err(|err| {
-                eprintln!("micromux shim: cannot open {}: {err}", path.display());
-            })
-            .ok()
-    });
-    if fresh && let Some(log) = &mut log {
-        let _ = writeln!(log, "{}", crate::cleanup::header(None, &cleanup.command));
-    }
+    mut log: Option<File>,
+    placement: Placement,
+) -> (Ending, i32) {
     let output = |log: &Option<File>| {
         log.as_ref()
             .and_then(|log| log.try_clone().ok())
@@ -597,34 +921,27 @@ fn run_cleanup(
             for carrier in carriers {
                 command.env_remove(carrier);
             }
-            command
-                .spawn()
-                .map_err(|err| Ending::CannotRun(err.to_string()))
+            spawn(&mut command, placement).map_err(|err| Ending::CannotRun(err.to_string()))
         }
         None => Err(Ending::CannotRun("the command is empty".to_string())),
     };
     let (ending, status) = match spawned {
-        Ok(child) => wait_for_cleanup(
-            i32::try_from(child.id()).ok().and_then(Pid::from_raw),
-            cleanup.timeout,
-            stop_signal,
-        ),
+        Ok(child) => wait_for_cleanup(child, cleanup.timeout, stop_signal),
         Err(ending) => (ending, EXIT_CANNOT_RUN),
     };
     if let Some(log) = &mut log {
         let _ = writeln!(log, "{}", crate::cleanup::footer(&ending));
     }
-    drop(lock);
-    status
+    (ending, status)
 }
 
 /// Waits for the cleanup `child` up to `timeout`, stops what it leaves behind, and returns how
 /// it ended with the shim's exit status for it.
-fn wait_for_cleanup(child: Option<Pid>, timeout: Duration, stop_signal: Signal) -> (Ending, i32) {
+fn wait_for_cleanup(child: Workload, timeout: Duration, stop_signal: Signal) -> (Ending, i32) {
     let deadline = Instant::now() + timeout;
     let mut ended = None;
     let timed_out = loop {
-        let _ = reap(child, &mut ended);
+        let _ = reap(child.pid, &mut ended);
         if ended.is_some() {
             break false;
         }
@@ -715,9 +1032,11 @@ fn hung_up(fd: BorrowedFd<'_>) -> bool {
 
 /// Reaps every exited child, recording the main command's status, and returns whether any
 /// child is left, which on Linux also covers adopted orphans.
+///
+/// It waits for any child, whatever its process group, as a command in a group of its own is.
 fn reap(child: Option<Pid>, ended: &mut Option<Ended>) -> bool {
     loop {
-        match rustix::process::waitpid(None, WaitOptions::NOHANG) {
+        match rustix::process::wait(WaitOptions::NOHANG) {
             Ok(Some((pid, status))) => {
                 if Some(pid) == child {
                     *ended = exit_of(status).or(*ended);
@@ -736,32 +1055,27 @@ fn exit_of(status: WaitStatus) -> Option<Ended> {
         .or_else(|| status.terminating_signal().map(Ended::Signaled))
 }
 
-/// Stops every descendant: `stop_signal`, unless a supervisor without the lifecycle channel
-/// already delivered it within `grace` at `stop_signalled`, then SIGKILL after `grace`, until
-/// none is left.
+/// Stops every descendant and every member of the command's group: `stop_signal`, unless a
+/// supervisor without the lifecycle channel already delivered it within `grace` at
+/// `stop_signalled`, then SIGKILL after `grace`, until none is left.
 ///
 /// Every process seen is remembered with its group: a process whose parent exits is
 /// re-parented away from the shim on macOS, where only its recorded identity and group still
 /// reach it.
 /// Without a process table, as in a PID namespace whose `/proc` is the host's, the stop goes
-/// to the shim's group as a whole, see [`stop_group`].
+/// to the command's group as a whole, see [`stop_group`].
 ///
-/// The caller has watched its signals: a shim that leads its process group signals that group,
-/// itself included.
+/// The caller has watched its signals: a command that shares the group the shim leads has the
+/// group's signal reach the shim too.
 fn clean_up(
     stop_signal: Signal,
     grace: Duration,
     stop_signalled: Option<Instant>,
-    child: Option<Pid>,
+    child: Workload,
     ended: &mut Option<Ended>,
 ) {
-    // The shim's group is the command's only when the shim leads it, as the session leader
-    // of a PTY or a probe in a group of its own does; otherwise it is the caller's.
-    let own_group = (rustix::process::getpgrp() == rustix::process::getpid())
-        .then(|| u32::try_from(rustix::process::getpgrp().as_raw_nonzero().get()).ok())
-        .flatten();
     let Some(own) = process_tree::stamp(std::process::id()) else {
-        stop_group(own_group, stop_signal, grace, stop_signalled, child, ended);
+        stop_group(child, stop_signal, grace, stop_signalled, ended);
         return;
     };
     let mut retained: Vec<Descendant> = Vec::new();
@@ -779,22 +1093,23 @@ fn clean_up(
         }
     };
 
-    // Graceful pass: one signal to each descendant and each other member of the shim's own
-    // group that one process table read finds, which lists each process once.
+    // Graceful pass: one signal to each descendant and each other member of the command's group
+    // that one process table read finds, which lists each process once.
     // A stop older than the grace period was not the supervisor's last word, as an
     // interrupt typed into the terminal is not.
     let deadline = match stop_signalled {
         Some(signalled) if signalled.elapsed() < grace => signalled + grace,
         _ => {
-            let targets = process_tree::expand_survivors(&[own], &own_group.into_iter().collect())
-                .into_iter()
-                .filter(|target| target.stamp.pid != own.pid)
-                .collect::<Vec<_>>();
+            let targets =
+                process_tree::expand_survivors(&[own], &child.group.into_iter().collect())
+                    .into_iter()
+                    .filter(|target| target.stamp.pid != own.pid)
+                    .collect::<Vec<_>>();
             // Nothing found means the process table could not be read, or nothing is left;
-            // the group signal then reaches what it can, the shim at worst, which only
-            // observes its copy.
+            // the group signal then reaches what it can, the shim at worst when the command
+            // shares its group, which only observes its copy.
             if targets.is_empty()
-                && let Some(group) = own_group.and_then(|group| i32::try_from(group).ok())
+                && let Some(group) = child.group.and_then(|group| i32::try_from(group).ok())
             {
                 let _ = nix::sys::signal::killpg(nix::unistd::Pid::from_raw(group), stop_signal);
             }
@@ -810,7 +1125,7 @@ fn clean_up(
     };
     while Instant::now() < deadline {
         observe(&mut retained);
-        let _ = reap(child, ended);
+        let _ = reap(child.pid, ended);
         if retained
             .iter()
             .all(|descendant| !process_tree::is_alive(descendant.stamp))
@@ -828,53 +1143,54 @@ fn clean_up(
             .iter()
             .map(|descendant| descendant.stamp)
             .collect::<Vec<_>>();
-        // The shim's own group is scanned too, for members whose parent already exited; the
-        // shim itself is the one member spared.
+        // The command's group is scanned too, for members whose parent already exited; the
+        // shim itself is the one member spared, when the command shares its group.
         let groups = retained
             .iter()
             .filter_map(|descendant| descendant.process_group)
-            .chain(own_group)
+            .chain(child.group)
             .collect();
         let survivors = process_tree::expand_survivors(&stamps, &groups)
             .into_iter()
             .filter(|survivor| survivor.stamp.pid != own.pid)
             .collect::<Vec<_>>();
-        if survivors.is_empty() && !reap(child, ended) {
+        if survivors.is_empty() && !reap(child.pid, ended) {
             return;
         }
         for survivor in survivors {
             let _ = process_tree::send_signal(survivor.stamp, Signal::SIGKILL);
         }
-        let _ = reap(child, ended);
+        let _ = reap(child.pid, ended);
         std::thread::sleep(Duration::from_millis(10));
     }
 }
 
-/// Stops the command's processes without a process table: `stop_signal` to `own_group`,
+/// Stops the command's processes without a process table: `stop_signal` to the command's group,
 /// unless a supervisor without the lifecycle channel already delivered it within `grace` at
 /// `stop_signalled`, then SIGKILL to the group once `grace` is over and a child is left.
 ///
-/// The group's SIGKILL ends the shim too, as the supervisor's group kill does.
-/// A shim that does not lead its group reaches only its command.
+/// A command in a group of its own takes the group's SIGKILL alone.
+/// One that shares the group the shim leads takes the shim with it, as the supervisor's group
+/// kill does.
+/// A command without a group of its own or of the shim's reaches only the command itself.
 /// On Linux the shim is a subreaper, so having no child left means that no descendant is
 /// left; on macOS a group member re-parented away is spared once the shim has no child.
 fn stop_group(
-    own_group: Option<u32>,
+    child: Workload,
     stop_signal: Signal,
     grace: Duration,
     stop_signalled: Option<Instant>,
-    child: Option<Pid>,
     ended: &mut Option<Ended>,
 ) {
-    let own_group = own_group.and_then(|group| i32::try_from(group).ok());
-    let signal = |signal: Signal, ended: &Option<Ended>| match (own_group, child) {
+    let group = child.group.and_then(|group| i32::try_from(group).ok());
+    let signal = |signal: Signal, ended: &Option<Ended>| match (group, child.pid) {
         (Some(group), _) => {
             let _ = nix::sys::signal::killpg(nix::unistd::Pid::from_raw(group), signal);
         }
         // The command's pid names it until it is reaped.
-        (None, Some(child)) if ended.is_none() => {
+        (None, Some(pid)) if ended.is_none() => {
             let _ = nix::sys::signal::kill(
-                nix::unistd::Pid::from_raw(child.as_raw_nonzero().get()),
+                nix::unistd::Pid::from_raw(pid.as_raw_nonzero().get()),
                 signal,
             );
         }
@@ -888,18 +1204,18 @@ fn stop_group(
         }
     };
     while Instant::now() < deadline {
-        if !reap(child, ended) {
+        if !reap(child.pid, ended) {
             return;
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    if reap(child, ended) {
+    if reap(child.pid, ended) {
         signal(Signal::SIGKILL, ended);
     }
     // A shim that signalled only its command, or whose group kill failed, reaps what it can
     // before it exits.
     for _ in 0..100 {
-        if !reap(child, ended) {
+        if !reap(child.pid, ended) {
             return;
         }
         std::thread::sleep(Duration::from_millis(10));
@@ -927,7 +1243,7 @@ cfg_select! {
             if let Err(err) =
                 rustix::process::set_child_subreaper(Some(rustix::process::getpid()))
             {
-                eprintln!("micromux shim: cannot become a subreaper: {err}");
+                diagnose!("micromux shim: cannot become a subreaper: {err}");
             }
         }
     }

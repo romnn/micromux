@@ -892,13 +892,13 @@ fn sigkilled_supervisor_runs_the_cleanup_exactly_once() -> eyre::Result<()> {
         std::fs::read_to_string(work.join("cleanups"))?,
         "from-service\n"
     );
-    // The shim framed the cleanup's log itself, having no run to name.
+    // The shim framed the cleanup's log itself, naming the run its supervisor offered it for.
     let log = std::fs::read_to_string(state.log("svc"))?;
     let lines = log.lines().collect::<Vec<_>>();
     assert!(
         lines
             .first()
-            .is_some_and(|header| header.contains("after micromux exited")),
+            .is_some_and(|header| header.contains("after run 1")),
         "{log}"
     );
     assert_eq!(lines.last(), Some(&"micromux: cleanup exited with 0"));
@@ -976,8 +976,8 @@ fn shims_hold_the_cleanup_lock_through_the_whole_teardown() -> eyre::Result<()> 
     Ok(())
 }
 
-/// A service stopped while its supervisor lives leaves its cleanup to the supervisor: the shim,
-/// which stopped the service, tells the stop request from the supervisor's death.
+/// A service stopped while its supervisor lives is cleaned up exactly once, by its shim on the
+/// supervisor's go, before the run reads as exited.
 #[test]
 fn a_stopped_services_cleanup_runs_once_by_the_live_supervisor() -> eyre::Result<()> {
     let directory = tempfile::tempdir()?;
@@ -1001,8 +1001,7 @@ fn a_stopped_services_cleanup_runs_once_by_the_live_supervisor() -> eyre::Result
         .current_dir(directory.path())
         .stdout(Stdio::null())
         .status()?;
-    // The run reads as exited only once the supervisor's cleanup ended, which starts after the
-    // shim exited, so by then a cleanup the shim ran has ended as well.
+    // The run reads as exited only once the shim that ran the cleanup was reaped.
     let exited = common::micromux(directory.path())
         .args(["ctl", "wait", "svc", "--exit", "--timeout", "60s"])
         .current_dir(directory.path())
@@ -1035,7 +1034,7 @@ fn a_stopped_services_cleanup_runs_once_by_the_live_supervisor() -> eyre::Result
         "{listed}"
     );
     assert_eq!(cleanups?, "cleaned\n");
-    // The supervisor's log names the run the cleanup followed, which the shim cannot.
+    // The log names the run the cleanup followed.
     let log = log?;
     assert!(
         log.lines()
@@ -1121,8 +1120,8 @@ fn a_lost_owner_leaves_the_teardown_and_the_cleanup_to_the_shim() -> eyre::Resul
     Ok(())
 }
 
-/// A cleanup the supervisor started finishes, exactly once and within its timeout, when the
-/// supervisor is killed while it runs.
+/// A cleanup that started finishes, exactly once and within its timeout, when the supervisor is
+/// killed while it runs.
 #[test]
 fn cleanup_outlives_a_supervisor_killed_during_it() -> eyre::Result<()> {
     let directory = tempfile::tempdir()?;
@@ -1182,7 +1181,8 @@ fn cleanup_outlives_a_supervisor_killed_during_it() -> eyre::Result<()> {
         survivors_after(&pids, Duration::from_secs(1)),
         Vec::<i32>::new()
     );
-    // The cleanup's shim exited, releasing the lock that would hold back a restarted session.
+    // The shim that ran the cleanup exited, releasing the lock that would hold back a restarted
+    // session.
     let lock = std::fs::File::open(state.lock("svc"))?;
     let deadline = Instant::now() + Duration::from_secs(10);
     while lock.try_lock().is_err() {
@@ -1422,7 +1422,7 @@ fn a_killed_holder_hands_its_resource_on_only_after_its_teardown() -> eyre::Resu
 }
 
 /// A resource whose holder's supervisor is killed with `SIGKILL` during a cleanup passes on only
-/// once the cleanup ended: the cleanup-only shim keeps the fence the supervisor handed it.
+/// once the cleanup ended: the service's shim, which owns the cleanup, keeps the fence locked.
 #[test]
 fn a_killed_holder_hands_its_resource_on_only_after_its_cleanup() -> eyre::Result<()> {
     let root = tempfile::tempdir()?;
@@ -1457,5 +1457,484 @@ fn a_killed_holder_hands_its_resource_on_only_after_its_cleanup() -> eyre::Resul
         "the queued session's service started before the holder's cleanup ended"
     );
     assert!(waited < Duration::from_secs(30), "waited {waited:?}");
+    Ok(())
+}
+
+/// The tags of the lifecycle channel's records, as the shim and the supervisor exchange them.
+mod tag {
+    /// The supervisor's offer of the cleanup, with the run's generation.
+    pub const OFFER: u8 = 1;
+    /// The supervisor's stop request, to a shim that owns the cleanup.
+    pub const STOP: u8 = 2;
+    /// The supervisor's go for the cleanup.
+    pub const GO: u8 = 3;
+    /// The shim started the command, without the cleanup.
+    pub const STARTED: u8 = 1;
+    /// The shim could not start the command, with the errno.
+    pub const FAILED: u8 = 2;
+    /// The shim started the command, and owns the cleanup.
+    pub const STARTED_OWNING_CLEANUP: u8 = 3;
+    /// The service's processes are gone, with their exit code.
+    pub const SERVICE_ENDED: u8 = 4;
+    /// The cleanup's log holds its header, with the header's length.
+    pub const LOG_READY: u8 = 5;
+    /// The cleanup exited, with its status.
+    pub const CLEANUP_EXITED: u8 = 6;
+    /// The cleanup ran past its timeout.
+    pub const CLEANUP_TIMED_OUT: u8 = 8;
+}
+
+/// A shim's report: its tag and its value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Report {
+    tag: u8,
+    value: i32,
+}
+
+/// A shim and the supervisor's end of its lifecycle channel, which the test holds as the
+/// supervisor.
+struct Channel {
+    supervisor: std::os::unix::net::UnixStream,
+    shim: KillGroupOnDrop,
+    /// Where the shim's command records its pid, `svc.pid` in the test's directory.
+    service_pid: std::path::PathBuf,
+}
+
+impl Drop for Channel {
+    /// Kills the process group of the command a shim that owns the cleanup started, which the
+    /// shim's group no longer holds, so a test that fails midway leaves no command behind.
+    fn drop(&mut self) {
+        if let Ok(pid) = std::fs::read_to_string(&self.service_pid)
+            && let Ok(pid) = pid.trim().parse()
+            && alive(pid)
+        {
+            let _ = nix::sys::signal::killpg(Pid::from_raw(pid), Signal::SIGKILL);
+        }
+    }
+}
+
+impl Channel {
+    /// Sends the supervisor's request `tag` with `value`.
+    fn request(&self, tag: u8, value: u64) -> eyre::Result<()> {
+        request(&self.supervisor, tag, value)
+    }
+
+    /// Closes the supervisor's end, as the supervisor's death does.
+    fn close(&self) -> eyre::Result<()> {
+        Ok(self.supervisor.shutdown(std::net::Shutdown::Both)?)
+    }
+
+    /// Reads the shim's next report.
+    fn report(&self) -> eyre::Result<Report> {
+        use std::io::Read as _;
+
+        let mut record = [0; 5];
+        (&self.supervisor).read_exact(&mut record)?;
+        let [tag, value @ ..] = record;
+        Ok(Report {
+            tag,
+            value: i32::from_ne_bytes(value),
+        })
+    }
+}
+
+/// Sends the supervisor's request `tag` with `value` over its end, `supervisor`.
+fn request(supervisor: &std::os::unix::net::UnixStream, tag: u8, value: u64) -> eyre::Result<()> {
+    use std::io::Write as _;
+
+    let mut request = vec![tag];
+    request.extend(value.to_ne_bytes());
+    Ok((&*supervisor).write_all(&request)?)
+}
+
+/// Starts the shim of `command` in `directory` with a lifecycle channel, a grace period of two
+/// seconds, and `cleanup`, with a timeout of ten seconds unless `args` say otherwise.
+///
+/// When `offer` is set, the supervisor offers the shim the cleanup of run 7 before its start, as
+/// it does for a service with a cleanup.
+fn channel_shim(
+    directory: &Path,
+    command: &[&str],
+    cleanup: &[&str],
+    args: &[&str],
+    offer: bool,
+) -> eyre::Result<Channel> {
+    use std::os::fd::{AsRawFd as _, OwnedFd};
+
+    let (supervisor, shim_end) = std::os::unix::net::UnixStream::pair()?;
+    supervisor.set_read_timeout(Some(Duration::from_secs(30)))?;
+    // The offer is queued before the spawn, as the supervisor queues it, so the shim finds it as
+    // it starts.
+    if offer {
+        request(&supervisor, tag::OFFER, 7)?;
+    }
+    let shim_end = OwnedFd::from(shim_end);
+    rustix::io::fcntl_setfd(&shim_end, rustix::io::FdFlags::empty())?;
+    let mut launch = shim(std::process::id(), command);
+    launch
+        .args(["--grace-ms", "2000", "--cleanup-timeout-ms", "10000"])
+        .args(args)
+        .args(["--lifecycle-fd", &shim_end.as_raw_fd().to_string()]);
+    for (index, arg) in cleanup.iter().enumerate() {
+        launch.env(format!("MICROMUX_SHIM_CLEANUP_{index}"), arg);
+    }
+    let channel = Channel {
+        service_pid: directory.join("svc.pid"),
+        shim: KillGroupOnDrop(
+            launch
+                .current_dir(directory)
+                .stdin(Stdio::null())
+                .process_group(0)
+                .spawn()?,
+        ),
+        supervisor,
+    };
+    drop(shim_end);
+    Ok(channel)
+}
+
+/// Starts the shim as [`channel_shim`] does, and checks that it started the command and owns the
+/// cleanup.
+fn owning_shim(
+    directory: &Path,
+    command: &[&str],
+    cleanup: &[&str],
+    args: &[&str],
+) -> eyre::Result<Channel> {
+    let channel = channel_shim(directory, command, cleanup, args, true)?;
+    let started = channel.report()?;
+    eyre::ensure!(
+        started
+            == Report {
+                tag: tag::STARTED_OWNING_CLEANUP,
+                value: 0,
+            },
+        "the shim does not own the cleanup: {started:?}"
+    );
+    Ok(channel)
+}
+
+/// The cleanup the shim tests run, which notes each run in `cleanups`.
+const NOTE_CLEANUP: [&str; 3] = ["sh", "-c", "echo cleaned >> cleanups"];
+
+/// A supervisor that dies right after the service exited on its own, before it read the shim's
+/// reports, leaves the cleanup to the shim, which runs it exactly once.
+#[test]
+fn a_supervisor_lost_after_the_service_exits_leaves_the_cleanup_to_its_shim() -> eyre::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let mut channel = owning_shim(
+        directory.path(),
+        &["sh", "-c", "echo $$ > svc.pid; exit 3"],
+        &NOTE_CLEANUP,
+        &[],
+    )?;
+    let pid = read_pid(
+        &directory.path().join("svc.pid"),
+        Instant::now() + Duration::from_secs(30),
+    )?;
+    let service_gone = survivors_after(&[pid], Duration::from_secs(10)).is_empty();
+
+    channel.close()?;
+    let exited = exit_status(&mut channel.shim.0, Duration::from_secs(30));
+    let cleaned = read_lines(
+        &directory.path().join("cleanups"),
+        1,
+        Duration::from_secs(1),
+    );
+    std::thread::sleep(Duration::from_secs(1));
+
+    assert!(service_gone, "the service did not exit on its own");
+    // The shim exits with the service's status once it cleaned up.
+    assert_eq!(exited?.code(), Some(3));
+    cleaned?;
+    assert_eq!(
+        std::fs::read_to_string(directory.path().join("cleanups"))?,
+        "cleaned\n"
+    );
+    Ok(())
+}
+
+/// A shim that owns the cleanup holds it until the supervisor's go, and a supervisor that dies
+/// during that wait leaves the cleanup to run exactly once.
+/// The deadline the shim records in the cleanup's lock, a restarted session's wait budget, starts
+/// afresh with the teardown.
+#[test]
+fn a_supervisor_lost_during_the_go_wait_leaves_the_cleanup_to_its_shim() -> eyre::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let lock = directory.path().join("svc.lock");
+    let mut channel = owning_shim(
+        directory.path(),
+        &["sh", "-c", "echo $$ > svc.pid; exec sleep 300"],
+        &NOTE_CLEANUP,
+        &["--cleanup-lock", &lock.to_string_lossy()],
+    )?;
+    let pid = read_pid(
+        &directory.path().join("svc.pid"),
+        Instant::now() + Duration::from_secs(30),
+    )?;
+    // The shim rewrites the deadline in place, so a read can find the file empty for a moment.
+    let deadline = || -> eyre::Result<u64> {
+        let until = Instant::now() + Duration::from_secs(5);
+        loop {
+            match std::fs::read_to_string(&lock)?.parse() {
+                Ok(deadline) => return Ok(deadline),
+                Err(err) if Instant::now() >= until => return Err(err.into()),
+                Err(_) => std::thread::sleep(Duration::from_millis(1)),
+            }
+        }
+    };
+    let started_deadline = deadline()?;
+
+    std::thread::sleep(Duration::from_secs(1));
+    channel.request(tag::STOP, 0)?;
+    let ended = channel.report()?;
+    let teardown_deadline = deadline()?;
+    std::thread::sleep(Duration::from_secs(1));
+    let cleaned_early = directory.path().join("cleanups").exists();
+    channel.close()?;
+    let exited = exit_status(&mut channel.shim.0, Duration::from_secs(30));
+    std::thread::sleep(Duration::from_secs(1));
+
+    // A service killed by its stop signal reads as exit code 1, as from a shim that dies of it.
+    assert_eq!(
+        ended,
+        Report {
+            tag: tag::SERVICE_ENDED,
+            value: 1,
+        }
+    );
+    assert!(!cleaned_early, "the cleanup ran before the go");
+    assert!(
+        teardown_deadline >= started_deadline + 900,
+        "the deadline moved from {started_deadline} to {teardown_deadline} ms"
+    );
+    assert_eq!(
+        survivors_after(&[pid], Duration::from_secs(1)),
+        Vec::<i32>::new()
+    );
+    exited?;
+    assert_eq!(
+        std::fs::read_to_string(directory.path().join("cleanups"))?,
+        "cleaned\n"
+    );
+    Ok(())
+}
+
+/// A shim that owns the cleanup runs it on the live supervisor's go, frames its log with the
+/// header of the offered run and the footer, and reports the header and how the cleanup ended.
+#[test]
+fn an_owning_shim_cleans_up_on_the_go_and_reports_it() -> eyre::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let log = directory.path().join("cleanup.log");
+    std::fs::write(&log, "the previous cleanup\n")?;
+    let log_arg = log.to_string_lossy().into_owned();
+    let mut channel = owning_shim(
+        directory.path(),
+        &["sh", "-c", "echo $$ > svc.pid; exec sleep 300"],
+        &["sh", "-c", "echo cleaning; echo cleaned >> cleanups"],
+        &["--cleanup-log", &log_arg],
+    )?;
+    read_pid(
+        &directory.path().join("svc.pid"),
+        Instant::now() + Duration::from_secs(30),
+    )?;
+
+    channel.request(tag::STOP, 0)?;
+    let ended = channel.report()?;
+    channel.request(tag::GO, 0)?;
+    let log_ready = channel.report()?;
+    let cleaned = channel.report()?;
+    let exited = exit_status(&mut channel.shim.0, Duration::from_secs(30))?;
+
+    assert_eq!(ended.tag, tag::SERVICE_ENDED);
+    let text = std::fs::read_to_string(&log)?;
+    let lines = text.lines().collect::<Vec<_>>();
+    let header = lines.first().copied().unwrap_or_default();
+    assert!(
+        header.starts_with("micromux: cleanup after run 7, started "),
+        "{text}"
+    );
+    assert_eq!(
+        log_ready,
+        Report {
+            tag: tag::LOG_READY,
+            value: i32::try_from(header.len() + 1)?,
+        }
+    );
+    assert_eq!(
+        lines.get(1..),
+        Some(&["cleaning", "micromux: cleanup exited with 0"][..])
+    );
+    assert_eq!(
+        cleaned,
+        Report {
+            tag: tag::CLEANUP_EXITED,
+            value: 0,
+        }
+    );
+    assert_eq!(
+        std::fs::read_to_string(directory.path().join("cleanups"))?,
+        "cleaned\n"
+    );
+    assert!(
+        exited.code().is_none(),
+        "the shim outlived the stop signal: {exited:?}"
+    );
+    Ok(())
+}
+
+/// A shim that cannot take the cleanup's lock never starts the command, so a cleanup that a
+/// restarted session would not wait for is never owned; one that waits for a busy lock gives up
+/// once its supervisor is gone.
+#[test]
+fn an_owning_shim_starts_nothing_without_the_cleanup_lock() -> eyre::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let command = ["sh", "-c", "echo $$ > svc.pid; exec sleep 300"];
+
+    // A lock that cannot be created, under a file
+    std::fs::write(directory.path().join("file"), "")?;
+    let unusable = directory.path().join("file/svc.lock");
+    let mut failed = channel_shim(
+        directory.path(),
+        &command,
+        &NOTE_CLEANUP,
+        &["--cleanup-lock", &unusable.to_string_lossy()],
+        true,
+    )?;
+    let report = failed.report()?;
+    let failed_status = exit_status(&mut failed.shim.0, Duration::from_secs(30))?;
+
+    // A lock that another holder keeps
+    let held = directory.path().join("held.lock");
+    let holder = std::fs::File::create(&held)?;
+    holder.lock()?;
+    let mut waiting = channel_shim(
+        directory.path(),
+        &command,
+        &NOTE_CLEANUP,
+        &["--cleanup-lock", &held.to_string_lossy()],
+        true,
+    )?;
+    waiting
+        .supervisor
+        .set_read_timeout(Some(Duration::from_millis(500)))?;
+    let report_while_held = waiting.report();
+    waiting.close()?;
+    let waiting_status = exit_status(&mut waiting.shim.0, Duration::from_secs(30))?;
+    drop(holder);
+
+    // The failure carries the errno of the lock's directory, which cannot be created.
+    assert_eq!(report.tag, tag::FAILED, "{report:?}");
+    assert_ne!(report.value, 0, "{report:?}");
+    assert_eq!(failed_status.code(), Some(127));
+    assert!(report_while_held.is_err(), "{report_while_held:?}");
+    assert_eq!(waiting_status.code(), Some(127));
+    assert!(
+        !directory.path().join("svc.pid").exists(),
+        "the command started without the lock"
+    );
+    Ok(())
+}
+
+/// A cleanup past its timeout reports a timeout of its own, apart from a cleanup that exits with
+/// 124, the status a timed-out cleanup's shim exits with.
+#[test]
+fn an_owning_shim_reports_a_timeout_apart_from_an_exit_with_124() -> eyre::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let ended = |cleanup: &[&str], args: &[&str]| -> eyre::Result<Report> {
+        let mut channel = owning_shim(directory.path(), &["true"], cleanup, args)?;
+        let ended = channel.report()?;
+        eyre::ensure!(ended.tag == tag::SERVICE_ENDED, "{ended:?}");
+        channel.request(tag::GO, 0)?;
+        let cleaned = channel.report()?;
+        exit_status(&mut channel.shim.0, Duration::from_secs(30))?;
+        Ok(cleaned)
+    };
+
+    let exited = ended(&["sh", "-c", "exit 124"], &[])?;
+    let timed_out = ended(
+        &["sh", "-c", "trap '' TERM; exec sleep 60"],
+        &["--cleanup-timeout-ms", "300"],
+    )?;
+
+    assert_eq!(
+        exited,
+        Report {
+            tag: tag::CLEANUP_EXITED,
+            value: 124,
+        }
+    );
+    assert_eq!(timed_out.tag, tag::CLEANUP_TIMED_OUT);
+    Ok(())
+}
+
+/// A shim offered nothing, as by a supervisor from before the offer, keeps its earlier division
+/// of work: it reports a plain start, and leaves the cleanup of a service that exits on its own to
+/// its live supervisor.
+#[test]
+fn a_shim_offered_nothing_leaves_a_live_supervisors_cleanup_to_it() -> eyre::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let mut channel = channel_shim(
+        directory.path(),
+        &["sh", "-c", "exit 3"],
+        &NOTE_CLEANUP,
+        &[],
+        false,
+    )?;
+
+    let started = channel.report()?;
+    let exited = exit_status(&mut channel.shim.0, Duration::from_secs(30))?;
+    std::thread::sleep(Duration::from_secs(1));
+
+    assert_eq!(
+        started,
+        Report {
+            tag: tag::STARTED,
+            value: 0,
+        }
+    );
+    assert_eq!(exited.code(), Some(3));
+    assert!(
+        !directory.path().join("cleanups").exists(),
+        "the shim ran the live supervisor's cleanup"
+    );
+    Ok(())
+}
+
+/// A service that exits on its own has what it left running stopped before the cleanup, as a
+/// stopped service has.
+#[test]
+fn an_owning_shim_stops_what_a_service_leaves_before_the_cleanup() -> eyre::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let mut channel = owning_shim(
+        directory.path(),
+        &["sh", "-c", "sleep 300 & echo $! > left.pid; exit 0"],
+        &[
+            "sh",
+            "-c",
+            "if kill -0 $(cat left.pid); then echo running; else echo gone; fi >> cleanups",
+        ],
+        &[],
+    )?;
+
+    let ended = channel.report()?;
+    channel.request(tag::GO, 0)?;
+    let cleaned = channel.report()?;
+    exit_status(&mut channel.shim.0, Duration::from_secs(30))?;
+    let left = read_pid(
+        &directory.path().join("left.pid"),
+        Instant::now() + Duration::from_secs(1),
+    )?;
+
+    assert_eq!(ended.tag, tag::SERVICE_ENDED);
+    assert_eq!(cleaned.tag, tag::CLEANUP_EXITED);
+    assert_eq!(
+        survivors_after(&[left], Duration::from_secs(1)),
+        Vec::<i32>::new()
+    );
+    assert_eq!(
+        std::fs::read_to_string(directory.path().join("cleanups"))?,
+        "gone\n"
+    );
     Ok(())
 }

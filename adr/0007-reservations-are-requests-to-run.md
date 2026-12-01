@@ -1,6 +1,6 @@
 # 7. A reservation is a request to run: the claim follows what the session wants to run, a grant starts it, and a release yields only to a waiter
 
-**Status:** accepted · **Date:** 2026-11-23 · supersedes [ADR 6](0006-shared-resource-reservations.md)
+**Status:** accepted · **Date:** 2026-11-23 · supersedes [ADR 6](0006-shared-resource-reservations.md) · A10, carried over below, is superseded by [ADR 8](0008-the-service-shim-owns-its-cleanup.md) for launches whose shim owns the cleanup
 
 ## Context
 
