@@ -118,10 +118,14 @@ impl ShimChild {
         }
     }
 
-    /// Takes the fence of the shim's run, for the cleanup that follows the shim or to release it.
+    /// Takes the fence of the shim's run for the cleanup-only shim that follows it, which locks
+    /// the fence from there on.
     ///
-    /// A shim locks the fence itself for as long as it runs, so the run's copy may go before the
-    /// shim's reap, as when a wait for the shim failed.
+    /// Only a shim that reported its start is followed by one, and it locked the fence itself
+    /// before that report, for as long as it runs, so the run's copy may go before the shim's
+    /// reap, as when a wait for the shim failed.
+    /// Otherwise the fence stays until the shim is reaped, with the reaper should this be dropped
+    /// first.
     pub(crate) fn take_fence(&mut self) -> Option<File> {
         self.fence.take()
     }

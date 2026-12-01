@@ -166,7 +166,8 @@ impl RunChild {
         }
     }
 
-    /// Takes a contained run's fence, once the shim is gone; a direct child's owner keeps its own.
+    /// Takes a contained run's fence for the cleanup-only shim that follows a shim from before
+    /// the offer; a direct child's owner keeps its own.
     pub(in crate::scheduler::pty) fn take_fence(&mut self) -> Option<File> {
         match self {
             Self::Contained(shim) => shim.child.take_fence(),

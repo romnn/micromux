@@ -559,8 +559,9 @@ async fn run(params: RunParams) {
         launch_failed: notices.launch_failed,
         log_reader,
     });
-    // The run has ended, so the resource's fence may go.
-    drop(child.take_fence());
+    // The run has ended, so the resource's fence may go with the handle on its child: at once
+    // once the shim was reaped, or with the reaper's reap of a shim that is still there.
+    drop(child);
 }
 
 /// When the service's processes were gone, as their owner reported.
