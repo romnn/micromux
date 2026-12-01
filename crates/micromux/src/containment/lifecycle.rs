@@ -30,6 +30,7 @@
 //! - It asks any other shim to stop by shutting down its end for writing, which the shim reads as
 //!   an end of file; until the start report arrived it cannot know which shim it has, and a shim
 //!   from before the offer would discard a stop request.
+//!   It stops a probe's shim by closing its end, which reads the same.
 //!   A supervisor that dies closes its end, which the shim reads the same way.
 //!   Either way the shim stops the service's processes itself, so it is the only sender of their
 //!   stop signal, and a shim that owns the cleanup runs it on the end of file.
@@ -107,8 +108,8 @@ enum NoReport {
 /// The shim's end of a contained launch's channel before the shim's spawn, which the spawn passes
 /// to the shim.
 ///
-/// Dropping it once the shim is spawned lets the shim's exit read as an end of file on the
-/// supervisor's end.
+/// Closing it once the shim is spawned, by dropping it or through [`Self::spawn`], lets the shim's
+/// exit read as an end of file on the supervisor's end.
 #[derive(Debug)]
 pub(crate) struct PendingStart {
     shim: OwnedFd,
@@ -159,37 +160,41 @@ impl PendingStart {
         self.shim.as_raw_fd()
     }
 
-    /// Spawns the shim that `command` starts and hands it the shim's end.
+    /// Spawns the shim that `command` starts, hands it the shim's end, and closes the launch's
+    /// copy, so the shim's exit reads as an end of file.
     ///
     /// With the `mark-fds-on-every-spawn` feature, `command` comes from
     /// [`super::Wrapped::command`] with a fork hook that marks every fd, so a hook after it passes
     /// the end.
     /// Without it, std spawns the shim through `posix_spawn`, which runs no hook, so the end is
-    /// inheritable for the duration of the spawn.
+    /// inheritable until the launch's copy closes.
     /// Another thread that forks meanwhile inherits the end as well, which every child micromux
     /// starts closes or marks at once, see [`crate::child_process`].
     /// Until it does, a shim that exits without a report leaves [`Lifecycle::report`] waiting
     /// instead of reading an end of file.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the end cannot be made inheritable, or the shim cannot be spawned.
     pub(crate) fn spawn(
-        &self,
-        command: &mut tokio::process::Command,
-    ) -> io::Result<tokio::process::Child> {
+        self,
+        command: &mut std::process::Command,
+    ) -> io::Result<std::process::Child> {
         if cfg!(feature = "mark-fds-on-every-spawn") {
-            crate::child_process::pass_fd(command.as_std_mut(), self.shim_fd());
-            return command.spawn();
+            crate::child_process::pass_fd(command, self.shim_fd());
+        } else {
+            rustix::io::fcntl_setfd(&self.shim, rustix::io::FdFlags::empty())?;
         }
-        rustix::io::fcntl_setfd(&self.shim, rustix::io::FdFlags::empty())?;
-        let spawned = command.spawn();
-        rustix::io::fcntl_setfd(&self.shim, rustix::io::FdFlags::CLOEXEC)?;
-        spawned
+        command.spawn()
     }
 }
 
 /// The supervisor's end of a contained launch's channel, which reads the shim's reports and asks
 /// the shim to stop the service.
 ///
-/// The supervisor holds it until it reaped the shim: closing it earlier reads to the shim as the
-/// supervisor's death, after which the shim stops the service and runs its cleanup itself.
+/// The supervisor holds a service's until it reaped the shim: closing it earlier reads to the shim
+/// as the supervisor's death, after which the shim stops the service and runs its cleanup itself.
+/// A probe's task closes a probe's to stop the probe.
 #[derive(Debug)]
 pub(crate) struct Lifecycle {
     stream: tokio::net::UnixStream,
@@ -208,18 +213,6 @@ impl Lifecycle {
     /// Returns an error when the offer cannot be queued.
     pub(crate) fn offer_cleanup(&self, run_generation: u64) -> io::Result<()> {
         self.send(OFFER, run_generation)
-    }
-
-    /// Waits for the start report of a shim whose [`PendingStart`] was dropped once it was
-    /// spawned, without blocking a thread and without a timeout, which the caller bounds by
-    /// dropping the future.
-    ///
-    /// # Errors
-    ///
-    /// Returns the error with which the shim could not start the command, see [`Self::report`].
-    pub(crate) async fn wait_for_start(mut self) -> io::Result<Self> {
-        self.report().await?;
-        Ok(self)
     }
 
     /// Waits for the shim's next report.
@@ -604,11 +597,11 @@ mod tests {
     /// failed `exec` without the shim does.
     #[tokio::test]
     async fn a_failed_start_carries_its_errno() -> eyre::Result<()> {
-        let (lifecycle, shim) = channel()?;
+        let (mut lifecycle, shim) = channel()?;
         shim.report_failure(Some(&std::io::Error::from_raw_os_error(nix::libc::ENOENT)));
 
         let error = lifecycle
-            .wait_for_start()
+            .report()
             .await
             .err()
             .ok_or_eyre("the start succeeded")?;
@@ -621,11 +614,11 @@ mod tests {
     /// flag, fails the start.
     #[tokio::test]
     async fn a_shim_without_a_report_fails_the_start() -> eyre::Result<()> {
-        let (lifecycle, shim) = channel()?;
+        let (mut lifecycle, shim) = channel()?;
         drop(shim);
 
         let error = lifecycle
-            .wait_for_start()
+            .report()
             .await
             .err()
             .ok_or_eyre("the start succeeded")?;
@@ -664,9 +657,9 @@ mod tests {
     /// channel, and tells it from the supervisor's death, which closes the channel.
     #[tokio::test]
     async fn the_shim_tells_a_stop_request_from_the_supervisors_death() -> eyre::Result<()> {
-        let (lifecycle, shim) = channel()?;
+        let (mut lifecycle, shim) = channel()?;
         shim.report_started();
-        let lifecycle = lifecycle.wait_for_start().await?;
+        lifecycle.report().await?;
 
         let requested_before = shim.stop_requested();
         lifecycle.request_stop(false);
@@ -717,9 +710,9 @@ mod tests {
             return Ok(());
         }
         let (lifecycle, shim) = channel()?;
-        let (owning, mut owning_shim) = channel()?;
+        let (mut owning, mut owning_shim) = channel()?;
         owning_shim.report_started_owning_cleanup();
-        let owning = owning.wait_for_start().await?;
+        owning.report().await?;
 
         // The descriptors below the lowest free one are all open, so a soft limit there leaves
         // no fd to take, as under `EMFILE`.

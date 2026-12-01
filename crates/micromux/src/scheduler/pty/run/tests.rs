@@ -868,6 +868,39 @@ async fn released_before_the_probe_ended(
     Ok(released_early)
 }
 
+/// The run waits for its probe to end, however long the probe's teardown takes, so the cleanup
+/// it releases next never overlaps a probe that still stops.
+#[tokio::test(start_paused = true)]
+async fn a_slow_probe_teardown_is_waited_for() -> eyre::Result<()> {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let ended = Arc::new(AtomicBool::new(false));
+    let cancellation = CancellationToken::new();
+    // A probe that takes half a minute to stop, as one whose shim is slow to sweep would.
+    let task = tokio::spawn({
+        let cancellation = cancellation.clone();
+        let ended = Arc::clone(&ended);
+        async move {
+            cancellation.cancelled().await;
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            ended.store(true, Ordering::SeqCst);
+        }
+    });
+    let mut probe = Some(super::Probe {
+        task,
+        cancellation: cancellation.drop_guard(),
+    });
+
+    super::stop_health_task(&"slow".to_string(), &mut probe).await;
+
+    assert!(
+        ended.load(Ordering::SeqCst),
+        "the run went on before its probe ended"
+    );
+    Ok(())
+}
+
 /// Only a contained service with a cleanup is offered it: the shim of one without finds nothing
 /// on its channel before the stop.
 #[tokio::test]

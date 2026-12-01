@@ -1,0 +1,77 @@
+# 10. Every child a probe or a cleanup starts has an owner from its spawn through its reap, and a probe's shim stops the probe on its channel's end
+
+**Status:** accepted · **Date:** 2026-12-01 · supersedes C5 of [ADR 8](0008-the-service-shim-owns-its-cleanup.md) for probes
+
+## Context
+
+Health probes and the cleanup-only shim were spawned with `tokio::process::Command` (issue #145).
+Tokio 1.54 forks and execs the child first, and registers its pipes and its exit watch afterwards.
+A registration that fails there drops the `std::process::Child` before `kill_on_drop` exists, so the child runs on with nobody to stop or reap it, while the attempt reads as a failed spawn.
+
+The supervisor stopped a contained probe by killing its shim's process group from outside (issue #150).
+A descendant the probe started in another group or session escaped that kill, since only the shim, a subreaper on Linux, could still reach it, and it could overlap the service's cleanup.
+A probe that exited on its own left such a descendant too.
+The run's join of its probe gave up after two seconds, so the cleanup could start while the probe still stopped.
+
+The class of bug is the one [ADR 9](0009-the-owner-of-a-runs-processes-finishes-its-teardown.md) names for a run: from a successful spawn through teardown and reap, one surviving owner must hold both the obligation to finish and the means to act on the right processes, even when the one observing it fails or goes.
+
+## Decision
+
+- **Everything a launch registers comes before its spawn:** a probe's output pipes with their readers on the runtime, its lifecycle channel, and the subscription to `SIGCHLD` with the reaper.
+  No probe or cleanup is launched through `tokio::process`.
+  `PendingStart::spawn` takes the shim's end and closes the launch's copy after the spawn, so nothing fallible follows a successful spawn.
+- **Two kinds of owner, one type each in `child_process`.**
+  An `OwnedChild` is a child that a thread of its own owns, a direct probe's or a direct cleanup's: it leads a process group of its own on Unix, and on Windows sits in a kill-on-close job, outside which it is killed and waited for.
+  Its owner observes its exit without reaping it, stops its group while it is unreaped, and only its finish reaps it, after a last kill of what it left.
+  A `ShimChild` is a containment shim that the supervisor waits for on its runtime, a service's, a probe's or a cleanup-only one; dropped before its reap, it goes to the reaper with the run's fence, and nothing signals it but the last resort against a cleanup-only shim past its timeout.
+- **A direct probe's owner is a thread of its own**, started before the spawn.
+  The closing of its task's stop channel is the stop, by the task or by the task's loss, and it reports the probe's end only after the last kill and the reap.
+- **A contained probe's stop is its channel's end of file.**
+  On a cancellation, a timeout or a failed start report, the probe's task closes its end and waits until the shim exited and is reaped.
+  A probe's shim gets no grace period, and the supervisor never signals it.
+- **A probe's shim stops what the probe left once the probe's command exited on its own**, at once, as what a finished cleanup leaves is stopped.
+- **The run waits for its probe without a deadline** before it ends its requests, which releases the cleanup; the shutdown's drain still bounds a shutdown.
+- **The cleanup-only shim's go is the end of its stdin**, which the supervisor closes, and which a supervisor or a run's task that is gone closes too.
+
+## Decisions
+
+### D1. An owned launch instead of Tokio's
+
+- *Why:* an error after the fork cannot lose the child, since everything fallible came first, and the owner holds the child from the spawn on.
+- *Rejected:* handling Tokio's spawn error, which no longer has the child.
+- *Cost:* a thread per attempt of a direct probe, which polls its probe's exit every 10 ms.
+
+### D2. The end of file stops a contained probe, instead of the supervisor's group kill
+
+- *Why:* only the shim reaches the probe's descendants outside its group, and a second authority over the probe's stop would race the shim's.
+- *Supersedes* C5 of ADR 8 for probes: a probe no longer keeps the supervisor's kill of its shim's group, nor a deadline of the supervisor's on its stop.
+- *Consequence:* a probe's shim that wedges holds its run's cleanup back, as a service's shim holds its run.
+
+### D3. The terminal tells a probe's shim from a service's
+
+- *Why:* a probe's shim and that of a service without a cleanup get the same arguments, and a service's processes that outlive its command on a natural exit stay, as they do on a direct run.
+  Only a service runs on a terminal.
+- *Rejected:* a flag for probes, a mode that an older shim rejects; stopping what any shim's command leaves on a natural exit, which changes services.
+- *Revisit* if a service runs without a terminal, or once services stop what their command leaves on a natural exit too.
+
+### D4. Not built
+
+A launcher for every child, a thread per contained attempt, a new lifecycle message, and a barrier across processes for shutdown each add machinery that these guarantees do not need.
+
+## Limits
+
+- On macOS a descendant that was orphaned outside the shim's tree and group before the stop escapes.
+- Where the process table cannot be read, the shim's stop reaches only the probe's process group.
+- When the run's task is lost or the supervisor dies, the probe's stop and the cleanup can overlap, as ADR 8's C2 accepts.
+- `session/git.rs` still runs `git` and `gh` through Tokio, so a registration that fails after their fork leaves them without an owner.
+- A shim from before this decision, which only a downgrade on macOS starts, leaves what a finished probe left in its process group.
+
+## References
+
+- `crates/micromux/src/child_process/unix/owned.rs`, `crates/micromux/src/child_process/windows.rs`: `OwnedChild`
+- `crates/micromux/src/child_process/unix/shim.rs`: `ChildExits`, `ShimChild`; `crates/micromux/src/child_process/unix/reaper.rs`
+- `crates/micromux/src/health_check/mod.rs`: `launch`, `Process`; `crates/micromux/src/health_check/owner.rs`: `DirectProbe`; `crates/micromux/src/health_check/unix.rs`: `ContainedProbe`
+- `crates/micromux/src/cleanup/mod.rs`: `Cleanup::run`, `wait_direct`; `crates/micromux/src/cleanup/unix.rs`: `ShimProcess`
+- `crates/micromux/src/containment/lifecycle.rs`: `PendingStart::spawn`; `crates/micromux/src/containment/shim/mod.rs`: `run`
+- `crates/micromux/src/scheduler/pty/run/mod.rs`: `stop_health_task`
+- Issues #145 and #150

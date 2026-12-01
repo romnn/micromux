@@ -345,6 +345,8 @@ enum Watch {
 /// channel does not pass.
 /// A shim whose supervisor offered it the service's cleanup also runs the cleanup, see
 /// [`finish_owned`].
+/// A probe's shim, which runs without a terminal, also stops what its command left behind once
+/// the command exited on its own.
 fn run(args: &ShimArgs, lifecycle: Option<ShimEnd>) -> i32 {
     let (sender, signals) = mpsc::channel();
     let mut supervisor = match lifecycle {
@@ -368,14 +370,27 @@ fn run(args: &ShimArgs, lifecycle: Option<ShimEnd>) -> i32 {
         Ok(started) => started,
         Err(status) => return status,
     };
+    // Only a service runs on a terminal, which hangs up; a probe runs without one.
+    let terminal = std::io::stdin().is_terminal();
     let mut ended = None;
-    let watch = watch(args, &mut supervisor, child, &signals, &mut ended);
+    let watch = watch(args, &mut supervisor, terminal, child, &signals, &mut ended);
     // A natural exit and a stop reach the same cleanup.
     if let Supervisor::Offered(offer) = &mut supervisor {
         return finish_owned(args, offer, lock.as_ref(), child, &mut ended);
     }
-    if let Watch::Stop { supervisor_gone } = watch {
-        stop(args, &supervisor, supervisor_gone, child, &mut ended);
+    match watch {
+        Watch::Stop { supervisor_gone } => {
+            stop(args, &supervisor, supervisor_gone, child, &mut ended);
+        }
+        // A probe's attempt is over once its command exited, and its service's cleanup may come
+        // next, so nothing of it may stay, a descendant that left the probe's process group
+        // included, which only the shim reaches.
+        // It goes at once, as what a finished cleanup leaves does: a probe that ended has nothing
+        // left to finish.
+        Watch::Exited if !terminal => {
+            clean_up(args.stop_signal, Duration::ZERO, None, child, &mut ended);
+        }
+        Watch::Exited => {}
     }
     status(ended)
 }
@@ -385,12 +400,11 @@ fn run(args: &ShimArgs, lifecycle: Option<ShimEnd>) -> i32 {
 fn watch(
     args: &ShimArgs,
     supervisor: &mut Supervisor,
+    terminal: bool,
     child: Workload,
     signals: &mpsc::Receiver<Received>,
     ended: &mut Option<Ended>,
 ) -> Watch {
-    // Only a terminal hangs up; healthchecks run without one.
-    let terminal = std::io::stdin().is_terminal();
     let own_pid = i32::try_from(std::process::id()).ok();
     let hung_up = || terminal && hung_up(std::io::stdin().as_fd());
 
@@ -784,8 +798,9 @@ fn exit_code(ended: Option<Ended>) -> i32 {
     }
 }
 
-/// Runs a cleanup once the supervisor says go on stdin, or once the stdin closes because the
-/// supervisor died, and returns the cleanup's status.
+/// Runs a cleanup once its stdin closes, which the supervisor does to say go and a supervisor
+/// that died does too, or once it reads a byte there, the go of a supervisor from before, and
+/// returns the cleanup's status.
 ///
 /// The supervisor already started the log with a header for the run.
 fn run_cleanup_only(args: &CleanupOnlyArgs) -> i32 {

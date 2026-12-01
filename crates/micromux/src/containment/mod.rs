@@ -28,6 +28,12 @@
 //! forwarded to the command.
 //! When the command exits on its own, the shim exits with the same status.
 //!
+//! A probe's shim runs without a terminal, and its probe gets no grace period.
+//! The probe's task stops it by closing its end of the channel, on a cancellation, a timeout or a
+//! failed start, and waits until the shim stopped the probe's processes and exited.
+//! A probe whose command exits on its own has what it left behind stopped as well, so nothing of
+//! a probe outlives its attempt.
+//!
 //! A shim started without the channel serves a supervisor from before it, which on macOS can
 //! start a newer shim after an upgrade, since it runs the shim from its binary's path.
 //! Such a supervisor signals the process group and sweeps escaped descendants itself, so the shim
@@ -59,9 +65,9 @@
 //! Such a supervisor runs the cleanup of a live run through a second, cleanup-only shim
 //! (`--cleanup-only`), as a newer supervisor does for a shim from before the offer, which reports
 //! a start without the cleanup.
-//! The cleanup-only shim starts as soon as a run's process exited, waits for the supervisor's go
-//! on its stdin, and finishes the cleanup even if the supervisor dies meanwhile, since a closed
-//! stdin means go as well.
+//! The cleanup-only shim starts as soon as a run's process exited, and waits for its stdin to
+//! close, which the supervisor does to say go, and which a supervisor or a run's task that is gone
+//! does as well, so it finishes the cleanup whatever happens to them.
 //! It holds the cleanup lock while it cleans up, as the service shim does after its supervisor
 //! died.
 //! A shim from before the lifecycle channel rejects the channel's flag and starts nothing, which
@@ -77,8 +83,7 @@
 //! The handoff contract is in the reservation store's documentation.
 //!
 //! What stays outside: a process that detaches in the milliseconds between a forced stop's last
-//! process walk and its group kill, if the supervisor dies right then, and descendants that a
-//! probe detached before it ended.
+//! process walk and its group kill, if the supervisor dies right then.
 //! Where the process table cannot be read, as in a PID namespace whose `/proc` is the host's, the
 //! shim's stop reaches only the command's process group.
 //! For a command that shares the shim's group, as without an offer, its forced step then kills
@@ -192,6 +197,13 @@ impl Wrapped {
     ///
     /// It has no fork hook, unless the `mark-fds-on-every-spawn` feature asks for one, since the
     /// shim closes the fds it inherited itself, see [`crate::child_process`].
+    #[cfg_attr(
+        not(unix),
+        expect(
+            dead_code,
+            reason = "only Unix launches a probe's or a cleanup's shim, which this command starts"
+        )
+    )]
     pub(crate) fn command(&self) -> std::process::Command {
         let mut command = if cfg!(feature = "mark-fds-on-every-spawn") {
             crate::child_process::command(&self.program)
@@ -201,19 +213,6 @@ impl Wrapped {
         command.args(&self.args);
         command
     }
-}
-
-/// The lifecycle channel of a launch under the shim, the supervisor's end and the shim's, or
-/// `None` when containment is off.
-///
-/// It registers the supervisor's end with the runtime, so it must run inside one, before the
-/// launch spawns anything.
-///
-/// # Errors
-///
-/// Returns an error when the channel cannot be created.
-pub(crate) fn channel() -> std::io::Result<Option<(Lifecycle, PendingStart)>> {
-    executable().map(PendingStart::new).transpose()
 }
 
 /// The shim that launches commands, or `None` when containment is off.

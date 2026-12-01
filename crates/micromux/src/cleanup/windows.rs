@@ -1,62 +1,32 @@
-//! The Windows side of running a cleanup: the kill-on-close job that holds a direct cleanup.
+//! The Windows side of running a cleanup, which starts no cleanup-only shim.
 
-use std::time::{Duration, Instant};
+use std::fs::File;
+use std::io;
+use std::process::ExitStatus;
 
-use crate::spec::StopSignal;
+/// The stand-in for a cleanup-only shim, which only Unix starts, since only Unix has a shim.
+pub(super) enum ShimProcess {}
 
-/// Does nothing: Windows starts no cleanup-only shim, since only Unix has a shim.
-pub(super) fn kill_group(_child: &tokio::process::Child) {}
+impl ShimProcess {
+    /// Fails, since only Unix has a shim.
+    pub(super) fn spawn(
+        _wrapped: &crate::containment::Wrapped,
+        _cleanup: &super::Cleanup,
+        _fence: Option<File>,
+    ) -> io::Result<Self> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
 
-/// Does nothing: a direct cleanup's processes are held by its job instead.
-pub(super) fn lead_own_group(_command: &mut std::process::Command) {}
+    pub(super) fn go(&mut self) {
+        match *self {}
+    }
 
-pub(super) use win32job::Job as ProcessJob;
+    pub(super) fn wait(&mut self) -> std::future::Ready<io::Result<ExitStatus>> {
+        match *self {}
+    }
 
-/// Puts a direct cleanup's process tree in a kill-on-close job, which closing terminates.
-pub(super) fn attach_job(child: &std::process::Child) -> Result<ProcessJob, String> {
-    use std::os::windows::io::AsRawHandle as _;
-
-    crate::windows_job::attach_kill_on_close(child.as_raw_handle() as isize)
-        .map_err(|err| err.to_string())
-}
-
-/// Waits for a directly run cleanup, terminating its job once it runs past `timeout`.
-///
-/// Closing the job also kills whatever the cleanup leaves behind once it exits.
-pub(super) fn wait_direct(
-    child: &mut std::process::Child,
-    timeout: Duration,
-    _stop_signal: StopSignal,
-    job: ProcessJob,
-) -> super::DirectExit {
-    let deadline = Instant::now().checked_add(timeout);
-    let exited = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(Ok(status)),
-            Ok(None) => {}
-            Err(err) => break Some(Err(err)),
-        }
-        let now = Instant::now();
-        let wait = match deadline {
-            Some(deadline) if now >= deadline => break None,
-            Some(deadline) => super::EXIT_POLL_INTERVAL.min(deadline - now),
-            None => super::EXIT_POLL_INTERVAL,
-        };
-        std::thread::sleep(wait);
-    };
-    drop(job);
-    let Some(status) = exited else {
-        if let Err(err) = child.kill() {
-            tracing::debug!(?err, "cannot kill the cleanup past its timeout");
-        }
-        return super::DirectExit {
-            status: child.wait(),
-            timed_out: true,
-        };
-    };
-    super::DirectExit {
-        status,
-        timed_out: false,
+    pub(super) fn kill(&self) {
+        match *self {}
     }
 }
 

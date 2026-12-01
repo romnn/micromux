@@ -33,8 +33,8 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 
 use super::platform::PtySlave;
 use super::{
-    ChildEvent, Contained, Error, HEALTH_TASK_STOP_TIMEOUT, LogReaderHandle, Owner,
-    PTY_HANGUP_AFTER_ESCALATION, PtyHandles, Registrations, RunChild, Spawn, Terminal,
+    ChildEvent, Contained, Error, LogReaderHandle, Owner, PTY_HANGUP_AFTER_ESCALATION, PtyHandles,
+    Registrations, RunChild, Spawn, Terminal,
 };
 use crate::cleanup::{CleanupOutcome, LogMirror};
 use crate::containment::{PendingStart, Report};
@@ -224,7 +224,8 @@ async fn run(params: RunParams) {
                     Ok((lifecycle, start))
                 })
                 .map_err(|err| Error::operation("failed to create the containment channel", err))?;
-            let registrations = Registrations::new()?;
+            let registrations = Registrations::new()
+                .map_err(|err| Error::operation("failed to watch for child exits", err))?;
             Ok((
                 lifecycle,
                 Contained {
@@ -658,7 +659,6 @@ fn spawn_health_task(task: HealthTask<'_>) -> Option<Probe> {
         events_tx: events_tx.clone(),
         shutdown: shutdown.clone(),
         terminate: cancellation.clone(),
-        stop: super::stop_policy(service),
     };
     Some(Probe {
         task: tokio::spawn(crate::health_check::run_loop(health_check, params)),
@@ -666,27 +666,17 @@ fn spawn_health_task(task: HealthTask<'_>) -> Option<Probe> {
     })
 }
 
-/// Ends the run's probe, and waits for it to end.
+/// Ends the run's probe, and waits until its owner stopped and reaped what it started.
+///
+/// The wait has no deadline, so the cleanup that follows never overlaps a probe that still
+/// stops; a shutdown bounds its own wait for the run.
 async fn stop_health_task(service_id: &ServiceID, probe: &mut Option<Probe>) {
-    let Some(Probe {
-        mut task,
-        cancellation,
-    }) = probe.take()
-    else {
+    let Some(Probe { task, cancellation }) = probe.take() else {
         return;
     };
     drop(cancellation);
-    if tokio::time::timeout(HEALTH_TASK_STOP_TIMEOUT, &mut task)
-        .await
-        .is_err()
-    {
-        tracing::warn!(%service_id, "timed out stopping healthcheck task");
-        task.abort();
-        if let Err(err) = task.await
-            && !err.is_cancelled()
-        {
-            tracing::warn!(?err, %service_id, "the healthcheck task failed");
-        }
+    if let Err(err) = task.await {
+        tracing::warn!(?err, %service_id, "the healthcheck task failed");
     }
     #[cfg(all(test, unix))]
     stalls::hold(service_id, stalls::Stage::ProbeStopped).await;

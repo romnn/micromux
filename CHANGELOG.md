@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **A health probe no longer leaves processes running once it ends, is cancelled or times out.**
+  Its containment shim now stops what it started before the service's `cleanup` runs.
 - **Shutdown no longer blocks on a service's teardown, and the teardown no longer ends with
   micromux.** Past the shutdown's deadline micromux exits, while the containment shim finishes
   stopping the service and running its `cleanup`.

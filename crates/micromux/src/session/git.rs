@@ -147,6 +147,12 @@ impl GitProvider for Commands {
     }
 }
 
+/// Runs `command` for its stdout, within `timeout`.
+///
+/// Unlike a service's, a probe's or a cleanup's processes, it runs through Tokio, which registers
+/// the child's pipes and exit watch after the fork.
+/// A registration that fails there leaves the short-lived, read-only `git` or `gh` without an
+/// owner, which is accepted here.
 async fn command_output(command: &mut Command, timeout: Duration) -> Option<Vec<u8>> {
     let output = tokio::time::timeout(
         timeout,

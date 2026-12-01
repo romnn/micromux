@@ -14,6 +14,8 @@
 //!
 //! It also tells whether a child exited without reaping it, so its owner can still signal its
 //! process group by the child's pid.
+//! It holds the children micromux waits for: one that a thread of its own owns, see
+//! [`OwnedChild`], and a shim that the supervisor waits for on its runtime, see [`ShimChild`].
 
 use std::ffi::OsStr;
 use std::io;
@@ -21,6 +23,13 @@ use std::os::unix::process::CommandExt as _;
 use std::process::Command;
 
 use nix::libc;
+
+mod owned;
+mod reaper;
+mod shim;
+
+pub(crate) use owned::OwnedChild;
+pub(crate) use shim::{ChildExits, ShimChild};
 
 cfg_select! {
     target_os = "linux" => {

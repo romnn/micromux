@@ -1069,6 +1069,73 @@ fn a_stopped_services_cleanup_runs_once_by_the_live_supervisor() -> eyre::Result
     Ok(())
 }
 
+/// A live supervisor that stops a service ends its probe by closing the probe's channel, and its
+/// shim stops what the probe started, a worker that detached into a session of its own and
+/// ignores the stop signal included, at once and before the service's cleanup runs.
+///
+/// Linux keeps the worker within the probe's shim's reach, which is a subreaper.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_cancelled_probes_detached_worker_is_gone_before_the_cleanup() -> eyre::Result<()> {
+    let directory = tempfile::tempdir()?;
+    std::fs::write(directory.path().join("worker.pl"), WORKER)?;
+    // The service's long grace period would hold the probe's stop for half a minute, were the
+    // probe's shim to wait it out.
+    std::fs::write(
+        directory.path().join("micromux.yaml"),
+        indoc::indoc! {r#"
+            version: 1
+            services:
+              svc:
+                command: ["sh", "-c", "echo $$ > svc.pid; exec sleep 300"]
+                stop_grace_period: 30s
+                healthcheck:
+                  test: ["sh", "-c", "perl -MPOSIX ./worker.pl TERM & exec sleep 300"]
+                  timeout: 300s
+                cleanup:
+                  command:
+                    - sh
+                    - -c
+                    - if kill -0 $(cat worker.pid) 2> /dev/null; then echo running; else echo gone; fi >> probe-worker
+        "#},
+    )?;
+    let mut supervisor = serve(Path::new(MICROMUX), directory.path())?;
+    let pids = read_pids(
+        directory.path(),
+        &["svc.pid", "worker.pid"],
+        &mut supervisor,
+    )?;
+
+    let disabled = common::micromux(directory.path())
+        .args(["ctl", "disable", "svc"])
+        .current_dir(directory.path())
+        .stdout(Stdio::null())
+        .status()?;
+    let exited = common::micromux(directory.path())
+        .args(["ctl", "wait", "svc", "--exit", "--timeout", "20s"])
+        .current_dir(directory.path())
+        .output();
+    let probe_worker = std::fs::read_to_string(directory.path().join("probe-worker"));
+    supervisor.kill()?;
+    supervisor.wait()?;
+    std::fs::write(directory.path().join("release"), "")?;
+    let survivors = survivors_after(&pids, Duration::from_secs(10));
+
+    assert!(disabled.success());
+    // The run ended well within the service's grace period, so the probe's stop did not wait.
+    let exited = exited?;
+    assert!(
+        matches!(exited.status.code(), Some(0 | 3)),
+        "{:?}: {}",
+        exited.status,
+        String::from_utf8_lossy(&exited.stderr)
+    );
+    // The cleanup found the probe's worker gone, and nothing outlived the session.
+    assert_eq!(probe_worker?, "gone\n");
+    eyre::ensure!(survivors.is_empty(), "survived the stop: {survivors:?}");
+    Ok(())
+}
+
 /// A run that loses its owner while the supervisor lives on, which closes the supervisor's end of
 /// the lifecycle channel, leaves the stop to the shim: it takes the service's whole tree down and
 /// runs the cleanup exactly once, since the supervisor no longer will.
@@ -1889,6 +1956,46 @@ fn an_owning_shim_stops_what_a_service_leaves_before_the_cleanup() -> eyre::Resu
     assert_eq!(
         std::fs::read_to_string(directory.path().join("cleanups"))?,
         "gone\n"
+    );
+    Ok(())
+}
+
+/// A probe's shim, which runs without a terminal, stops what its command left behind once the
+/// command exited on its own, a worker that detached into a session of its own included, so
+/// nothing of a finished probe outlives it.
+///
+/// Linux keeps the orphaned worker within the shim's reach, which is a subreaper.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_probes_shim_stops_what_its_command_leaves_behind() -> eyre::Result<()> {
+    let directory = tempfile::tempdir()?;
+    std::fs::write(directory.path().join("worker.pl"), WORKER)?;
+    let mut channel = channel_shim(
+        directory.path(),
+        &[
+            "sh",
+            "-c",
+            "perl -MPOSIX ./worker.pl TERM & while [ ! -s worker.pid ]; do sleep 0.01; done",
+        ],
+        &[],
+        &[],
+        false,
+    )?;
+
+    let started = channel.report()?;
+    let exited = exit_status(&mut channel.shim.0, Duration::from_secs(30));
+    let worker = read_pid(
+        &directory.path().join("worker.pid"),
+        Instant::now() + Duration::from_secs(1),
+    )?;
+    let survivors = survivors_after(&[worker], Duration::from_secs(1));
+
+    assert_eq!(started.tag, tag::STARTED);
+    assert!(exited?.success());
+    assert_eq!(
+        survivors,
+        Vec::<i32>::new(),
+        "the probe's worker survived it"
     );
     Ok(())
 }

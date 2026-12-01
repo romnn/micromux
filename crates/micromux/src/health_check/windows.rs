@@ -1,27 +1,42 @@
-//! Owning a probe's process tree on Windows through a kill-on-close job.
+//! Probes on Windows, which runs no shim: the pipes that carry a probe's output.
 
 use std::io;
+use std::path::Path;
 use std::process::ExitStatus;
 
-/// Does nothing: Windows has no process groups, and a probe's job holds what it starts instead.
-pub(crate) fn lead_own_group(_command: &mut tokio::process::Command) {}
+/// The runtime's end of a pipe that carries a probe's output.
+pub(super) type OutputReader = tokio::process::ChildStdout;
 
-pub(super) use win32job::Job as ProcessJob;
-
-/// Puts a probe's process tree in a kill-on-close job, which closing terminates.
-pub(super) fn attach_job(process: &tokio::process::Child) -> io::Result<ProcessJob> {
-    let handle = process
-        .raw_handle()
-        .ok_or_else(|| io::Error::other("healthcheck child exposed no process handle"))?;
-    crate::windows_job::attach_kill_on_close(handle as isize).map_err(io::Error::other)
+/// Opens a pipe for a probe's output, whose read end the runtime reads on its blocking threads.
+pub(super) fn output_pipe() -> io::Result<(OutputReader, io::PipeWriter)> {
+    let (reader, writer) = io::pipe()?;
+    let reader = std::process::ChildStdout::from(std::os::windows::io::OwnedHandle::from(reader));
+    Ok((OutputReader::from_std(reader)?, writer))
 }
 
-/// Does nothing: closing the probe's job kills its process tree instead.
-pub(super) fn kill_group(_process: &tokio::process::Child) {}
+/// The stand-in for a probe under a containment shim, which only Unix runs.
+pub(super) enum ContainedProbe {}
 
-/// Waits for the probe, whose job kills what it leaves behind once the attempt drops the job.
-pub(crate) async fn wait_for_probe_status(
-    process: &mut tokio::process::Child,
-) -> Result<ExitStatus, io::Error> {
-    process.wait().await
+impl ContainedProbe {
+    /// Fails, since only Unix runs probes under a shim.
+    pub(super) fn spawn(
+        _shim: &'static Path,
+        _program: &str,
+        _args: &[String],
+        _setup: super::Setup<'_>,
+    ) -> io::Result<Self> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    pub(super) fn started(&mut self) -> std::future::Ready<io::Result<()>> {
+        match *self {}
+    }
+
+    pub(super) fn exited(&mut self) -> std::future::Ready<io::Result<ExitStatus>> {
+        match *self {}
+    }
+
+    pub(super) fn stop(self) -> std::future::Ready<()> {
+        match self {}
+    }
 }

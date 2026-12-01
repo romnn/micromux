@@ -26,6 +26,15 @@
 //! `micromux exec` replaces its own process image instead, and keeps a plain
 //! [`std::process::Command`]: a hook between fork and exec would mark the live process's fds there,
 //! should the exec fail.
+//!
+//! Every child that micromux starts for a service, a probe or a cleanup has an owner from its
+//! spawn until it is reaped.
+//! A direct child's owner is a thread of its own, which stops what the child started and reaps
+//! it, see `OwnedChild`.
+//! A containment shim stops what it runs itself, and the supervisor waits for it on its runtime,
+//! with a reaper that takes the shim over once that wait is dropped, see `ShimChild` on Unix.
+//! A launch registers what the wait needs before the spawn, since a registration that failed
+//! after it would leave the child without an owner.
 
 use std::ffi::OsStr;
 use std::process::Command;
@@ -34,11 +43,14 @@ cfg_select! {
     unix => {
         mod unix;
         use unix as platform;
-        pub(crate) use unix::{close_inherited_fds, has_exited, pass_fd};
+        pub(crate) use unix::{
+            ChildExits, OwnedChild, ShimChild, close_inherited_fds, has_exited, pass_fd,
+        };
     }
     windows => {
         mod windows;
         use windows as platform;
+        pub(crate) use windows::OwnedChild;
     }
 }
 

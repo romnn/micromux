@@ -1,8 +1,9 @@
-//! The reaper of the containment shims whose run lost its task, such as to an aborted run task or
-//! to a runtime that shut down; a direct child's owner reaps its child itself.
+//! The reaper of the children whose owner was dropped before it reaped them, such as a shim whose
+//! run's task was aborted or whose runtime shut down; a child that a thread of its own owns is
+//! reaped by that thread.
 //!
-//! It is one thread that needs no runtime, started before a contained run spawns its first shim,
-//! so handing a shim over can never fail for want of a thread.
+//! It is one thread that needs no runtime, started before a launch spawns its first shim, so
+//! handing a shim over can never fail for want of a thread.
 //! It checks each pending child on its own, so a child that never exits, such as a shim stuck in
 //! an uninterruptible `exec`, holds up no other reap.
 
@@ -20,11 +21,11 @@ const POLL_INTERVAL: Duration = Duration::from_millis(100);
 /// The reaper, once a launch started it.
 static REAPER: Mutex<Option<Reaper>> = Mutex::new(None);
 
-/// A shim whose run's task was lost.
+/// A child whose owner was dropped before it reaped the child.
 pub(super) struct Orphan {
     pub(super) child: Child,
-    /// The locked fence of the resource the run needed, which keeps the next holder out until the
-    /// child is gone.
+    /// The locked fence of the resource the child's run needed, which keeps the next holder out
+    /// until the child is gone.
     #[expect(
         dead_code,
         reason = "held for RAII: the open fence keeps the resource's lock until the child is reaped"
@@ -92,7 +93,7 @@ fn reap(orphans: &mpsc::Receiver<Orphan>) {
                 tracing::error!(
                     ?err,
                     pid = orphan.child.id(),
-                    "cannot reap a child whose run lost its owner"
+                    "cannot reap a child whose owner is gone"
                 );
                 false
             }

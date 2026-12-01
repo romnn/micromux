@@ -20,7 +20,6 @@ use super::{Error, LogReaderHandle, PtyWriter};
 
 mod child;
 mod owner;
-mod reaper;
 mod spawn;
 mod termination;
 #[cfg(test)]
@@ -37,7 +36,9 @@ cfg_select! {
     }
 }
 
-pub(super) use child::{Registrations, RunChild};
+/// What a contained launch registers before it spawns its shim.
+pub(super) use crate::child_process::ChildExits as Registrations;
+pub(super) use child::RunChild;
 pub(super) use owner::Owner;
 
 const POLL_EVENTS: i16 = POLLIN | POLLHUP | POLLERR;
