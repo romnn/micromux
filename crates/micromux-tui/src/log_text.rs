@@ -21,7 +21,10 @@ pub(crate) struct RecordId {
     /// The service the record comes from: zero in a single service's pane, and a number that
     /// stays with the service's ID while every service's logs show.
     pub service: u32,
-    /// The record's sequence number in its service's log.
+    /// The stream the record was read from, which its sequence counts in, so a record of a
+    /// replaced stream never names one of its replacement.
+    pub stream: Option<LogStreamId>,
+    /// The record's sequence number in its stream.
     pub seq: u64,
 }
 
@@ -38,10 +41,14 @@ pub(crate) struct RecordKey {
 }
 
 impl RecordKey {
-    /// The key of record `seq` in a single service's pane.
-    pub(crate) fn of_seq(seq: u64) -> Self {
+    /// The key of record `seq` of `stream` in a single service's pane.
+    pub(crate) fn of_seq(stream: Option<LogStreamId>, seq: u64) -> Self {
         Self {
-            id: RecordId { service: 0, seq },
+            id: RecordId {
+                service: 0,
+                stream,
+                seq,
+            },
             timestamp_unix_ms: 0,
         }
     }
@@ -265,7 +272,12 @@ impl LogText {
         wrap: bool,
         width: u16,
     ) {
-        self.rebuild_lines(records.into_iter().map(tagged_lines), streams, wrap, width);
+        self.rebuild_lines(
+            records.into_iter().map(|record| tagged_lines(&record)),
+            streams,
+            wrap,
+            width,
+        );
     }
 
     /// Cuts out the records `keep` rejects and appends `records`, each line led by its record's
@@ -277,7 +289,10 @@ impl LogText {
         keep: impl Fn(RecordKey) -> bool,
         records: impl IntoIterator<Item = TaggedRecord<'a>>,
     ) {
-        self.edit_lines(keep, records.into_iter().map(tagged_lines));
+        self.edit_lines(
+            keep,
+            records.into_iter().map(|record| tagged_lines(&record)),
+        );
     }
 
     /// Appends `records`, each line led by its record's tag, laying out only the new lines.
@@ -287,7 +302,7 @@ impl LogText {
         &mut self,
         records: impl IntoIterator<Item = TaggedRecord<'a>>,
     ) {
-        self.extend_lines(records.into_iter().map(tagged_lines));
+        self.extend_lines(records.into_iter().map(|record| tagged_lines(&record)));
     }
 
     /// Cuts out the records `keep` rejects, with their lines and rows, and returns the lines cut
@@ -434,8 +449,9 @@ impl LogText {
             );
         }
         // Records are ordered by capture time; a single service's pane, which leaves that at
-        // zero, by sequence.
-        let place = |key: RecordKey| (key.timestamp_unix_ms, key.id.seq);
+        // zero, by stream and sequence, so a record of a replaced stream goes before every record
+        // of its replacement.
+        let place = |key: RecordKey| (key.timestamp_unix_ms, key.id.stream, key.id.seq);
         let record = self
             .record_starts
             .partition_point(|start| place(start.key) < place(key.record));
@@ -515,8 +531,8 @@ fn next_generation() -> u64 {
 ///
 /// Each record is parsed on its own, so a color one record leaves set never bleeds into the
 /// next, which may come from another service.
-fn tagged_lines(record: TaggedRecord<'_>) -> (RecordKey, Vec<Line<'static>>) {
-    let TaggedRecord { key, text, tag } = record;
+fn tagged_lines(record: &TaggedRecord<'_>) -> (RecordKey, Vec<Line<'static>>) {
+    let &TaggedRecord { key, text, tag } = record;
     let mut lines = parse_ansi(text).lines;
     if lines.is_empty() {
         lines.push(Line::default());
@@ -628,8 +644,8 @@ mod tests {
         let mut text = LogText::default();
         text.rebuild_lines(
             [
-                (RecordKey::of_seq(1), vec![Line::from("one line")]),
-                (RecordKey::of_seq(2), vec![Line::from("next record")]),
+                (RecordKey::of_seq(None, 1), vec![Line::from("one line")]),
+                (RecordKey::of_seq(None, 2), vec![Line::from("next record")]),
             ],
             super::LogStreams::default(),
             false,
@@ -638,7 +654,7 @@ mod tests {
 
         // A key taken while record 1 drew three lines stays on record 1.
         let key = RecordLine {
-            record: RecordKey::of_seq(1),
+            record: RecordKey::of_seq(None, 1),
             line: 2,
         };
         assert_eq!(text.find_record_line(key), Ok(0));

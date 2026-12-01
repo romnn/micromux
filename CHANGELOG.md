@@ -4,6 +4,8 @@
 
 - **An attached TUI no longer mixes a restarted session's old log lines with the new session's
   lines.**
+- **A TUI log pane scrolled up no longer jumps to an unrelated line when the attached session is
+  replaced.** It moves to the top of the new session's lines and stays paused.
 - **A service that is slow to start no longer freezes the rest of the session.** A start that
   takes over 10 seconds fails and backs off like a failed spawn.
 - **A PTY service's child no longer allocates between fork and exec, where mimalloc could hang

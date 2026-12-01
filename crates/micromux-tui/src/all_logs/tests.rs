@@ -736,7 +736,11 @@ fn a_record_is_found_by_its_service_and_sequence_however_the_roster_changes() {
     );
     let web_line = RecordLine {
         record: RecordKey {
-            id: RecordId { service: 1, seq: 1 },
+            id: RecordId {
+                service: 1,
+                stream: None,
+                seq: 1,
+            },
             timestamp_unix_ms: 100,
         },
         line: 0,

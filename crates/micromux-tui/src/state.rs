@@ -369,17 +369,16 @@ impl ServicePane {
 
     /// Builds the text from every line, in the default style from the first one on.
     fn rebuild(&mut self, wrap: bool, wrap_width: u16) {
+        let stream = self.log.stream();
         let mut carry = Style::default();
         let mut carry_before_last = carry;
         let records = self.log.lines.iter().map(|cached| {
             carry_before_last = carry;
             let (lines, left_set) = parse_carried(&cached.text, carry);
             carry = left_set;
-            (RecordKey::of_seq(cached.seq), lines)
+            (RecordKey::of_seq(stream, cached.seq), lines)
         });
-        let streams = self
-            .log
-            .stream()
+        let streams = stream
             .map(|stream| (self.id.clone(), stream))
             .into_iter()
             .collect();
@@ -391,6 +390,7 @@ impl ServicePane {
     /// Cuts out the lines dropped from the log and those from `changed_from` on, and appends the
     /// log's lines the text does not hold yet.
     fn edit(&mut self, changed_from: Option<u64>) {
+        let stream = self.log.stream();
         let first_kept = self.log.lines.front().map_or(u64::MAX, |cached| cached.seq);
         let keep = |key: RecordKey| {
             key.id.seq >= first_kept && changed_from.is_none_or(|from| key.id.seq < from)
@@ -415,7 +415,7 @@ impl ServicePane {
                 carry_before_last = carry;
                 let (lines, left_set) = parse_carried(&cached.text, carry);
                 carry = left_set;
-                (RecordKey::of_seq(cached.seq), lines)
+                (RecordKey::of_seq(stream, cached.seq), lines)
             })
             .collect();
         // Records fail `keep` only at the front, dropped, or at the end, redrawn.

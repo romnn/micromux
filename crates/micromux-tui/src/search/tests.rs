@@ -790,7 +790,7 @@ async fn a_query_with_sound_marks_keeps_the_border_and_prompt_whole() -> eyre::R
 
 /// An attached app over an offline mirror whose service `svc` logged `lines`, numbered from 1,
 /// showing every service's logs when `all_logs` holds, that has drawn one frame.
-fn attached_app(all_logs: bool, lines: &[&str]) -> eyre::Result<App> {
+fn attached_app(all_logs: bool, lines: &[impl AsRef<str>]) -> eyre::Result<App> {
     let (source, _forwarding) = crate::RemoteSource::offline();
     let terminal = source.terminal();
     let mut app = App::new(
@@ -801,7 +801,7 @@ fn attached_app(all_logs: bool, lines: &[&str]) -> eyre::Result<App> {
     );
     app.terminal_cols = WIDTH;
     app.terminal_rows = HEIGHT;
-    mirror_new_stream(&mut app, lines)?;
+    mirror_new_stream(&mut app, "svc", lines)?;
     if all_logs {
         press(&mut app, KeyCode::Char('A'));
     }
@@ -809,16 +809,17 @@ fn attached_app(all_logs: bool, lines: &[&str]) -> eyre::Result<App> {
     Ok(app)
 }
 
-/// Makes the mirror's entry of service `svc` anew with `lines`, numbered from 1, as the mirror
-/// does for a replaced session, and applies the changes that announce it.
-fn mirror_new_stream(app: &mut App, lines: &[&str]) -> eyre::Result<()> {
+/// Makes the mirror's entry of service `id` anew with `lines`, numbered from 1, as the mirror
+/// does for a replaced session or a service that joins, and applies the changes that announce
+/// it.
+fn mirror_new_stream(app: &mut App, id: &str, lines: &[impl AsRef<str>]) -> eyre::Result<()> {
     let SessionSource::Remote(source) = &app.source else {
         eyre::bail!("the app is not attached");
     };
     source.mirror_service(
         micromux::ServiceSnapshot::initial(
-            "svc".to_string(),
-            "svc".to_string(),
+            id.to_string(),
+            id.to_string(),
             Vec::new(),
             None,
             micromux::RestartPolicy::Never,
@@ -828,14 +829,14 @@ fn mirror_new_stream(app: &mut App, lines: &[&str]) -> eyre::Result<()> {
         Vec::new(),
     );
     source.mirror_logs(
-        "svc",
+        id,
         (1..)
             .zip(lines)
             .map(|(seq, line)| micromux::LogLine {
                 seq,
                 run_generation: 1,
                 timestamp_unix_ms: 0,
-                line: (*line).to_string(),
+                line: line.as_ref().to_string(),
             })
             .collect(),
     );
@@ -864,7 +865,11 @@ fn a_replaced_stream_drops_the_selection_and_the_current_match(all_logs: bool) -
     mouse(&mut app, MouseEventKind::Up(MouseButton::Left), to);
     assert_eq!(app.selected_text().as_deref(), Some("old line"));
 
-    mirror_new_stream(&mut app, &["new line", "new needle", "new needle again"])?;
+    mirror_new_stream(
+        &mut app,
+        "svc",
+        &["new line", "new needle", "new needle again"],
+    )?;
     let frame = draw(&mut app);
 
     // Nothing the selection pointed at is left, and no match is current until `n` or `N`.
@@ -886,4 +891,77 @@ async fn a_replaced_stream_drops_the_panes_selection_and_current_match() -> eyre
 #[tokio::test]
 async fn a_replaced_stream_drops_the_selection_and_current_match_of_all_logs() -> eyre::Result<()> {
     a_replaced_stream_drops_the_selection_and_the_current_match(true)
+}
+
+/// A view scrolled off the tail names its top row by the record's stream, so once the service's
+/// stream is replaced it goes to the top of the new records rather than to the new record that
+/// reuses its sequence, and it stays off the tail.
+#[tokio::test]
+async fn a_paused_view_of_a_replaced_stream_goes_to_the_top_of_the_new_records() -> eyre::Result<()>
+{
+    let numbered = |name: &str| {
+        (1..=100)
+            .map(|seq| format!("{name} line {seq:03}"))
+            .collect::<Vec<_>>()
+    };
+    let mut app = attached_app(false, &numbered("old"))?;
+    app.log_view.follow_tail = false;
+    app.log_view.scroll_offset = 50;
+    let frame = draw(&mut app);
+    let top = crate::render::log_view::text_area(app.hits.logs).y;
+    assert!(row_text(&frame, top).contains("old line 051"));
+
+    mirror_new_stream(&mut app, "svc", &numbered("new"))?;
+    let frame = draw(&mut app);
+
+    // The view shows the new first record at its top and still waits for the user to follow.
+    assert!(
+        row_text(&frame, top).contains("new line 001"),
+        "{}",
+        screen(&frame)
+    );
+    assert_eq!(app.log_view.scroll_offset, 0);
+    assert!(!app.log_view.follow_tail);
+    Ok(())
+}
+
+/// A drag in every service's logs that reaches a service only after it joined holds that end by
+/// its record's stream, so once that service's stream is replaced the end never names the
+/// replacement's record that reuses its sequence.
+#[tokio::test]
+async fn a_drag_end_in_a_replaced_stream_of_all_logs_never_moves_to_its_replacement()
+-> eyre::Result<()> {
+    let mut app = attached_app(true, &["svc one", "svc two"])?;
+    let frame = draw(&mut app);
+    mouse(
+        &mut app,
+        MouseEventKind::Down(MouseButton::Left),
+        find(&frame, "svc one")?,
+    );
+
+    // While the drag goes on, `web` joins with lines that go after `svc`'s, and the drag reaches
+    // them.
+    mirror_new_stream(&mut app, "web", &["web old one", "web old two"])?;
+    let frame = draw(&mut app);
+    let to = find(&frame, "web old two")?;
+    let to = Position::new(to.x + 10, to.y);
+    mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), to);
+    mouse(&mut app, MouseEventKind::Up(MouseButton::Left), to);
+    assert_eq!(
+        app.selected_text().as_deref(),
+        Some(indoc! {"
+            svc one
+            svc │ svc two
+            web │ web old one
+            web │ web old two"})
+    );
+
+    // `web` is replaced while `svc` keeps its stream, so the selection holds, but none of the
+    // new records takes the place of the old ones it ended on.
+    mirror_new_stream(&mut app, "web", &["web new one", "web new two"])?;
+    draw(&mut app);
+    let selected = app.selected_text().unwrap_or_default();
+    assert!(selected.starts_with("svc one"), "{selected:?}");
+    assert!(!selected.contains("web new"), "{selected:?}");
+    Ok(())
 }

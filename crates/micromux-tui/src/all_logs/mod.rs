@@ -21,6 +21,7 @@
 
 use std::collections::{HashMap, VecDeque};
 
+use micromux::LogStreamId;
 use ratatui::style::{Color, Stylize as _};
 use ratatui::text::Span;
 
@@ -387,6 +388,7 @@ struct MergedRecord<'a> {
 struct Source<'a> {
     number: u32,
     name: &'a str,
+    stream: Option<LogStreamId>,
     lines: std::iter::Peekable<std::collections::vec_deque::Iter<'a, CachedLine>>,
 }
 
@@ -397,6 +399,7 @@ impl Source<'_> {
         Some(RecordKey {
             id: RecordId {
                 service: self.number,
+                stream: self.stream,
                 seq: line.seq,
             },
             timestamp_unix_ms: line.timestamp_unix_ms,
@@ -422,6 +425,7 @@ fn sources<'a>(
             Source {
                 number: *number,
                 name: &service.snapshot.id,
+                stream: logs.get(&service.snapshot.id).and_then(ServiceLog::stream),
                 lines: lines.range(first..).peekable(),
             }
         })
