@@ -741,6 +741,8 @@ async fn stop_health_task(service_id: &ServiceID, probe: &mut Option<Probe>) {
             tracing::warn!(?err, %service_id, "the healthcheck task failed");
         }
     }
+    #[cfg(all(test, unix))]
+    stalls::wait(service_id, stalls::Stage::ProbeStopped);
 }
 
 /// A run's launch, which runs on a thread of its own.
@@ -964,7 +966,7 @@ impl SessionLeader {
     }
 }
 
-/// Launches that a test holds up on their thread, at a stage of its choice.
+/// Launches and runs that a test holds up on their thread, at a stage of its choice.
 #[cfg(all(test, unix))]
 pub(in crate::scheduler) mod stalls {
     use parking_lot::{Condvar, Mutex};
@@ -977,12 +979,15 @@ pub(in crate::scheduler) mod stalls {
         /// After the spawn, so the process runs while its run does not know of it yet, as during
         /// a slow `exec`.
         Spawned,
+        /// Once the run's probe ended, so the run's next step waits; it blocks the runtime's
+        /// thread that runs the run's task.
+        ProbeStopped,
     }
 
     static STALLED: Mutex<Vec<(String, Stage)>> = Mutex::new(Vec::new());
     static RELEASED: Condvar = Condvar::new();
 
-    /// Holds up every launch of `service_id` at `stage` until the returned stall is dropped.
+    /// Holds up every launch or run of `service_id` at `stage` until the returned stall is dropped.
     pub(in crate::scheduler) fn stall(service_id: &str, stage: Stage) -> Stall {
         STALLED.lock().push((service_id.to_string(), stage));
         Stall {
@@ -991,7 +996,7 @@ pub(in crate::scheduler) mod stalls {
         }
     }
 
-    /// Held-up launches of one service, which go on once it is dropped.
+    /// Held-up launches or runs of one service, which go on once it is dropped.
     pub(in crate::scheduler) struct Stall {
         service_id: String,
         stage: Stage,
@@ -1006,7 +1011,7 @@ pub(in crate::scheduler) mod stalls {
         }
     }
 
-    /// Blocks while the launches of `service_id` are held up at `stage`.
+    /// Blocks while the launches or runs of `service_id` are held up at `stage`.
     pub(super) fn wait(service_id: &str, stage: Stage) {
         let mut stalled = STALLED.lock();
         while stalled
