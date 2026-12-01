@@ -1,5 +1,5 @@
-//! A child that a thread of its own owns from its spawn until it reaped it, a direct probe or a
-//! direct cleanup, which leads a process group of its own.
+//! A child that one thread owns from its spawn until it reaped it: a direct probe or a direct
+//! cleanup, which leads a process group of its own, or a command that a containment shim starts.
 
 use std::io;
 use std::process::{Child, Command, ExitStatus};
@@ -8,10 +8,11 @@ use nix::sys::signal::Signal;
 
 use crate::spec::StopSignal;
 
-/// A child that a thread of its own owns, which leads a process group of its own.
+/// A child that one thread owns from its spawn until it reaped it.
 ///
-/// The child's pid is the number of its original group, which the child keeps from naming
-/// another group until it is reaped, even once it left the group or exited.
+/// The child's pid numbers the group it leads, if it leads one, which only the child can have
+/// made: the child keeps that number from naming another group until it is reaped, even once it
+/// left the group or exited.
 /// Its owner gives a stop its grace period, and then [`Self::finish`] kills the group and the
 /// child and reaps the child.
 pub(crate) struct OwnedChild {
@@ -32,11 +33,29 @@ impl OwnedChild {
     /// Returns an error when the child cannot be spawned.
     pub(crate) fn spawn(command: &mut Command) -> io::Result<Self> {
         std::os::unix::process::CommandExt::process_group(command, 0);
+        Self::spawn_placed(command)
+    }
+
+    /// Spawns `command` where the hooks its caller added place it: as the leader of a process
+    /// group or a session of its own, or in this process's group.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the child cannot be spawned.
+    pub(crate) fn spawn_placed(command: &mut Command) -> io::Result<Self> {
         Ok(Self {
             child: command.spawn()?,
             retired: false,
             check_failed: false,
         })
+    }
+
+    /// The child's pid, until another waiter took its status, after which the pid may name
+    /// another process.
+    ///
+    /// Until the child is reaped, the pid names it, and the group it leads, if any.
+    pub(crate) fn pid(&self) -> Option<u32> {
+        (!self.retired).then(|| self.child.id())
     }
 
     /// Whether the child exited, which leaves it unreaped.
@@ -71,8 +90,8 @@ impl OwnedChild {
 
     /// Sends `signal` to the child's original process group.
     pub(crate) fn stop(&mut self, signal: StopSignal) {
-        if !self.retired {
-            signal_group(self.pid(), signal.to_nix());
+        if let Some(pid) = self.pid() {
+            signal_group(pid.cast_signed(), signal.to_nix());
         }
     }
 
@@ -94,11 +113,27 @@ impl OwnedChild {
         self.finish_with(&mut System)
     }
 
-    fn finish_with(mut self, calls: &mut impl FinishCalls) -> io::Result<ExitStatus> {
+    /// Waits for the child and reaps it, without a kill, and returns how it ended.
+    ///
+    /// It serves an owner that stops what the child left itself, as a containment shim does for a
+    /// command that shares its process group.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the child is retired, or cannot be waited for.
+    pub(crate) fn reap(mut self) -> io::Result<ExitStatus> {
         if self.retired {
             return Err(io::Error::other("another waiter took the child's status"));
         }
-        let pid = self.pid();
+        self.child.wait()
+    }
+
+    fn finish_with(mut self, calls: &mut impl FinishCalls) -> io::Result<ExitStatus> {
+        let Some(pid) = self.pid() else {
+            return Err(io::Error::other("another waiter took the child's status"));
+        };
+        // A pid is a positive `pid_t`, which a `u32` holds unchanged.
+        let pid = pid.cast_signed();
         calls.kill_group(pid);
         calls.kill(pid);
         let exited = calls.wait_exited(pid).or_else(|err| {
@@ -122,11 +157,6 @@ impl OwnedChild {
         }
         calls.kill_group(pid);
         calls.reap(&mut self.child)
-    }
-
-    fn pid(&self) -> i32 {
-        // A pid is a positive `pid_t`, which a `u32` holds unchanged.
-        self.child.id().cast_signed()
     }
 }
 
@@ -237,8 +267,16 @@ mod tests {
     /// reaps it.
     fn short_lived() -> eyre::Result<(OwnedChild, i32)> {
         let child = OwnedChild::spawn(&mut Command::new("true"))?;
-        let pid = child.pid();
+        let pid = pid_of(&child)?;
         Ok((child, pid))
+    }
+
+    /// The pid of `child`, which is not retired.
+    fn pid_of(child: &OwnedChild) -> eyre::Result<i32> {
+        Ok(child
+            .pid()
+            .ok_or_else(|| eyre::eyre!("the child is retired"))?
+            .cast_signed())
     }
 
     /// Whether `pid` names no child of this process any more, which a reap leaves behind.
@@ -343,7 +381,7 @@ mod tests {
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         let child = OwnedChild::spawn(&mut command)?;
-        let pid = child.pid();
+        let pid = pid_of(&child)?;
         let deadline = Instant::now() + Duration::from_secs(10);
         while !directory.path().join("moved").exists() {
             eyre::ensure!(Instant::now() < deadline, "the child never left its group");

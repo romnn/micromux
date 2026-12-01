@@ -20,6 +20,9 @@
 //!   task runners such as turborepo do) are re-parented to it and stay reachable.
 //!   macOS has no subreaper: a process orphaned before the stop escapes, so cleanup there is best
 //!   effort.
+//! - It keeps the command unreaped until it last signals or scans the command's process group,
+//!   so the group's number names no other group meanwhile.
+//!   It scans no group that a descendant was seen in, whose number nothing keeps.
 //!
 //! The supervisor sends a contained service no stop signal itself, so the shim never has to work
 //! out whether a signal it received was the stop.
@@ -87,6 +90,9 @@
 //! process walk and its group kill, if the supervisor dies right then.
 //! Where the process table cannot be read, as in a PID namespace whose `/proc` is the host's, the
 //! shim's stop reaches only the command's process group.
+//! A command in a group of its own then keeps that group to the end of the grace period, however
+//! early it exits, since the shim cannot tell whether a member is left while it keeps the command
+//! unreaped.
 //! For a command that shares the shim's group, as without an offer, its forced step then kills
 //! the shim too, so a cleanup after it does not run.
 

@@ -3915,8 +3915,8 @@ mod escaped_descendants {
     /// Like [`LEADER_SCRIPT`], but the escapee waits for the leader to die and only
     /// then forks a worker, recording its pid. The worker is thus absent from any
     /// snapshot taken while the leader lived, and no walk can reach it through the
-    /// dead leader — only the pre-`Exited` expansion from the surviving escapee (or
-    /// its recorded group) can. The leader's owner keeps it an unreaped zombie until
+    /// dead leader — only the pre-`Exited` expansion from the surviving escapee
+    /// can. The leader's owner keeps it an unreaped zombie until
     /// that expansion ended, which `kill -0` would keep observing, so the escapee
     /// takes the zombie's state from `ps` for the leader's death.
     const FORKING_LEADER_SCRIPT: &str = "set -m; export MMX_LEADER_PID=$$; \
@@ -3925,17 +3925,6 @@ mod escaped_descendants {
                  sleep 120 & echo $! > \"$MMX_WORKER_PID\"; \
                  for ((i=0;i<120;i++)); do sleep 1; done' & \
         trap 'exit 0' TERM; for ((i=0;i<120;i++)); do sleep 1; done";
-
-    /// Like [`FORKING_LEADER_SCRIPT`], but the leader itself ignores TERM and survives
-    /// the whole grace window, driving the deadline escalation instead of the wait-arm
-    /// reap. The escapee reacts to the sweep's TERM by forking a worker into its own
-    /// (recorded) group and exiting: by the deadline the worker's parent chain is
-    /// gone, and only the recorded group can still name it.
-    const ESCALATING_LEADER_SCRIPT: &str = "set -m; \
-        bash -c 'trap \"sleep 120 & echo \\$! > \\\"$MMX_WORKER_PID\\\"; exit 0\" TERM; \
-                 echo $$ > \"$MMX_ESCAPEE_PID\"; : > \"$MMX_ESCAPEE_READY\"; \
-                 for ((i=0;i<1200;i++)); do sleep 0.05; done' & \
-        trap \"\" TERM; for ((i=0;i<120;i++)); do sleep 1; done";
 
     /// A leader with no descendants at all: `read` is a builtin, so nothing is forked
     /// until the TERM handler spawns an in-group helper and exits. The helper
@@ -4091,8 +4080,8 @@ mod escaped_descendants {
 
     /// A worker forked by the escapee *after* the leader died is invisible to every
     /// walk rooted at the leader and to the retained stamps. The pre-`Exited`
-    /// expansion must recover it — through the still-live escapee and its recorded
-    /// group — so shutdown reaps it along with the escapee.
+    /// expansion must recover it — through the still-live escapee — so shutdown
+    /// reaps it along with the escapee.
     #[tokio::test]
     async fn shutdown_reaps_workers_forked_after_the_leader_died() -> eyre::Result<()> {
         let fixture_dir = unique_tmp_dir("escaped-descendant-late-fork");
@@ -4144,67 +4133,6 @@ mod escaped_descendants {
         eyre::ensure!(
             worker_gone,
             "late-forked worker {worker:?} survived session shutdown"
-        );
-        Ok(())
-    }
-
-    /// The deadline escalation must run the same expansion as the wait-arm reap: the
-    /// leader survives the whole grace window ignoring TERM, the escapee forks a
-    /// worker and dies on the graceful pass, and by the deadline only the escapee's
-    /// recorded group still names the reparented worker.
-    #[tokio::test]
-    async fn escalation_reaps_workers_of_escapees_that_died_during_grace() -> eyre::Result<()> {
-        let fixture_dir = unique_tmp_dir("escaped-descendant-escalation");
-        fs::create_dir_all(&fixture_dir)?;
-        let mut services = ServiceMap::new();
-        // A wider grace than the sibling tests: the escapee must observe TERM (a 50ms
-        // poll granularity), fork the worker, and exit before the deadline fires.
-        services.insert(
-            "svc".to_string(),
-            escapee_service_with(
-                &fixture_dir,
-                ESCALATING_LEADER_SCRIPT,
-                Duration::from_secs(1),
-            )?,
-        );
-        let harness = spawn_harness(services, None);
-
-        let started: eyre::Result<i32> = async {
-            wait_until(&harness.reader, "svc", |snapshot| {
-                snapshot.run_generation == 1 && snapshot.execution == Execution::Running
-            })
-            .await?;
-            wait_for_escapee(&fixture_dir).await
-        }
-        .await;
-
-        harness.shutdown.cancel();
-        let scheduler_result = harness.handle.await;
-        let escapee = started?;
-        let worker: Option<i32> = fs::read_to_string(fixture_dir.join("worker"))
-            .ok()
-            .and_then(|contents| contents.trim().parse().ok());
-        let escapee_gone = wait_until_gone(escapee).await;
-        kill_best_effort(escapee);
-        let worker_gone = match worker {
-            Some(worker) => {
-                let gone = wait_until_gone(worker).await;
-                kill_best_effort(worker);
-                gone
-            }
-            None => false,
-        };
-        let _ = fs::remove_dir_all(&fixture_dir);
-        scheduler_result??;
-        eyre::ensure!(escapee_gone, "escapee {escapee} survived session shutdown");
-        eyre::ensure!(
-            worker.is_some(),
-            "the escapee never recorded a worker; the fixture did not exercise the \
-             escalation expansion"
-        );
-        eyre::ensure!(
-            worker_gone,
-            "worker {worker:?} of the grace-dead escapee survived the escalation"
         );
         Ok(())
     }

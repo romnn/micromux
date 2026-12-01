@@ -31,8 +31,9 @@
 //! spawn until it is reaped.
 //! A direct child's owner is a thread of its own, which stops what the child started and reaps
 //! it, see `OwnedChild`.
-//! A containment shim stops what it runs itself, and the supervisor waits for it on its runtime,
-//! with a reaper that takes the shim over once that wait is dropped, see `ShimChild` on Unix.
+//! A containment shim stops what it runs itself, which it owns as an `OwnedChild` too, and the
+//! supervisor waits for the shim on its runtime, with a reaper that takes the shim over once that
+//! wait is dropped, see `ShimChild` on Unix.
 //! A launch registers what the wait needs before the spawn, since a registration that failed
 //! after it would leave the child without an owner.
 
