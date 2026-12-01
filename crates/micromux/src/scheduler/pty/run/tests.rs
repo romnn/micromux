@@ -33,6 +33,8 @@ use crate::test_util::{service_config, spanned_string};
 /// It records its pid only once it handles these signals, so a test that acts on the pid, as by
 /// losing the run, which closes the channel and the terminal, never meets the shell's default
 /// handling.
+/// It writes each report from a subshell: macOS keeps a write that the closed channel refused in
+/// the shell's output buffer, which would flush it into the next redirected output, the log.
 ///
 /// Run with `--cleanup-only`, it stands in for a cleanup-only shim instead: it reads the go from
 /// its stdin, then runs the cleanup that its environment carries.
@@ -48,11 +50,12 @@ const SHIM: &str = indoc::indoc! {r#"
     trap '' HUP PIPE
     echo $$ > "$SHIM_PID"
     while [ -e "$SHIM_HOLD" ]; do sleep 0.01; done
+    report() { (printf "$1" >&"$fd") 2>/dev/null; }
     case "$SHIM_REPORT" in
-        started) printf '\001\000\000\000\000' >&"$fd" ;;
-        started-exit) printf '\001\000\000\000\000' >&"$fd"; exit 0 ;;
-        failed) printf '\002\002\000\000\000' >&"$fd"; exit 127 ;;
-        failed-stay) printf '\002\002\000\000\000' >&"$fd"; exec sleep 60 ;;
+        started) report '\001\000\000\000\000' ;;
+        started-exit) report '\001\000\000\000\000'; exit 0 ;;
+        failed) report '\002\002\000\000\000'; exit 127 ;;
+        failed-stay) report '\002\002\000\000\000'; exec sleep 60 ;;
     esac
     cat <&"$fd" > received
     echo closed >> "$SHIM_LOG"
