@@ -584,8 +584,7 @@ fn wait_direct(mut child: OwnedChild, timeout: Duration, stop_signal: StopSignal
             return Ok(false);
         }
         child.stop(stop_signal);
-        // A cleanup still there once the grace period is over is killed by the finish, whose wait
-        // needs no check that may keep failing.
+        // A cleanup still there once the grace period is over is killed by the finish.
         exited_by(&mut child, Instant::now().checked_add(CLEANUP_STOP_GRACE))?;
         Ok(true)
     });
@@ -1131,6 +1130,79 @@ mod tests {
         let outcome = cleanup.run(|_| {});
 
         assert!(outcome.timed_out, "{outcome:?}");
+        Ok(())
+    }
+
+    /// Runs `script` as a direct cleanup in `directory` with a timeout of `timeout`, and returns
+    /// how it ended and how long that took.
+    #[cfg(unix)]
+    fn run_direct(
+        directory: &std::path::Path,
+        script: &str,
+        timeout: Duration,
+    ) -> eyre::Result<(DirectExit, Duration)> {
+        let mut command = std::process::Command::new("sh");
+        command
+            .args(["-c", script])
+            .current_dir(directory)
+            .stdin(Stdio::null());
+        let child = OwnedChild::spawn(&mut command)?;
+        let started = Instant::now();
+        let exit = wait_direct(child, timeout, StopSignal::Term);
+        Ok((exit, started.elapsed()))
+    }
+
+    /// A direct cleanup past its timeout gets the stop signal, and one that exits on it ends
+    /// there, within the grace period, with its own status.
+    #[cfg(unix)]
+    #[test]
+    fn a_cleanup_that_stops_on_the_signal_ends_within_the_grace_period() -> eyre::Result<()> {
+        use std::os::unix::process::ExitStatusExt as _;
+
+        let directory = tempfile::tempdir()?;
+
+        let (DirectExit { status, timed_out }, took) = run_direct(
+            directory.path(),
+            "trap 'echo term > stopped; exit 0' TERM; while :; do sleep 0.05; done",
+            Duration::from_secs(1),
+        )?;
+
+        // The cleanup took the signal it was configured with and exited on it, well before the
+        // grace period would have run out.
+        let status = status?;
+        assert!(timed_out);
+        assert_eq!(status.code(), Some(0), "{status:?}, {:?}", status.signal());
+        assert_eq!(
+            std::fs::read_to_string(directory.path().join("stopped"))?,
+            "term\n"
+        );
+        assert!(
+            took < Duration::from_secs(1) + CLEANUP_STOP_GRACE,
+            "{took:?}"
+        );
+        Ok(())
+    }
+
+    /// A direct cleanup that ignores the stop signal is killed once the grace period is over, and
+    /// not before.
+    #[cfg(unix)]
+    #[test]
+    fn a_cleanup_that_ignores_the_signal_is_killed_after_the_grace_period() -> eyre::Result<()> {
+        use std::os::unix::process::ExitStatusExt as _;
+
+        let directory = tempfile::tempdir()?;
+        let timeout = Duration::from_millis(100);
+
+        let (DirectExit { status, timed_out }, took) = run_direct(
+            directory.path(),
+            "trap '' TERM; while :; do sleep 0.05; done",
+            timeout,
+        )?;
+
+        let status = status?;
+        assert!(timed_out);
+        assert_eq!(status.signal(), Some(nix::libc::SIGKILL), "{status:?}");
+        assert!(took >= timeout + CLEANUP_STOP_GRACE, "{took:?}");
         Ok(())
     }
 

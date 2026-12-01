@@ -22,8 +22,10 @@ The class of bug is the one [ADR 9](0009-the-owner-of-a-runs-processes-finishes-
   `PendingStart::spawn` takes the shim's end and closes the launch's copy after the spawn, so nothing fallible follows a successful spawn.
 - **Two kinds of owner, one type each in `child_process`.**
   An `OwnedChild` is a child that a thread of its own owns, a direct probe's or a direct cleanup's: it leads a process group of its own on Unix, and on Windows sits in a kill-on-close job, outside which it is killed and waited for.
-  Its owner observes its exit without reaping it, stops its group while it is unreaped, and only its finish reaps it, after a last kill of what it left and of the child itself, which may have moved to another group.
-  Once a stop is due to end in a kill, the owner goes to the finish at once, whose wait needs no exit check, so a check that keeps failing cannot hold up the reap.
+  Its owner observes its exit without reaping it and gives a stop its grace period.
+  Then its finish kills the original group and the child itself, which may have moved to another group, waits for the child's exit without reaping it, kills the group once more for what the child forked meanwhile, and reaps the child.
+  The unreaped child keeps the group's number from naming another group until that reap; a status that another waiter took ends every signal to it.
+  The finish waits for that exit in one blocking call, tried once more when interrupted, rather than polling, and goes on without it should it fail, so a check that keeps failing cannot hold up the reap.
   A `ShimChild` is a containment shim that the supervisor waits for on its runtime, a service's, a probe's or a cleanup-only one; dropped before its reap, it goes to the reaper with the run's fence, and nothing signals it but the last resort against a cleanup-only shim past its timeout.
 - **A direct probe's owner is a thread of its own**, started before the spawn.
   The closing of its task's stop channel is the stop, by the task or by the task's loss, and it reports the probe's end only after the last kill and the reap.
@@ -73,6 +75,9 @@ A launcher for every child, a thread per contained attempt, a new lifecycle mess
 - `session/git.rs` still runs `git` and `gh` through Tokio, so a registration that fails after their fork leaves them without an owner.
 - A shim from before this decision, which only a downgrade on macOS starts, leaves what a finished command left in its process group.
 - A member that forks after a pass of the natural-exit kill listed the process table, and exits before its row is read, leaves a child that the pass misses, which ends the kill when it finds no member.
+- A finish cannot make sure that no member of a direct child's original group is left: on macOS a group kill reaches only the members it listed, so a worker that the first kill missed can fork again after the last one, and when the wait for the child's exit fails, so can the child's last fork.
+  A finish means that the child was reaped and its group was killed on a best-effort basis, the last time after the child's exit when that was seen.
+  It has no bound in time while the child is stuck in uninterruptible I/O.
 - A shim's sweeps give up after their last pass, so a process that survives every pass, such as one in uninterruptible I/O, outlives the shim, and the cleanup can run beside it.
 - On macOS, a child that an embedding spawns itself, without micromux's fork hook, before a probe's lifecycle socket or a cleanup's go pipe is marked close-on-exec can inherit the supervisor's end.
   The probe then stops only once that copy closes or its command exits, and a cleanup-only shim may miss its go until the supervisor kills it past its timeout.

@@ -596,6 +596,65 @@ mod tests {
         recorded
     }
 
+    /// A direct probe that is cancelled is killed at once, with no grace period, so one that
+    /// ignores the stop signal ends as soon as one that does not.
+    #[tokio::test]
+    async fn a_cancelled_direct_probe_is_killed_at_once() -> eyre::Result<()> {
+        let dir = TempDir::new("micromux-hc-cancel-direct")?;
+        let hc = crate::HealthcheckSpec {
+            test: ["sh", "-c", "trap '' TERM; echo $$ > pid; exec sleep 60"]
+                .map(str::to_string)
+                .to_vec(),
+            timeout: std::time::Duration::from_secs(60),
+            ..crate::HealthcheckSpec::default()
+        };
+        let (_reader, sink) = run_sink("svc", 1);
+        let terminate = CancellationToken::new();
+        let run_handle = tokio::spawn({
+            let dir = dir.0.clone();
+            let terminate = terminate.clone();
+            async move {
+                let environment = HashMap::new();
+                super::run(
+                    &hc,
+                    1,
+                    RunParams {
+                        working_dir: Some(&dir),
+                        environment: &environment,
+                        sink,
+                        shutdown: CancellationToken::new(),
+                        terminate,
+                        shim: None,
+                    },
+                )
+                .await
+            }
+        });
+        let pid = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if let Ok(pid) = std::fs::read_to_string(dir.0.join("pid"))
+                    && let Ok(pid) = pid.trim().parse::<i32>()
+                {
+                    return pid;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+
+        terminate.cancel();
+        let cancelled = std::time::Instant::now();
+        let outcome =
+            tokio::time::timeout(std::time::Duration::from_secs(10), run_handle).await??;
+        let took = cancelled.elapsed();
+
+        // The probe was gone and reaped by the attempt's end, which no grace period held up.
+        assert!(matches!(outcome, Ok(Outcome::Cancelled)));
+        assert!(reaped(pid), "the cancelled probe was not reaped");
+        assert!(took < std::time::Duration::from_secs(1), "{took:?}");
+        Ok(())
+    }
+
     /// A probe whose task is lost with its runtime while it runs is still stopped and reaped, by
     /// the thread that owns it.
     #[test]
