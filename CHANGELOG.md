@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **On Windows, a process that a health probe or a `cleanup` starts in its first moments is now
+  ended with it.** The probe or cleanup runs only once its job holds it.
 - **A service without a `cleanup`, or a health probe, that exits on its own no longer leaves
   processes running in its process group.** A daemon it moved into a session of its own, such as
   with `setsid`, keeps running.
