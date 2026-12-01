@@ -1,11 +1,11 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
 use micromux::{LogLine, LogStreamId};
 use ratatui::style::Style;
 use ratatui::text::Line;
 
 use crate::json_log::LineFormat;
-use crate::log_text::{LogText, RecordKey, parse_carried};
+use crate::log_text::{LogText, RecordKey, TextService, parse_carried};
 
 /// View state for one service. Domain state (execution, health, logs, healthchecks) lives in the
 /// [`crate::SessionSource`]; this is what the TUI keeps of a service while it is in the roster.
@@ -249,7 +249,7 @@ impl ServiceLog {
     ///
     /// `first_retained` is the source's oldest retained sequence, or `None` once the log is empty;
     /// lines older than it are evicted.
-    pub(crate) fn apply_records(
+    fn apply_records(
         &mut self,
         first_retained: Option<u64>,
         records: &[LogLine],
@@ -369,21 +369,23 @@ impl ServicePane {
 
     /// Builds the text from every line, in the default style from the first one on.
     fn rebuild(&mut self, wrap: bool, wrap_width: u16) {
+        let stream = self.log.stream();
         let mut carry = Style::default();
         let mut carry_before_last = carry;
-        let records = self.log.lines.iter().map(|cached| {
+        // A log read from no stream holds no lines.
+        let records = self.log.lines.iter().filter_map(|cached| {
+            let stream = stream?;
             carry_before_last = carry;
             let (lines, left_set) = parse_carried(&cached.text, carry);
             carry = left_set;
-            (RecordKey::of_seq(cached.seq), lines)
+            Some((RecordKey::of_seq(stream, cached.seq), lines))
         });
-        let streams = self
-            .log
-            .stream()
-            .map(|stream| (self.id.clone(), stream))
-            .into_iter()
-            .collect();
-        self.text.rebuild_lines(records, streams, wrap, wrap_width);
+        let service = TextService {
+            id: self.id.clone(),
+            stream,
+        };
+        let services = HashMap::from([(0, service)]);
+        self.text.rebuild_lines(records, services, wrap, wrap_width);
         self.carry_end = carry;
         self.carry_before_last = carry_before_last;
     }
@@ -391,6 +393,7 @@ impl ServicePane {
     /// Cuts out the lines dropped from the log and those from `changed_from` on, and appends the
     /// log's lines the text does not hold yet.
     fn edit(&mut self, changed_from: Option<u64>) {
+        let stream = self.log.stream();
         let first_kept = self.log.lines.front().map_or(u64::MAX, |cached| cached.seq);
         let keep = |key: RecordKey| {
             key.id.seq >= first_kept && changed_from.is_none_or(|from| key.id.seq < from)
@@ -411,11 +414,12 @@ impl ServicePane {
                     self.log.lines.partition_point(|cached| cached.seq <= last)
                 })..,
             )
-            .map(|cached| {
+            .filter_map(|cached| {
+                let stream = stream?;
                 carry_before_last = carry;
                 let (lines, left_set) = parse_carried(&cached.text, carry);
                 carry = left_set;
-                (RecordKey::of_seq(cached.seq), lines)
+                Some((RecordKey::of_seq(stream, cached.seq), lines))
             })
             .collect();
         // Records fail `keep` only at the front, dropped, or at the end, redrawn.
@@ -650,14 +654,27 @@ impl State {
 
 #[cfg(test)]
 impl ServiceLog {
-    /// Takes `lines` as read from the source in `format`, so the text built from them next shows
-    /// them.
+    /// Takes `lines` as read from the source in `format`, from the stream read before or else a
+    /// new one, so the text built from them next shows them.
     pub(crate) fn read_lines(&mut self, format: LineFormat, lines: VecDeque<CachedLine>) {
+        self.stream.get_or_insert_with(LogStreamId::fresh);
         self.cursor = lines.back().map_or(0, |cached| cached.seq);
         self.lines = lines;
         self.format = Some(format);
         self.dirty = false;
         self.changed(0);
+    }
+
+    /// Merges `records` as [`Self::apply_records`] does, read from the stream read before or else
+    /// a new one.
+    pub(crate) fn read_records(
+        &mut self,
+        first_retained: Option<u64>,
+        records: &[LogLine],
+        format: &LineFormat,
+    ) {
+        self.stream.get_or_insert_with(LogStreamId::fresh);
+        self.apply_records(first_retained, records, format);
     }
 }
 
@@ -716,7 +733,7 @@ mod tests {
         let mut log = ServiceLog::default();
         log.use_format(&format);
 
-        log.apply_records(
+        log.read_records(
             Some(1),
             &[
                 record(1, r#"{"level":"info","msg":"kept"}"#),
@@ -730,7 +747,7 @@ mod tests {
         assert_eq!(log.read_cursor(), 1);
 
         // The model replaced the newest record in place; the rewrite now passes the filter.
-        log.apply_records(
+        log.read_records(
             Some(1),
             &[record(2, r#"{"level":"warn","msg":"now shown"}"#)],
             &format,
@@ -744,7 +761,7 @@ mod tests {
         );
 
         // A later rewrite of that record that falls below the threshold removes it again.
-        log.apply_records(
+        log.read_records(
             Some(1),
             &[record(2, r#"{"level":"trace","msg":"gone"}"#)],
             &format,
@@ -762,7 +779,7 @@ mod tests {
         };
         let mut log = ServiceLog::default();
         log.use_format(&all);
-        log.apply_records(Some(1), &[record(1, "line")], &all);
+        log.read_records(Some(1), &[record(1, "line")], &all);
 
         // Reusing the same format keeps the cache.
         log.use_format(&all);
@@ -818,7 +835,7 @@ mod tests {
             &[record(5, "green frame two"), record(6, "after the frame")],
         ];
         for (step, records) in steps.into_iter().enumerate() {
-            pane.log.apply_records(Some(1), records, &format);
+            pane.log.read_records(Some(1), records, &format);
             pane.render(false, 80);
             assert_eq!(pane.text.last_edit.is_some(), step > 0, "step {step}");
             assert_eq!(pane.text.text.lines, cold(&pane), "step {step}");
@@ -837,7 +854,7 @@ mod tests {
         let format = format();
         let mut pane = ServicePane::new("svc".to_string());
         pane.log.use_format(&format);
-        pane.log.apply_records(
+        pane.log.read_records(
             Some(1),
             &[record(1, "\x1b[31mred"), record(2, "frame one")],
             &format,
@@ -845,7 +862,7 @@ mod tests {
         pane.render(false, 80);
 
         pane.log
-            .apply_records(Some(2), &[record(2, "frame two")], &format);
+            .read_records(Some(2), &[record(2, "frame two")], &format);
         pane.render(false, 80);
 
         assert_eq!(pane.text.text.lines.len(), 1);
@@ -858,12 +875,12 @@ mod tests {
         let mut pane = ServicePane::new("svc".to_string());
         pane.log.use_format(&format);
         pane.log
-            .apply_records(Some(1), &[record(1, "\x1b[31mleft red")], &format);
+            .read_records(Some(1), &[record(1, "\x1b[31mleft red")], &format);
         pane.render(false, 80);
 
         // The restart dropped every old line before the new process printed.
         pane.log
-            .apply_records(Some(2), &[record(2, "plain")], &format);
+            .read_records(Some(2), &[record(2, "plain")], &format);
         pane.render(false, 80);
 
         assert_eq!(

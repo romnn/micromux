@@ -79,9 +79,6 @@ pub(crate) struct TextContext {
     /// How each service's logs the pane shows are formatted, by service ID, which decides what
     /// their lines say.
     formats: std::collections::BTreeMap<String, crate::json_log::LineFormat>,
-    /// The stream each service's logs the pane shows were read from, which decides which records
-    /// their lines come from.
-    streams: crate::log_text::LogStreams,
     wrap: bool,
     width: u16,
     /// What a service name, a URL or an info popup shows: the service's ID and name, the URL, or
@@ -96,7 +93,7 @@ impl TextContext {
     /// Only wrapping makes rows depend on the width, so an unwrapped log keeps its selection
     /// through a resize.
     /// Services that come or go leave every service's logs as they are for the others, so only
-    /// a service in both must keep its format and its stream.
+    /// a service in both must keep its format.
     fn shows_same_text(&self, now: &Self) -> bool {
         let width_matters = self.wrap || matches!(self.pane, TextPane::Info(_));
         let same_formats = self.formats.iter().all(|(service, format)| {
@@ -107,7 +104,6 @@ impl TextContext {
         self.pane == now.pane
             && self.service == now.service
             && same_formats
-            && self.streams.continue_in(&now.streams)
             && self.wrap == now.wrap
             && (!width_matters || self.width == now.width)
             && self.identity == now.identity
@@ -343,19 +339,10 @@ impl App {
             | TextPane::Help
             | TextPane::Info(InfoView::Session) => (None, no_formats(), false),
         };
-        let streams = match pane {
-            TextPane::Logs => self
-                .state
-                .shown_log()
-                .map(|shown| shown.log.streams().clone())
-                .unwrap_or_default(),
-            _ => crate::log_text::LogStreams::default(),
-        };
         Some(TextContext {
             pane,
             service,
             formats,
-            streams,
             wrap,
             width: area.width,
             identity,
@@ -534,8 +521,20 @@ impl App {
         }
     }
 
+    /// Whether `anchor` names a log record whose stream was replaced.
+    fn anchor_replaced(&self, pane: TextPane, anchor: TextAnchor) -> bool {
+        let LineKey::Record(record_line) = anchor.line else {
+            return false;
+        };
+        pane == TextPane::Logs
+            && self
+                .state
+                .shown_log()
+                .is_some_and(|shown| shown.log.is_replaced(record_line.record))
+    }
+
     /// The selection placed on the rows its pane draws now, in text order, or `None` when its
-    /// pane no longer shows the text it was made in.
+    /// pane no longer shows the text it was made in or a replaced stream left nothing of it.
     fn placed(&self) -> Option<(&Selection, Placed)> {
         let selection = self.mouse.selection.as_ref()?;
         let pane = selection.context.pane;
@@ -547,19 +546,37 @@ impl App {
         }
         let (anchor, anchor_kept) = self.place(pane, selection.anchor);
         let (head, head_kept) = self.place(pane, selection.head);
-        let (start, end) = if anchor <= head {
-            (anchor, head)
+        let (start, (end, end_kept)) = if anchor <= head {
+            (anchor, (head, head_kept))
         } else {
-            (head, anchor)
+            (head, (anchor, anchor_kept))
         };
-        // With both ends' lines dropped and nothing kept between them, the text is gone.
-        let dropped = !anchor_kept && !head_kept && start == end;
+        // An end whose line is gone stops the selection before the line now in its place, which
+        // it never took in; with nothing kept between the ends, the text is gone.
+        let end = if end_kept {
+            Some(end)
+        } else {
+            end.row.checked_sub(1).map(|row| TextPos {
+                row,
+                col: END_OF_LINE,
+            })
+        };
+        let empty = selection.caret || end.is_none_or(|end| end < start);
+        // Gone with its stream, a selection ends, and so does a drag making it, rather than
+        // going on over the new records.
+        if empty
+            && [selection.anchor, selection.head]
+                .into_iter()
+                .any(|end| self.anchor_replaced(pane, end))
+        {
+            return None;
+        }
         Some((
             selection,
             Placed {
                 start,
-                end,
-                empty: selection.caret || dropped,
+                end: end.unwrap_or(start),
+                empty,
             },
         ))
     }

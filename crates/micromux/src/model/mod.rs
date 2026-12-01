@@ -545,7 +545,7 @@ pub struct LogLine {
 /// sequences restart at 1, so a reader holding a cursor checks the stream before trusting the
 /// cursor.
 /// Every stream made in a process has its own identity.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct LogStreamId(u64);
 
 impl LogStreamId {

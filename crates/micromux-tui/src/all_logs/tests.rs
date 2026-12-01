@@ -350,7 +350,7 @@ fn apply_to(
             line: line.to_string(),
         })
         .collect::<Vec<_>>();
-    log.apply_records(Some(first_retained), &records, format);
+    log.read_records(Some(first_retained), &records, format);
 }
 
 #[test]
@@ -426,7 +426,10 @@ fn display_names_change_tags_without_changing_service_identity_or_merge_order() 
         lines(&all_logs),
         ["Zulu (API) │ api line", "Alpha      │ web line"]
     );
-    assert_eq!(all_logs.names, ["api", "web"]);
+    assert_eq!(
+        all_logs.numbers,
+        std::collections::HashMap::from([("api".to_string(), 0), ("web".to_string(), 1)])
+    );
 
     // Identical display names do not merge two services into one identity.
     let [api, web] = &mut services;
@@ -728,7 +731,7 @@ fn a_busy_services_dropped_lines_leave_the_quiet_services_old_lines_in_place() {
 }
 
 #[test]
-fn a_record_is_found_by_its_service_and_sequence_however_the_roster_changes() {
+fn a_record_is_found_by_its_service_and_sequence_however_the_roster_changes() -> eyre::Result<()> {
     let services = [service("api"), service("web")];
     let mut all_logs = built(
         &services,
@@ -736,7 +739,15 @@ fn a_record_is_found_by_its_service_and_sequence_however_the_roster_changes() {
     );
     let web_line = RecordLine {
         record: RecordKey {
-            id: RecordId { service: 1, seq: 1 },
+            id: RecordId {
+                service: 1,
+                stream: all_logs
+                    .logs
+                    .get("web")
+                    .and_then(ServiceLog::stream)
+                    .ok_or_eyre("web's log has no stream")?,
+                seq: 1,
+            },
             timestamp_unix_ms: 100,
         },
         line: 0,
@@ -752,6 +763,37 @@ fn a_record_is_found_by_its_service_and_sequence_however_the_roster_changes() {
     // web keeps its number, and its line is found where it moved.
     assert_eq!(all_logs.log.find_record_line(web_line), Ok(2));
     assert_eq!(lines(&all_logs), vec!["aaa │ x1", "api │ a1", "web │ w1"]);
+    Ok(())
+}
+
+/// What pointed at a record that rolled out of its service's log moves to the record now in its
+/// place in the order the pane shows, where records captured in the same millisecond go by
+/// service ID before sequence.
+#[test]
+fn a_dropped_record_gives_way_to_the_next_record_in_the_shown_order() -> eyre::Result<()> {
+    let services = [service("api"), service("web")];
+    // web's stream is made first, so the order of the streams is not that of the IDs.
+    let mut all_logs = built(
+        &services,
+        &[
+            ("web", &[(2, 100, "w2"), (3, 100, "w3")]),
+            ("api", &[(5, 100, "a5")]),
+        ],
+    );
+    assert_eq!(lines(&all_logs), ["api │ a5", "web │ w2", "web │ w3"]);
+    let w2 = all_logs
+        .log
+        .record_line(1)
+        .ok_or_eyre("the text has no second line")?;
+
+    // web drops its oldest record.
+    apply(&mut all_logs, "web", 3, &[]);
+    all_logs.render_text(&services, false, 80);
+    assert_eq!(lines(&all_logs), ["api │ a5", "web │ w3"]);
+
+    // w3 takes w2's place, though api's record at the same time has a higher sequence.
+    assert_eq!(all_logs.log.find_record_line(w2), Err(1));
+    Ok(())
 }
 
 #[tokio::test]
@@ -1027,5 +1069,35 @@ async fn a_selection_copies_tagged_lines_and_stays_while_another_service_is_sele
             api │ api first
             web │ web second"})
     );
+    Ok(())
+}
+
+/// What pointed at a record of a service that left moves to the record now in its place in the
+/// order the pane showed it, by the service's ID.
+#[test]
+fn a_record_of_a_service_that_left_gives_way_to_the_next_record_in_the_shown_order()
+-> eyre::Result<()> {
+    let services = [service("api"), service("web"), service("zzz")];
+    let mut all_logs = built(
+        &services,
+        &[
+            ("api", &[(1, 100, "a1")]),
+            ("web", &[(2, 100, "w2")]),
+            ("zzz", &[(3, 100, "z3")]),
+        ],
+    );
+    let w2 = all_logs
+        .log
+        .record_line(1)
+        .ok_or_eyre("the text has no second line")?;
+
+    // web leaves the roster.
+    let services = [service("api"), service("zzz")];
+    all_logs.retain_services(|id| id != "web");
+    all_logs.render_text(&services, false, 80);
+    assert_eq!(lines(&all_logs), ["api │ a1", "zzz │ z3"]);
+
+    // z3, which went after w2, takes its place.
+    assert_eq!(all_logs.log.find_record_line(w2), Err(1));
     Ok(())
 }

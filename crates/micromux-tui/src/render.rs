@@ -2919,6 +2919,8 @@ impl App {
     ///
     /// A view off the tail stays on the rows it shows while new lines arrive and the oldest are
     /// dropped, which would otherwise shift the text up under it.
+    /// A view off the tail whose top record's stream was replaced goes to the top and stays off
+    /// the tail.
     pub(crate) fn update_log_text(&mut self, area: Rect) {
         let shown = self.state.shown_log();
         let top = shown
