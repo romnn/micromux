@@ -954,8 +954,8 @@ fn hung_up(fd: BorrowedFd<'_>) -> bool {
 }
 
 /// Kills what the command left in its process group once it exited on its own: every member of
-/// the group but the shim, with `SIGKILL` at once, until none is left, then reaps the command and
-/// what died, and returns how the command ended.
+/// the group but the shim, with `SIGKILL` at once, until none is left, then finishes the command,
+/// and returns how it ended.
 ///
 /// It is the boundary of what the owner of a direct run kills once its leader exited (ADR 9, D5),
 /// so a process that left the group, such as one in a session of its own, is left alone.
@@ -973,11 +973,7 @@ fn kill_group_members(workload: Workload) -> Option<Ended> {
         workload.reap_others();
         std::thread::sleep(Duration::from_millis(10));
     }
-    let ended = workload.finish();
-    // A child that died since the last reap, such as an orphan the shim adopted, is a zombie
-    // that the table leaves out, and is reaped before the shim exits.
-    reap_children();
-    ended
+    workload.finish()
 }
 
 /// Stops every descendant and every member of the command's group, and reaps the command:

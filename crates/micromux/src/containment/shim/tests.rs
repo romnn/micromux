@@ -451,40 +451,6 @@ fn stop_a_worker_re_parented_away() -> eyre::Result<()> {
     Ok(())
 }
 
-/// The kill of what a command left in its group, once it exited on its own, reaps a child that
-/// died since the last reap, which the process table leaves out as a zombie.
-#[test]
-fn the_natural_exit_kill_reaps_what_died_since_the_last_reap() -> eyre::Result<()> {
-    let status = in_own_process("kill_group_members_after_an_unreaped_exit")?;
-
-    assert!(status.success(), "the kill left a zombie: {status}");
-    Ok(())
-}
-
-/// Kills what a command left in its group once the command is a zombie that nothing reaped yet.
-///
-/// It runs only in the process of [`the_natural_exit_kill_reaps_what_died_since_the_last_reap`].
-#[test]
-fn kill_group_members_after_an_unreaped_exit() -> eyre::Result<()> {
-    if std::env::var_os(IN_OWN_PROCESS).is_none() {
-        return Ok(());
-    }
-    let mut workload =
-        Workload::spawn(&mut std::process::Command::new("true"), Placement::OwnGroup)?;
-    // The command's exit is seen without a reap, so it is a zombie the group's scan leaves out.
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !workload.has_exited() {
-        eyre::ensure!(Instant::now() < deadline, "the command never exited");
-        std::thread::sleep(Duration::from_millis(10));
-    }
-
-    let ended = kill_group_members(workload);
-
-    // The command was reaped, which recorded how it ended.
-    assert!(matches!(ended, Some(Ended::Exited(0))), "{ended:?}");
-    Ok(())
-}
-
 /// Whether `pid` names no child of this process any more, which its reap leaves behind.
 fn reaped(pid: u32) -> bool {
     crate::child_process::has_exited(pid)
@@ -502,7 +468,8 @@ fn exited(pid: u32) -> eyre::Result<()> {
 }
 
 /// The shim's waits for its other children reap them on Linux, where they include the orphans it
-/// adopted, and never reap the command, which stays waitable for the kills of its group.
+/// adopted, and never reap the command, which stays waitable for the kills of its group; the
+/// command's finish reaps it and the children that exited after it.
 #[test]
 fn the_shims_waits_leave_the_command_waitable() -> eyre::Result<()> {
     let status = in_own_process("reap_the_children_beside_a_command")?;
@@ -511,7 +478,8 @@ fn the_shims_waits_leave_the_command_waitable() -> eyre::Result<()> {
     Ok(())
 }
 
-/// Reaps the shim's other children beside a command that runs, and once it exited.
+/// Reaps the shim's other children beside a command that runs, and once it exited, and finishes
+/// the command.
 ///
 /// It runs only in the process of [`the_shims_waits_leave_the_command_waitable`].
 #[test]
@@ -526,24 +494,29 @@ fn reap_the_children_beside_a_command() -> eyre::Result<()> {
         .current_dir(directory.path());
     let workload = Workload::spawn(&mut command, Placement::OwnGroup)?;
     let command_pid = u32::try_from(pid_in(&directory.path().join("command.pid"))?)?;
-    // Another child of this process, which stands for an orphan the shim adopted.
-    let other = std::process::Command::new("true").spawn()?.id();
-    exited(other)?;
+    // Other children of this process, which stand for orphans the shim adopted: one exits while
+    // the command runs, the other after the command exited, which hides it from the waits on
+    // Linux until the command's reap.
+    let early = std::process::Command::new("true").spawn()?.id();
+    exited(early)?;
 
     // While the command runs
     workload.reap_others();
-    let other_reaped = reaped(other);
+    let early_reaped = reaped(early);
 
     // Once the command exited
     workload.signal(Signal::SIGKILL);
     exited(command_pid)?;
+    let late = std::process::Command::new("true").spawn()?.id();
+    exited(late)?;
     workload.reap_others();
     let command_waitable = crate::child_process::has_exited(command_pid);
-    let ended = workload.finish();
-    reap_children();
 
-    // Linux reaps the other child; macOS adopts no orphan, so the wait leaves its children alone.
-    assert_eq!(other_reaped, cfg!(target_os = "linux"));
+    // The finish
+    let ended = workload.finish();
+
+    // Linux reaps the early child; macOS adopts no orphan, so the wait leaves its children alone.
+    assert_eq!(early_reaped, cfg!(target_os = "linux"));
     // The command stayed waitable until its finish, which reaped it.
     assert!(
         matches!(command_waitable, Ok(true)),
@@ -554,6 +527,8 @@ fn reap_the_children_beside_a_command() -> eyre::Result<()> {
         "{ended:?}"
     );
     assert!(reaped(command_pid), "the finish left the command unreaped");
+    // The finish also reaped the child that exited after the command.
+    assert!(reaped(late), "the finish left a child behind the command");
     Ok(())
 }
 

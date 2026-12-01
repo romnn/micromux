@@ -46,7 +46,7 @@ The class is the one [ADR 10](0010-probes-and-cleanups-are-owned-from-their-spaw
 
 - *Why:* the shim goes on collecting the orphans it adopts while the command runs, which matters for a long-lived service.
 - *Rejected:* only adding `WNOWAIT` to the wait for any child, which never reaps anything once the command exited.
-- *Consequence:* the kernel finds exited children in the order they became the shim's, so once the command exited, the orphans that exit after it stay zombies until its reap.
+- *Consequence:* the kernel finds exited children in the order they became the shim's, so once the command exited, the orphans that exit after it stay zombies until the command's finish, which reaps them after the command, also when the shim gave up on it.
   The process table counts no zombie, so no sweep waits for them.
 
 ### E3. The whole grace period without a process table
@@ -65,7 +65,7 @@ The class is the one [ADR 10](0010-probes-and-cleanups-are-owned-from-their-spaw
 
 ## Limits
 
-- On Linux, once the command exited, the orphans that exit after it stay zombies until the command's reap.
+- On Linux, once the command exited, the orphans that exit after it stay zombies until the command's finish.
 
 ## References
 

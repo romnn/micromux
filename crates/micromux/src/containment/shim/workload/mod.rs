@@ -146,7 +146,18 @@ impl Workload {
     /// killed.
     /// One that does not exit by then, such as one stuck in uninterruptible I/O, is left unreaped,
     /// and the shim gives up on it, as on any process that survives its kills.
-    pub(super) fn finish(mut self) -> Option<Ended> {
+    ///
+    /// Either way it then reaps the shim's other children that exited, which a command that
+    /// exited hid from [`Self::reap_others`] on Linux: zombies the process table leaves out, which
+    /// the shim must not leave to a reaper above it.
+    pub(super) fn finish(self) -> Option<Ended> {
+        let ended = self.reap_command();
+        reap_children();
+        ended
+    }
+
+    /// Reaps the command once it exited, see [`Self::finish`].
+    fn reap_command(mut self) -> Option<Ended> {
         let deadline = Instant::now() + FINISH_WAIT;
         while !self.has_exited() {
             if Instant::now() >= deadline {
