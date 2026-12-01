@@ -617,14 +617,17 @@ mod tests {
     fn a_probe_shim_lost_with_its_runtime_is_reaped() -> eyre::Result<()> {
         let dir = TempDir::new("micromux-hc-lost-shim")?;
         // `bash` runs this stand-in for the shim as `__shim` from the probe's working directory:
-        // it records its pid, reports the start, and exits on its channel's end of file.
+        // it reports the start over its channel, records its pid once the report went out, and
+        // exits on its channel's end of file.
+        // It writes down each step on the channel that succeeded, so a shim that never had a
+        // working channel cannot pass for one that stopped on its end.
         std::fs::write(
             dir.0.join("__shim"),
             indoc::indoc! {r#"
                 for fd; do :; done
+                printf '\001\000\000\000\000' >&"$fd" && echo reported > channel
                 echo $$ > shim-pid
-                printf '\001\000\000\000\000' >&"$fd"
-                cat <&"$fd" > /dev/null
+                cat <&"$fd" > /dev/null && echo closed >> channel
             "#},
         )?;
 
@@ -635,7 +638,13 @@ mod tests {
             "shim-pid",
         )?;
 
+        // The shim reported its start over the channel, read it until its end of file, and was
+        // reaped after it exited.
         assert!(wait_reaped(shim), "the lost probe's shim was not reaped");
+        assert_eq!(
+            std::fs::read_to_string(dir.0.join("channel"))?,
+            "reported\nclosed\n"
+        );
         Ok(())
     }
 
