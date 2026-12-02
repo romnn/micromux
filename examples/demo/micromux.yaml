@@ -1,6 +1,7 @@
 # yaml-language-server: $schema=https://github.com/romnn/micromux/raw/main/micromux.schema.json
 #
-# Reproducible demo stack used to generate the README screenshots (see crates/screenshot).
+# Reproducible demo stack used to render the screenshots of the README and the docs
+# (see scripts/screenshots.sh).
 #
 # Every service is deterministic and self-contained: each script in bin/ prints a fixed, colorized
 # banner and then sleeps (or exits), and every healthcheck resolves on its first probe with a long

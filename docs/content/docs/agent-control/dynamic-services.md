@@ -1,6 +1,7 @@
 ---
 title: Dynamic services
 weight: 2
+description: "Let agents start, replace and retire services at runtime, within the limits the config allows."
 ---
 
 # Dynamic services
@@ -45,4 +46,4 @@ Agents manage runtime services with a small set of tools:
 
 Before creating one, an agent checks `capabilities.dynamic_services` on `list_sessions`. From the shell, `micromux ctl stop-dynamic <id>` retires a dynamic service while keeping its logs and state for inspection.
 
-Environment values can be sent inward or cloned server-side with `from_service`; snapshots omit the environment entirely, and receipts return only key names. Like a configured service, a dynamic service sits on the [session-wide `env_file`]({{< relref "../configuration/services.md" >}}#session-wide-env-files) beneath its own entries, with the values the session read when it last loaded its config, and gets the session variables over everything. A clone made with `from_service` does not inherit the original's [`cleanup`]({{< relref "../configuration/services.md" >}}#cleanup): it would tear down what the original still uses.
+Environment values can be sent inward or cloned server-side with `from_service`; snapshots omit the environment entirely, and receipts return only key names. Like a configured service, a dynamic service sits on the [session-wide `env_file`]({{< ref "../configuration/services.md" >}}#session-wide-env-files) beneath its own entries, with the values the session read when it last loaded its config, and gets the session variables over everything. A clone made with `from_service` does not inherit the original's [`cleanup`]({{< ref "../configuration/services.md" >}}#cleanup): it would tear down what the original still uses.

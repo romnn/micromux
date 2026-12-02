@@ -1,0 +1,6 @@
+# `i` opens the popup that describes the selected `api` service in full.
+wait "Services"
+type "-----"
+key i
+shot service-details
+key q

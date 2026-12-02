@@ -1,0 +1,7 @@
+# `worker`, two rows below `api`, whose JSON records lead with their timestamps while the fields its
+# config hides stay out of the pane.
+wait "Services"
+type "-----"
+key j j
+shot structured-logs
+key q

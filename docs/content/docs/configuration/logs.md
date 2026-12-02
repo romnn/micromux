@@ -1,6 +1,7 @@
 ---
 title: Logs
 weight: 5
+description: "How much output micromux keeps in memory and on disk, the logs of earlier runs, and how the TUI shows structured JSON logs."
 ---
 
 # Logs
@@ -86,4 +87,4 @@ Lines without a structured level, such as build output and panic messages, are n
 
 These settings affect only the TUI. Agents reading logs always get every record, field, and timestamp.
 
-Over [MCP]({{< relref "../agent-control/_index.md" >}}), JSON logs can be filtered by structured level (`min_level`) and returned in a token-efficient `compact` form; each entry carries its detected level, timestamps, message, and typed fields.
+Over [MCP]({{< ref "../agent-control/_index.md" >}}), JSON logs can be filtered by structured level (`min_level`) and returned in a token-efficient `compact` form; each entry carries its detected level, timestamps, message, and typed fields.

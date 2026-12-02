@@ -1,17 +1,18 @@
 ---
 title: The terminal UI
-weight: 5
+weight: 3
+description: "The TUI's panes and keys, searching and filtering logs, the mouse and copying, sending input to a service, and attaching to a headless session."
 ---
 
 # The terminal UI
 
 Running `micromux` with no subcommand opens the TUI for the current project. It's the primary way to watch and steer a stack.
 
-{{< figure src="images/overview.png" alt="The micromux TUI: a service sidebar beside a log pane" caption="The service sidebar (left) and the selected service's live logs (right)." >}}
+{{< screenshot name="overview" alt="The micromux TUI: a service sidebar beside a log pane" caption="The service sidebar (left) and the selected service's live logs (right)." >}}
 
 ## Layout
 
-- **Sidebar** — every service, one row each, showing its lifecycle state: pending, blocked, starting, running, healthy, unhealthy, exited, or disabled. A [job]({{< relref "configuration/services.md" >}}#jobs) shows **COMPLETED** once it exited with status 0, grayed out like a disabled service, **FAILED** with its exit code in red, **RETRYING** between attempts, and **IDLE** while a manual job waits to be run. A service whose start waits for a [shared resource]({{< relref "configuration/services.md" >}}#shared-resources) another session holds shows **QUEUED** until the session gets it. The selected row drives the panes on the right.
+- **Sidebar** — every service, one row each, showing its lifecycle state: pending, blocked, starting, running, healthy, unhealthy, exited, or disabled. A [job]({{< ref "configuration/services.md" >}}#jobs) shows **COMPLETED** once it exited with status 0, grayed out like a disabled service, **FAILED** with its exit code in red, **RETRYING** between attempts, and **IDLE** while a manual job waits to be run. A service whose start waits for a [shared resource]({{< ref "configuration/services.md" >}}#shared-resources) another session holds shows **QUEUED** until the session gets it. The selected row drives the panes on the right.
 - **Log pane** — the selected service's live output, annotated with the lifecycle transitions that stall it. ANSI color and interactive/redrawing output are supported. `A` switches it to [every service's logs](#all-services-logs) in time order.
 - **Healthcheck pane** — toggled with `H`, it shows the selected service's latest probe: the command, its exit status, and its output.
 - **Events pane** — toggled with `E` in the healthcheck pane's place, it shows the selected service's [lifecycle events](#lifecycle-events): why it is blocked, restarting, or gone.
@@ -20,7 +21,7 @@ The pane with the focus, which the movement keys act on, has a thick frame in an
 
 ## Keybindings
 
-The header's right side lists the view keys, which change only what the panes show, with their current state. With [routes]({{< relref "configuration/sessions.md" >}}#hostnames), the Logs pane's title lists the browser URLs of the selected service, the routes whose port is in its `ports` list, as many as fit, then a count of the rest; the header says so in red when the shared proxy does not serve them right now. The footer lists the keys that move around and act on services. Both wrap onto extra rows when the terminal is too narrow.
+The header's right side lists the view keys, which change only what the panes show, with their current state. With [routes]({{< ref "configuration/sessions.md" >}}#hostnames), the Logs pane's title lists the browser URLs of the selected service, the routes whose port is in its `ports` list, as many as fit, then a count of the rest; the header says so in red when the shared proxy does not serve them right now. The footer lists the keys that move around and act on services. Both wrap onto extra rows when the terminal is too narrow.
 
 The services list, combined-log tags, and service popups show each service's configured `name`, or its ID when no name is set. The `i` popup also shows the ID when it differs from the display name; commands and control requests always use that ID.
 
@@ -43,7 +44,7 @@ The services list, combined-log tags, and service popups show each service's con
 | `T` | Toggle timestamps on the selected service's structured JSON log lines |
 | `F` | Toggle the selected service's fields that `logs.fields` hides |
 | `i` | Show everything about the selected service: URLs, ports by variable, command, directory, dependencies, restart and stop policy, the last healthcheck, the current run, and the last cleanup (close with `i` or `Esc`) |
-| `u` | Show the session: its domain, the proxy port, every route with its port and service, the allocated ports, and each [shared resource]({{< relref "configuration/services.md" >}}#shared-resources) the session uses with its holder and queue (close with `u` or `Esc`) |
+| `u` | Show the session: its domain, the proxy port, every route with its port and service, the allocated ports, and each [shared resource]({{< ref "configuration/services.md" >}}#shared-resources) the session uses with its holder and queue (close with `u` or `Esc`) |
 | `?` | Show every key binding (close with `Esc`) |
 | `m` | Toggle mouse capture (see [Mouse](#mouse)) |
 | `Ctrl-Z` | Suspend to the shell; `fg` brings the TUI back |
@@ -51,21 +52,21 @@ The services list, combined-log tags, and service popups show each service's con
 | `Esc` | Clear the mouse selection, or else the search |
 | `q` | Quit. `Ctrl-C` never quits, so a stray one cannot stop the session; the footer only says to press `q`. To stop micromux from outside, send it `SIGINT` or `SIGTERM` |
 
-{{< figure src="images/service-details.png" alt="The service details popup over the log pane, listing the api service's state, URL, ports, command, directory, dependencies, restart and stop policy, last healthcheck, and current run" caption="`i` describes the selected service in full; `u` shows the session's routes and ports the same way." >}}
+{{< screenshot name="service-details" alt="The service details popup over the log pane, listing the api service's state, URL, ports, command, directory, dependencies, restart and stop policy, last healthcheck, and current run" caption="`i` describes the selected service in full; `u` shows the session's routes and ports the same way." >}}
 
 `Ctrl-Z` gives the terminal back and stops micromux as the shell would stop any foreground job, together with whatever started it in the same job, such as `cargo run` or a task runner. Until you resume it with `fg`, micromux supervises nothing: the services keep running, but their output piles up unread until they block on it, healthchecks and restart policies pause, agents talking to the session get no answer, and after about 15 seconds the shared proxy drops the session's routes, so its `*.localhost` URLs stop answering until micromux continues.
 
-Restart, disable, and enable all go through the [control plane]({{< relref "agent-control/control-plane.md" >}}), so they respect dependency gating and restart policy. When the session refuses one, such as a start of a service whose resource another session holds, the header shows why in red until a later command is accepted. It leads with the `micromux ctl reserve` command that queues for the resource; the holder follows when the terminal is wide enough, and the session overview (`u`) always shows it.
+Restart, disable, and enable all go through the [control plane]({{< ref "agent-control/control-plane.md" >}}), so they respect dependency gating and restart policy. When the session refuses one, such as a start of a service whose resource another session holds, the header shows why in red until a later command is accepted. It leads with the `micromux ctl reserve` command that queues for the resource; the holder follows when the terminal is wide enough, and the session overview (`u`) always shows it.
 
 ## Shared resources
 
-A service that names a [shared resource]({{< relref "configuration/services.md" >}}#shared-resources) gets a gray note under its name in the sidebar, whichever service is selected: until when this session's turn with the resource is protected and how many sessions wait for it, or which session holds it. A start that waits for the resource shows **QUEUED** and its place in the queue on a row of its own.
+A service that names a [shared resource]({{< ref "configuration/services.md" >}}#shared-resources) gets a gray note under its name in the sidebar, whichever service is selected: until when this session's turn with the resource is protected and how many sessions wait for it, or which session holds it. A start that waits for the resource shows **QUEUED** and its place in the queue on a row of its own.
 
 While such a service is selected, a **Reservation** pane above the logs details it: the holder, since when it holds the resource and until when its turn is protected, this session's place, the queue in order, and the holder's reason. `i` adds each session's worktree and every waiter's reason. The pane takes its rows from the logs only while it shows.
 
-{{< figure src="images/reservation-held.png" alt="The E2E browser service running with a note under its name saying until when its turn is protected, and the reservation pane above the logs naming this session as the holder with an empty queue" caption="This session holds the shared browser: the note says until when its turn is protected." >}}
+{{< screenshot name="reservation-held" alt="The E2E browser service running with a note under its name saying until when its turn is protected, and the reservation pane above the logs naming this session as the holder with an empty queue" caption="This session holds the shared browser: the note says until when its turn is protected." >}}
 
-{{< figure src="images/reservation-queued.png" alt="The E2E browser service queued, with the notes held by payments-fix and 1/1 in queue, and the reservation pane naming payments-fix as the holder with its reason" caption="Another worktree holds it: enabling the service queues it, and it starts once its turn comes." >}}
+{{< screenshot name="reservation-queued" alt="The E2E browser service queued, with the notes held by payments-fix and 1/1 in queue, and the reservation pane naming payments-fix as the holder with its reason" caption="Another worktree holds it: enabling the service queues it, and it starts once its turn comes." >}}
 
 ## Searching logs
 
@@ -85,7 +86,7 @@ The search stays while the log moves on: new lines are searched as they arrive, 
 - **Everything else works as in a single service's pane:** scrolling and follow-tail, wrapping, search with `/`, `n` and `N`, which also matches the service names, and selecting and copying with the mouse, which copies the names too. A view off the tail stays on its lines while services drop their oldest ones. Switching between the views follows the newest lines.
 - **Input.** `a` still types into the selected service; the pane shows that service's logs while PTY input mode lasts, so you see what you type, and every service's logs again once `Ctrl+]` leaves it.
 
-Only the lines that the services still keep in memory show, as in their own panes, so memory stays within each service's [log retention]({{< relref "configuration/logs.md" >}}). A busy service drops its oldest lines sooner than a quiet one, so far back in the pane its lines may be missing.
+Only the lines that the services still keep in memory show, as in their own panes, so memory stays within each service's [log retention]({{< ref "configuration/logs.md" >}}). A busy service drops its oldest lines sooner than a quiet one, so far back in the pane its lines may be missing.
 
 ## Lifecycle events
 
@@ -113,7 +114,7 @@ With mouse capture on, which is the default, the mouse works as in most terminal
 
 In PTY input mode, neither clicks nor the wheel change which service receives your keystrokes, a right-click copies nothing, and `y`, `Enter`, `Ctrl-C` and the copy shortcuts go to the service, as the bytes a terminal without the kitty keyboard protocol sends for them; leave the mode with `Ctrl+]` to copy.
 
-{{< figure src="images/mouse-selection.png" alt="Four request lines of the api service's logs highlighted by a mouse drag, with the footer offering y to copy them" caption="A drag selects lines inside the logs pane only, and y copies them." >}}
+{{< screenshot name="mouse-selection" alt="Four request lines of the api service's logs highlighted by a mouse drag, with the footer offering y to copy them" caption="A drag selects lines inside the logs pane only, and y copies them." >}}
 
 ### Copying
 
@@ -121,23 +122,23 @@ Besides `y`, `Enter`, a right-click and the footer's `y Copy`, micromux copies t
 
 Two things stand between these shortcuts and micromux:
 
-- **The terminal consumes its copy shortcut**, as long as it is bound, even when it has nothing selected, which under mouse capture it never has. To let it through when the terminal has no selection of its own, mark the binding `performable:` in Ghostty:
+- **The terminal consumes its copy shortcut**, as long as it is bound, even when it has nothing selected, which under mouse capture it never has. To let it through when the terminal has no selection of its own, mark the binding `performable:` in Ghostty's config:
 
-  ```
+  ```ini {title="~/.config/ghostty/config"}
   keybind = performable:ctrl+shift+c=copy_to_clipboard:mixed
   keybind = performable:super+c=copy_to_clipboard:mixed
   ```
 
   In WezTerm, a Lua `action_callback` can copy when `window:get_selection_text_for_pane(pane)` returns text and otherwise pass the key on with `window:perform_action(act.SendKey { key = 'c', mods = 'CTRL|SHIFT' }, pane)`. Where a terminal cannot pass the shortcut on, `Ctrl+Insert`, which few terminals bind, a right-click and `y` still copy.
-- **The kitty keyboard protocol tells `Ctrl+Shift+C` from `Ctrl-C`.** Without it, terminals send both as the same byte, and `Super` never reaches programs at all. micromux turns the protocol on wherever the terminal supports it, as Ghostty, kitty, WezTerm, foot and Alacritty do, and turns it off again whenever it lets go of the terminal. In a terminal without it, a copy shortcut passed on to programs arrives as `Ctrl-C`; that is the terminal's doing, not micromux's, and micromux then only says to press `q` to quit. tmux has no kitty protocol either, but it can report `Ctrl+Shift+C` apart in its own way: with
+- **The kitty keyboard protocol tells `Ctrl+Shift+C` from `Ctrl-C`.** Without it, terminals send both as the same byte, and `Super` never reaches programs at all. micromux turns the protocol on wherever the terminal supports it, as Ghostty, kitty, WezTerm, foot and Alacritty do, and turns it off again whenever it lets go of the terminal. In a terminal without it, a copy shortcut passed on to programs arrives as `Ctrl-C`; that is the terminal's doing, not micromux's, and micromux then only says to press `q` to quit. tmux has no kitty protocol either, but it can report `Ctrl+Shift+C` apart in its own way, with these lines in its config:
 
-  ```
+  ```bash {title="~/.tmux.conf"}
   set -s extended-keys on
   set -s extended-keys-format csi-u
   set -as terminal-features '*:extkeys'
   ```
 
-  in `~/.tmux.conf`, micromux asks tmux for these reports (xterm's modifyOtherKeys) and resets the request whenever it lets go of the terminal. The last line has tmux ask the terminal around it to send `Ctrl+Shift+C` apart in turn, which tmux only does for terminals it knows to support it. tmux's default `extended-keys-format xterm` sends a form micromux cannot read, so there micromux asks for nothing, and `Ctrl+Shift+C` arrives as `Ctrl-C`; `Ctrl+Insert`, a right-click and `y` still copy. The terminal around tmux needs its copy shortcut passed on too, as above.
+  With them, micromux asks tmux for these reports (xterm's modifyOtherKeys) and resets the request whenever it lets go of the terminal. The last line has tmux ask the terminal around it to send `Ctrl+Shift+C` apart in turn, which tmux only does for terminals it knows to support it. tmux's default `extended-keys-format xterm` sends a form micromux cannot read, so there micromux asks for nothing, and `Ctrl+Shift+C` arrives as `Ctrl-C`; `Ctrl+Insert`, a right-click and `y` still copy. The terminal around tmux needs its copy shortcut passed on too, as above.
 
 To see what micromux receives, start it with `MICROMUX_DEBUG_KEYS=1`: its log, `~/.cache/micromux/micromux.log.<date>` on Linux, `~/Library/Caches/com.romnn.micromux/micromux.log.<date>` on macOS, or the file `--log-file` names, then records whether the terminal has the protocol, what tmux said, and every key as micromux reads it; in PTY input mode it leaves out which character was typed, so a password typed into a service stays out of the log.
 
@@ -208,13 +209,13 @@ The file is optional. Unknown keys produce a warning, so a file written for a ne
 
 For services that emit JSON logs, the log pane can show less than the service emits without losing anything:
 
-- **Level threshold** — `L` opens a picker for the selected service. Structured records below the chosen level are hidden; lines without a recognizable level, such as build output and panics, always show. The initial threshold comes from [`logs.level`]({{< relref "configuration/logs.md#viewing-structured-logs" >}}).
+- **Level threshold** — `L` opens a picker for the selected service. Structured records below the chosen level are hidden; lines without a recognizable level, such as build output and panics, always show. The initial threshold comes from [`logs.level`]({{< ref "configuration/logs.md#viewing-structured-logs" >}}).
 - **Timestamps** — `T` toggles a local-time timestamp at the start of each structured line of the selected service. Records without their own timestamp show when micromux captured them. The initial state comes from `logs.timestamps`.
 - **Hidden fields** — `F` shows or hides the fields that `logs.fields` hides for the selected service. The initial state comes from `logs.filter_fields`.
 
 The logs pane's top-right corner names any active filter, such as `level ≥ INFO · 4 fields hidden`. These settings only shape the display: `micromux ctl logs` and the MCP log tools always return every record and field.
 
-{{< figure src="images/structured-logs.png" alt="Structured JSON log lines led by their timestamps, with the pane's top-right corner reading 4 fields hidden" caption="A service's JSON logs with timestamps, minus the source location and span fields its config hides." >}}
+{{< screenshot name="structured-logs" alt="Structured JSON log lines led by their timestamps, with the pane's top-right corner reading 4 fields hidden" caption="A service's JSON logs with timestamps, minus the source location and span fields its config hides." >}}
 
 ## Sending input to a service
 
@@ -228,11 +229,11 @@ Press `d` to disable the selected service: micromux stops it and its row turns g
 
 Those preserved logs would otherwise look frozen, so micromux marks each transition in the log with a blue rule — `=== service disable requested ===`, `=== service enable requested ===`, `=== waiting for postgres to become healthy ===`, `=== automatic restart scheduled after 250 ms ===`. Whatever the log is doing, the last line says why. The same rules appear in `micromux ctl logs` and in the retained run files; the MCP log tools strip their color along with the rest of the ANSI.
 
-{{< figure src="images/disable.png" alt="A disabled service, stopped with its row grayed out" caption="A disabled service — stopped, grayed out, its logs preserved in gray." >}}
+{{< screenshot name="disable" alt="A disabled service, stopped with its row grayed out" caption="A disabled service — stopped, grayed out, its logs preserved in gray." >}}
 
 ## Attach to a running session
 
-When a session is running **headless** — started by an agent via `micromux serve`, or by `start_session` over [MCP]({{< relref "agent-control/_index.md" >}}) — open the same TUI against it without launching a second supervisor:
+When a session is running **headless** — started by an agent via `micromux serve`, or by `start_session` over [MCP]({{< ref "agent-control/_index.md" >}}) — open the same TUI against it without launching a second supervisor:
 
 ```bash
 micromux attach                          # the session for the config resolved from the cwd

@@ -1,0 +1,8 @@
+# The shared `e2e` service, nine rows below `api`, runs while this session holds `browser`, as the
+# note under its name and the reservation pane above the logs say. The sidebar keeps its width, so
+# the note fits.
+wait "Services"
+key j j j j j j j j j
+wait "this session"
+shot reservation-held
+key q

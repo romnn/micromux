@@ -1,11 +1,7 @@
 [files]
 ignore-files = true
 extend-exclude = [
-  # Generated docs assets: chroma syntax CSS, full of short class names such as
-  # .nd and .na, and the terminal snippets rendered from real output
-  # (scripts/terminals.sh).
-  # The hand-written _custom.scss beside them stays checked.
-  "docs/assets/_syntax.scss",
+  # The terminal sessions captured from real output (scripts/terminals.sh).
   "docs/assets/terminals/",
 ]
 

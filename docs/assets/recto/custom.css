@@ -1,0 +1,194 @@
+/* micromux's landing page (layouts/home.html) and its screenshots in the guides. */
+
+.intro__header {
+  margin: 0 0 2rem;
+  padding-top: 1rem;
+}
+
+.intro__title {
+  margin: 0 0 0.6rem;
+  font-size: 3rem;
+  font-weight: 700;
+  line-height: 1.15;
+  letter-spacing: -0.035em;
+}
+
+.intro__lead {
+  max-width: 40rem;
+  margin: 0 0 1.5rem;
+  color: var(--muted);
+  font-size: 1.15rem;
+  line-height: 1.55;
+}
+
+.intro__lead strong {
+  color: var(--body-color);
+  font-weight: 600;
+}
+
+/* The install commands as plain rows: how each one installs, the command, and a copy button. */
+.commands {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr) auto;
+  border-top: 1px solid var(--gray-200);
+}
+
+.command {
+  display: contents;
+}
+
+.command > * {
+  display: flex;
+  align-items: center;
+  min-height: 2.6rem;
+  border-bottom: 1px solid var(--gray-200);
+}
+
+.command__via {
+  padding-right: 1.25rem;
+  color: var(--muted);
+  font-size: 0.875rem;
+}
+
+.command__text {
+  padding-right: 1rem;
+  overflow-x: auto;
+  font-family: var(--font-mono);
+  font-size: 0.875rem;
+  white-space: nowrap;
+}
+
+.intro__platforms {
+  margin: 0.75rem 0 0;
+  color: var(--muted);
+  font-size: 0.875rem;
+}
+
+/* The TUI, then what each state in its sidebar means. */
+.intro__shot {
+  margin: 0 0 3.6rem;
+}
+
+.intro__shot img,
+.screenshot img {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+/* A screenshot follows the page's color scheme: the system's, or the one picked in the theme. */
+.intro__shot--dark,
+.screenshot--dark {
+  display: none !important;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) :is(.intro__shot--light, .screenshot--light) {
+    display: none !important;
+  }
+
+  :root:not([data-theme="light"]) :is(.intro__shot--dark, .screenshot--dark) {
+    display: block !important;
+  }
+}
+
+:root[data-theme="dark"] :is(.intro__shot--light, .screenshot--light) {
+  display: none !important;
+}
+
+:root[data-theme="dark"] :is(.intro__shot--dark, .screenshot--dark) {
+  display: block !important;
+}
+
+/* Opposite states pair up: in columns on a wide screen, in rows on a phone. */
+.states {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-rows: repeat(2, auto);
+  grid-auto-flow: column;
+  gap: 0.6rem 1.5rem;
+  margin: 1.25rem 0 0;
+}
+
+.state {
+  display: flex;
+  flex-direction: column;
+  gap: 0.1rem;
+}
+
+.state dt {
+  color: var(--state-color);
+  font-family: var(--font-mono);
+  font-size: 0.8125rem;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+.state dd {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.875rem;
+}
+
+/* A screenshot in a guide, with its caption below. */
+.screenshot {
+  margin: 1.5rem 0;
+}
+
+.screenshot figcaption {
+  margin-top: 0.5rem;
+  color: var(--muted);
+  font-size: 0.875rem;
+}
+
+@media (max-width: 40rem) {
+  .intro__title {
+    font-size: 2.4rem;
+  }
+
+  /* A phone keeps a screenshot at a readable size, and it scrolls sideways. */
+  .intro__frame,
+  .screenshot__frame {
+    overflow-x: auto;
+    /* The fading right edge says that the picture goes on, sideways. */
+    mask-image: linear-gradient(to right, #000 85%, transparent);
+  }
+
+  .intro__shot img,
+  .screenshot img {
+    max-width: none;
+  }
+
+  /* The landing page's picture is 112 columns wide, a guide's 146. */
+  .intro__shot img {
+    width: 760px;
+  }
+
+  .screenshot img {
+    width: 900px;
+  }
+
+  .states {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-rows: none;
+    grid-auto-flow: row;
+  }
+
+  /* A phone sets how each command installs above it, so the command keeps the full width. */
+  .commands {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+
+  .command__via {
+    grid-column: 1 / -1;
+    min-height: 0;
+    padding-top: 0.6rem;
+    border-bottom: 0;
+    font-size: 0.8125rem;
+  }
+
+  .command__text {
+    padding-right: 0.25rem;
+    font-size: 0.8125rem;
+  }
+}

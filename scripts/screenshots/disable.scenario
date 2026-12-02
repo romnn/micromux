@@ -1,0 +1,8 @@
+# `web`, one row below `api`, disabled with `d`: its row turns gray and its process stops, while its
+# captured logs remain.
+wait "Services"
+type "-----"
+key j
+key d
+shot disable
+key q

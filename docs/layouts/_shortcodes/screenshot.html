@@ -1,0 +1,19 @@
+{{- /* A screenshot of the TUI that follows the page's color scheme, with a caption:
+       {{< screenshot name="overview" alt="…" caption="…" >}} shows static/images/overview.png in dark mode and
+       overview-light.png in light mode, as `task docs:screenshots` renders them. */ -}}
+{{- $name := .Get "name" }}
+{{- $alt := .Get "alt" }}
+{{- if not (and $name $alt) }}
+  {{- errorf "screenshot needs a name and an alt text: %s" .Position }}
+{{- end }}
+{{- /* The image's own size, so the page does not jump while it loads. */}}
+{{- $size := images.Config (printf "static/images/%s.png" $name) -}}
+<figure class="screenshot">
+  <div class="screenshot__frame">
+    <img class="screenshot--light" src="{{ printf "images/%s-light.png" $name | relURL }}" alt="{{ $alt }}" width="{{ $size.Width }}" height="{{ $size.Height }}" loading="lazy" />
+    <img class="screenshot--dark" src="{{ printf "images/%s.png" $name | relURL }}" alt="{{ $alt }}" width="{{ $size.Width }}" height="{{ $size.Height }}" loading="lazy" />
+  </div>
+  {{- with .Get "caption" }}
+  <figcaption>{{ . | $.Page.RenderString }}</figcaption>
+  {{- end }}
+</figure>

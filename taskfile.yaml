@@ -74,50 +74,52 @@ tasks:
       - task: goreleaser
         vars: { GORELEASER_ARGS: "release --clean" }
 
+  # The README and the pages show these screenshots of the real TUI, rendered by ghost-shot.
+  # Run it after a visual change to the TUI or to examples/demo, and commit the result.
   docs:screenshots:
-    desc: "regenerate the documentation screenshots of the TUI (needs charmbracelet/freeze)"
+    desc: "render the TUI screenshots for the README and the documentation site into docs/static/images"
     aliases: [screenshots]
-    sources:
-      - crates/screenshot/src/**/*.rs
-      - crates/micromux/src/**/*.rs
-      - crates/micromux-cli/src/**/*.rs
-      - crates/micromux-control/src/**/*.rs
-      - crates/micromux-tui/src/**/*.rs
-      - examples/demo/micromux.yaml
-      - examples/demo/bin/*.sh
-    generates:
-      - docs/static/images/*.png
     cmds:
-      # screenshot drives the real micromux binary in a pty, so build it first; it is
-      # found as a sibling in target/debug (override with MICROMUX_BIN).
-      - cargo build -p micromux-cli
-      - cargo run -p screenshot
+      - bash scripts/screenshots.sh
 
+  # The pages show these captures with recto's `terminal` shortcode.
+  # Run it after a change to micromux's CLI output or to examples/demo, and commit the result.
   docs:terminals:
-    desc: "regenerate the documentation terminal snippets (needs terminal-to-html)"
-    sources:
-      - scripts/terminals.sh
-      - crates/micromux-cli/src/**/*.rs
-      - examples/demo/micromux.yaml
-      - examples/demo/bin/*.sh
-    generates:
-      - docs/assets/terminals/*.html
+    desc: "capture micromux's colored CLI output for the documentation site into docs/assets/terminals"
     cmds:
       - bash scripts/terminals.sh
 
+  # Hugo leaves code blocks plain; illumine highlights them in the built pages.
+  # Both steps work on the same directory, so the task takes no Hugo arguments that could move
+  # Hugo's output; a deployment sets the site's address with `task docs:build BASE_URL=…`.
   docs:build:
-    desc: "build the static documentation site into docs/public (needs hugo extended + go)"
+    desc: "build the static documentation site into docs/public"
     dir: docs
     cmds:
-      - hugo --minify --gc {{.CLI_ARGS}}
+      - hugo --minify --gc --destination public{{with .BASE_URL}} --baseURL {{shellQuote .}}{{end}}
+      - illumine build public
 
+  # Hugo serves on 1313 and illumine highlights its pages on the way through at 1314, so links
+  # point there. Preview at port 1314: Hugo's own port serves the pages without highlighting.
+  # The preview renders to memory, so a `docs:build` or `clean` of docs/public cannot pull its
+  # files out from under it. Both run side by side as dependencies, and Ctrl-C stops both.
   docs:serve:
-    desc: "serve the documentation website with hot reload (needs hugo extended + go)"
+    desc: "serve the documentation website with hot reload at http://localhost:1314/micromux/"
     aliases: [docs]
+    deps: [docs:serve:hugo, docs:serve:highlight]
+
+  docs:serve:hugo:
+    internal: true
     dir: docs
-    interactive: true
     cmds:
-      - hugo server --disableFastRender {{.CLI_ARGS}}
+      - >-
+        hugo server --disableFastRender --renderToMemory --port 1313 --baseURL
+        http://localhost:1314/micromux/ --appendPort=false --liveReloadPort 1313
+
+  docs:serve:highlight:
+    internal: true
+    cmds:
+      - illumine serve --upstream http://127.0.0.1:1313 --listen 127.0.0.1:1314
 
   typos:
     desc: "check repository for typos"

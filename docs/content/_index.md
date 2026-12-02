@@ -1,91 +1,84 @@
 ---
 title: micromux
-type: docs
-bookToc: false
+description: "A local process supervisor with a terminal UI: Docker Compose for the processes of your dev stack, without the containers."
+intro:
+  lead: >-
+    A **local process supervisor with a terminal UI**: Docker Compose for the processes of your
+    dev stack, without the containers.
+  install:
+    - via: Homebrew
+      command: brew install --cask romnn/tap/micromux
+    - via: Cargo
+      command: cargo install --locked micromux-cli
+  platforms: Runs on Linux and macOS; on Windows, only the TUI works.
+  screenshot:
+    name: hero
+    alt: >-
+      The micromux TUI: a sidebar of ten services, each with its state, such as HEALTHY, RUNNING,
+      COMPLETED, UNHEALTHY, BLOCKED and IDLE, beside the live logs of the selected API server.
+    # The states the screenshot's sidebar shows, in the colors of the screenshot's terminal theme.
+    states:
+      - label: HEALTHY
+        color: 2
+        text: its healthcheck passes
+      - label: UNHEALTHY
+        color: 1
+        text: its healthcheck fails
+      - label: RUNNING
+        color: 2
+        text: up, with no healthcheck
+      - label: BLOCKED
+        color: 4
+        text: waits for a dependency
+      - label: COMPLETED
+        color: 8
+        text: a job that exited with 0
+      - label: IDLE
+        color: 4
+        text: a manual job not run yet
 ---
 
-<div class="mm-hero">
-  <div class="mm-hero__text">
-    <h1>micromux</h1>
-    <p class="mm-hero__lead">A local process supervisor with a terminal UI — <strong>Docker Compose for local processes</strong>, not containers. It runs your dev services with dependency gating, healthchecks, and restart policies, and lets coding agents drive the same session over MCP. Open source, MIT-licensed.</p>
-    <div class="mm-hero__cmd">micromux</div>
-    <div class="mm-hero__actions">
-      <a class="mm-btn mm-btn--primary" href="{{< relref "/docs/introduction.md" >}}">Read the docs</a>
-      <a class="mm-btn" href="https://github.com/romnn/micromux">Source on GitHub</a>
-    </div>
-  </div>
-  <div class="mm-hero__shot">
-    {{< img src="images/overview.png" alt="The micromux TUI: a service sidebar with per-service lifecycle state, next to a live log pane" >}}
-  </div>
-</div>
+## How it works
 
-<div class="mm-badges">
+1. **List the commands you already run** in a `micromux.yaml`: a database, a migration, an API,
+   a frontend.
+2. **`micromux` starts each one when its dependencies are ready:** once they started, reported
+   healthy, or completed, as a migration job does.
+3. **Watch and steer the whole stack in one TUI:** read each service's logs, restart it, or turn it
+   off.
+4. **Scripts and coding agents steer the same session** with `micromux ctl` and the MCP server. A
+   restart from there waits for dependencies too.
 
-[![build status](https://img.shields.io/github/actions/workflow/status/romnn/micromux/build.yaml?branch=main&label=build)](https://github.com/romnn/micromux/actions/workflows/build.yaml)
-[![test status](https://img.shields.io/github/actions/workflow/status/romnn/micromux/test.yaml?branch=main&label=test)](https://github.com/romnn/micromux/actions/workflows/test.yaml)
-[![crates.io](https://img.shields.io/crates/v/micromux)](https://crates.io/crates/micromux)
-[![docs.rs](https://img.shields.io/docsrs/micromux/latest?label=docs.rs)](https://docs.rs/micromux)
+## Try it
 
-</div>
+Put a `micromux.yaml` in your project:
 
-## What it does
-
-A dev stack is rarely one process. It's an API, a worker, a database, a frontend — each a long-lived command, some depending on others being *ready*, not merely started. Running them as a wall of `tmux` panes loses that structure; reaching for Docker Compose brings images, networks, and volumes you don't want for local work.
-
-`micromux` runs those commands as host processes and gives them service awareness: a structured lifecycle, dependency and health gating, restart policies, and a single terminal UI to watch and steer them. Because every action goes through one control plane, coding agents can drive the exact same session over MCP.
-
-<div class="mm-cards">
-  <div class="mm-card">
-    <h3>Service lifecycle</h3>
-    <p>Each process has a tracked state — pending, blocked, starting, running, healthy, unhealthy, exited, disabled — shown in one aggregated sidebar.</p>
-  </div>
-  <div class="mm-card">
-    <h3>Dependencies &amp; health</h3>
-    <p>Gate startup on another service being started, <em>healthy</em>, or completed. Compose-style <code>healthcheck</code> probes with timing and retries.</p>
-  </div>
-  <div class="mm-card">
-    <h3>Restart policies</h3>
-    <p><code>always</code>, <code>unless-stopped</code>, <code>on-failure[:N]</code>, or <code>no</code> — set globally and overridden per service.</p>
-  </div>
-  <div class="mm-card">
-    <h3>Agent control (MCP)</h3>
-    <p>An MCP server exposes the same control plane the TUI uses, so agents list services, read logs, and restart through supervised semantics.</p>
-  </div>
-</div>
-
-## Example
-
-```yaml
-# micromux.yaml
+```yaml {title="micromux.yaml"}
 version: "1"
 services:
+  postgres:
+    command: postgres -D ./pgdata
+    healthcheck:
+      test: pg_isready -q
+
   api:
-    command: ["sh", "-c", "./run-api"]
-    ports: [8080]
+    command: ./run-api
     depends_on:
       - name: postgres
         condition: healthy
-    healthcheck:
-      test: ["CMD-SHELL", "curl -fsS http://localhost:8080/health || exit 1"]
-
-  postgres:
-    command: "postgres -D ./pgdata"
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -q"]
 ```
 
-```bash
-# Install
-brew install --cask romnn/tap/micromux   # or: cargo install --locked micromux-cli
+Run `micromux` in that directory. It starts `postgres`, starts `api` once `postgres` reports
+healthy, and opens the TUI. Press `q` to stop both.
 
-# Run the stack from a directory containing micromux.yaml
+```sh
 micromux
 ```
 
-## Documentation
+Then read on:
 
-- [Introduction]({{< relref "/docs/introduction.md" >}}) and [Installation]({{< relref "/docs/installation.md" >}}).
-- [Quick start]({{< relref "/docs/quick-start.md" >}}) — a first config, a first run, and how to read the UI.
-- [Configuration]({{< relref "/docs/configuration/_index.md" >}}) — services, dependencies, healthchecks, restarts, and logs.
-- [The terminal UI]({{< relref "/docs/tui.md" >}}) — panes, keys, sending input, and attaching to a running session.
-- [Agent control]({{< relref "/docs/agent-control/_index.md" >}}) — the MCP server, the control plane, and runtime services.
+- **[Getting started]({{< ref "docs/getting-started.md" >}})** walks through a first stack, step by
+  step.
+- **[Features](https://github.com/romnn/micromux#features)** in the README shows jobs, ports and
+  hostnames, structured logs and agent control in short.
+- **[The guides]({{< ref "docs/_index.md" >}})** cover every key, pane and command.
