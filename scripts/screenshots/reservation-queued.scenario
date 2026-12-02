@@ -1,0 +1,10 @@
+# Another worktree's session took `browser` first, so `e2e` did not start; enabling it with `d`
+# queues it behind the holder, as its notes and the reservation pane say.
+wait "Services"
+# `d` waits for the refused start, which it would otherwise disable before it is refused.
+wait "held by payments-fix"
+key j j j j j j j j j
+key d
+wait "in queue"
+shot reservation-queued
+key q

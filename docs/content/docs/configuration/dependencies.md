@@ -1,6 +1,7 @@
 ---
-title: Dependencies & startup order
+title: "Dependencies & startup order"
 weight: 2
+description: "Start a service only once others have started, become healthy or completed, and what a dependent shows while it waits or when a dependency cannot recover."
 ---
 
 # Dependencies & startup order
@@ -36,10 +37,10 @@ Each dependency is either a bare service id or an object with a `condition`:
 | Condition | Waits until the dependency… | Requires |
 |---|---|---|
 | `started` | has been started (process spawned) | — |
-| `healthy` | reports healthy | a [`healthcheck`]({{< relref "healthchecks.md" >}}) on the dependency |
+| `healthy` | reports healthy | a [`healthcheck`]({{< ref "healthchecks.md" >}}) on the dependency |
 | `completed` | exited **successfully** (status 0) | a service that terminates |
 
-A bare string is shorthand for the `started` condition, or `completed` when the dependency is a [job]({{< relref "services.md" >}}#jobs):
+A bare string is shorthand for the `started` condition, or `completed` when the dependency is a [job]({{< ref "services.md" >}}#jobs):
 
 ```yaml
 depends_on:
@@ -57,22 +58,22 @@ A service waiting on its dependencies sits in the **blocked** state until they a
 
 Its log pane says the same thing. A service that is waiting has no process to produce output, so micromux writes the transition into the log itself:
 
-```
+```text
 ======== waiting for postgres to become healthy ========
 ```
 
-If a dependency never becomes healthy (its probe keeps failing), the dependent stays blocked. Open the [healthcheck pane]({{< relref "../tui.md" >}}) (`H`) on the dependency, or run `micromux ctl health <id>`, to see why.
+If a dependency never becomes healthy (its probe keeps failing), the dependent stays blocked. Open the [healthcheck pane]({{< ref "../tui.md" >}}) (`H`) on the dependency, or run `micromux ctl health <id>`, to see why.
 
 ### Dependencies that cannot recover
 
-Some blocks are permanent: a dependency exited and its [restart policy]({{< relref "restart-policies.md" >}}) will not start it again (`restart: "no"`, or `on-failure` with its retries spent), or it is disabled or retired, or it is waited on as `healthy` without a healthcheck. Micromux marks a dependent blocked by such a dependency as failed, transitively: if `api` waits for `worker`, which waits for a `seed` that exited with status 1 under `restart: "no"`, both `worker` and `api` name `seed` as the cause.
+Some blocks are permanent: a dependency exited and its [restart policy]({{< ref "restart-policies.md" >}}) will not start it again (`restart: "no"`, or `on-failure` with its retries spent), or it is disabled or retired, or it is waited on as `healthy` without a healthcheck. Micromux marks a dependent blocked by such a dependency as failed, transitively: if `api` waits for `worker`, which waits for a `seed` that exited with status 1 under `restart: "no"`, both `worker` and `api` name `seed` as the cause.
 
-```
+```text
 ======== dependency `seed` exited with code 1 and will not restart, so it cannot complete successfully ========
 ```
 
-`micromux ctl ls` shows the cause as `failed_dependency=seed(exited,exit_code=1)`, and [`micromux ctl wait`]({{< relref "../agent-control/control-plane.md" >}}#waiting-from-a-script) and the MCP waits fail at once instead of running into their timeout. Restarting or enabling the dependency clears the failure (after giving it a healthcheck, for the last case), and its dependents start as soon as it meets its condition.
+`micromux ctl ls` shows the cause as `failed_dependency=seed(exited,exit_code=1)`, and [`micromux ctl wait`]({{< ref "../agent-control/control-plane.md" >}}#waiting-from-a-script) and the MCP waits fail at once instead of running into their timeout. Restarting or enabling the dependency clears the failure (after giving it a healthcheck, for the last case), and its dependents start as soon as it meets its condition.
 
 ## Restarts respect dependencies
 
-Because restarts go through the [control plane]({{< relref "../agent-control/control-plane.md" >}}), restarting a service — from the TUI, `micromux ctl`, or an agent — re-applies its gating. This is why restarting *through* micromux is more correct than killing and re-running a process by hand.
+Because restarts go through the [control plane]({{< ref "../agent-control/control-plane.md" >}}), restarting a service — from the TUI, `micromux ctl`, or an agent — re-applies its gating. This is why restarting *through* micromux is more correct than killing and re-running a process by hand.

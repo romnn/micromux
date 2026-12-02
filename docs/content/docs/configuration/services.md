@@ -1,6 +1,7 @@
 ---
 title: Services
 weight: 1
+description: "A service's command, working directory, environment and env files, ports, jobs, cleanup commands and shared resources."
 ---
 
 # Services
@@ -89,9 +90,9 @@ services:
     env_file: api.env       # sees and overrides the session-wide values
 ```
 
-Its values resolve like a service's env files: against the environment micromux runs in, the files before them, and their own earlier lines, with the [session variables]({{< relref "sessions.md" >}}#injected-variables) winning, so `DATABASE_URL=postgres://127.0.0.1:${POSTGRES_PORT}/app` gets the allocated port. A service sees them in its own env files, its `environment`, and everything after. A [dynamic service]({{< relref "../agent-control/dynamic-services.md" >}}) gets them too, beneath its own `environment`, with the values the session's services got: as the session last loaded its config, at start, on `ctl reconcile`, or before a restart.
+Its values resolve like a service's env files: against the environment micromux runs in, the files before them, and their own earlier lines, with the [session variables]({{< ref "sessions.md" >}}#injected-variables) winning, so `DATABASE_URL=postgres://127.0.0.1:${POSTGRES_PORT}/app` gets the allocated port. A service sees them in its own env files, its `environment`, and everything after. A [dynamic service]({{< ref "../agent-control/dynamic-services.md" >}}) gets them too, beneath its own `environment`, with the values the session's services got: as the session last loaded its config, at start, on `ctl reconcile`, or before a restart.
 
-The session's own environment includes them too: `micromux env` and `micromux exec` without `--service` read them from disk on every call, and `micromux env --file` writes them to a dotenv file for tools that only read files. See [Run commands in the session environment]({{< relref "../agent-control/control-plane.md" >}}#run-commands-in-the-session-environment).
+The session's own environment includes them too: `micromux env` and `micromux exec` without `--service` read them from disk on every call, and `micromux env --file` writes them to a dotenv file for tools that only read files. See [Run commands in the session environment]({{< ref "../agent-control/control-plane.md" >}}#run-commands-in-the-session-environment).
 
 ## Variable interpolation
 
@@ -106,7 +107,7 @@ Every value that reaches the service process may reference variables: the conten
 
 A `$` is only special directly before `{` or a name. A lone `$$`, `$1`, `$?`, or `$(…)` is left alone.
 
-**What a reference sees.** Values resolve against the environment the process receives (apart from the terminal-color variables micromux sets at spawn): the environment micromux itself runs in, then the [session-wide `env_file`](#session-wide-env-files), then each of the service's `env_file` in order, then `environment`. The [session variables]({{< relref "sessions.md" >}}#injected-variables) (`MICROMUX_SESSION` and every allocated port) count as part of micromux's own environment and override any `env_file` or `environment` definition of the same name. Entries resolve top to bottom, so an `env_file` line can use earlier lines and earlier files, and an `environment` entry can use every env file and only the entries above it. The exception is paths — `working_dir` and every `env_file` path — which only see micromux's own environment, because they have to be resolved before any file can be loaded.
+**What a reference sees.** Values resolve against the environment the process receives (apart from the terminal-color variables micromux sets at spawn): the environment micromux itself runs in, then the [session-wide `env_file`](#session-wide-env-files), then each of the service's `env_file` in order, then `environment`. The [session variables]({{< ref "sessions.md" >}}#injected-variables) (`MICROMUX_SESSION` and every allocated port) count as part of micromux's own environment and override any `env_file` or `environment` definition of the same name. Entries resolve top to bottom, so an `env_file` line can use earlier lines and earlier files, and an `environment` entry can use every env file and only the entries above it. The exception is paths — `working_dir` and every `env_file` path — which only see micromux's own environment, because they have to be resolved before any file can be loaded.
 
 **Unset variables are errors.** micromux never substitutes an empty string on its own. A reference to an unset variable fails validation and startup with a message naming the service, the field, and the variable, and any optional `env_file` that was skipped is reported alongside it as a note. Write `${VAR:-}` to ask for an empty value explicitly. Because `validate_config` runs in its own process, its environment can differ from the session's; an optional `env_file` found on one machine may be skipped on another.
 
@@ -166,11 +167,11 @@ services:
 | `Failed` | The job exited with another status and will not be retried. The TUI shows **FAILED** with the exit code, in red. |
 | `Exited` | A failed attempt that `restart: on-failure` is about to retry (**RETRYING** in the TUI). |
 
-- **Dependencies.** A dependency on a job without a `condition` waits for it to complete. `started` is met while the job runs and after it completed. A job has no health, so `condition: healthy` on a job is an error. A failed job makes its dependents [fail fast]({{< relref "dependencies.md" >}}#dependencies-that-cannot-recover).
+- **Dependencies.** A dependency on a job without a `condition` waits for it to complete. `started` is met while the job runs and after it completed. A job has no health, so `condition: healthy` on a job is an error. A failed job makes its dependents [fail fast]({{< ref "dependencies.md" >}}#dependencies-that-cannot-recover).
 - **Restarts.** A job never restarts on its own: it ignores the top-level `restart` default, and may set only `restart: "no"` or `restart: on-failure[:N]`, which retries failures and counts every attempt however long it ran. A job cannot have a `healthcheck`.
 - **Running it again.** Restart it, with `r` in the TUI, `micromux ctl restart <id>`, or `restart_service` over MCP; restart-all reruns every job that runs on start. Enabling never starts or cancels a run of a job: a disabled job that finished keeps its outcome, and one that never ran, or that micromux stopped before it finished, is pending again. A run that micromux stopped never counts as completed, even when it exits with status 0.
 - **On demand.** `run: manual` keeps a job from running when the session starts; it shows **IDLE** until you restart it, and restart-all leaves it alone. Use it for jobs you run by hand, such as resetting a database. The MCP `ensure_service_ready` runs a manual job that has not run. `run: on-start` is the default, and `run: manual` cannot be combined with `disabled: true`.
-- **Waiting.** [`micromux ctl wait`]({{< relref "../agent-control/control-plane.md" >}}#waiting-from-a-script) and the MCP `wait_for_healthy` treat a completed job as ready and a failed one as an exit.
+- **Waiting.** [`micromux ctl wait`]({{< ref "../agent-control/control-plane.md" >}}#waiting-from-a-script) and the MCP `wait_for_healthy` treat a completed job as ready and a failed one as an exit.
 
 Converting a one-shot service into a job:
 
@@ -212,13 +213,13 @@ services:
 
 **When it runs.** After every exit of the service's process: a stop, a restart, a disable, a crash, a clean exit, and the session's own shutdown. It runs once the process and everything micromux stops with it are gone, and before the exit is reported: meanwhile the service shows as stopping, and a restart starts the next run only once the cleanup finished. Only services from the config file can have a cleanup; dynamic services cannot.
 
-**Where it runs.** In the service's environment (its `env_file`s, `environment`, and the [session variables]({{< relref "sessions.md" >}}#injected-variables)) and its `working_dir`, with no input and no terminal.
+**Where it runs.** In the service's environment (its `env_file`s, `environment`, and the [session variables]({{< ref "sessions.md" >}}#injected-variables)) and its `working_dir`, with no input and no terminal.
 
 **Process groups.** On Unix, the `command` of a service with a cleanup leads a process group of its own, and the cleanup leads a session of its own. A `setsid` wrapper, as in `cleanup: [setsid, docker, compose, down]`, then forks and exits at once, so micromux takes the command as done and stops what the wrapper started. Use `setsid --wait`, which waits for the command it starts; a cleanup needs no wrapper, since it has a session of its own already.
 
 **Timeout.** A cleanup still running after its `timeout` gets the service's `stop_signal`, and `SIGKILL` 5 seconds later, together with everything it started. Whatever a cleanup leaves running when it exits is stopped at once, so a cleanup cannot start a lasting background process.
 
-**Output.** Each line the cleanup prints appears in the run's log as `[cleanup] <line>`. The output of the latest cleanup is also kept in a file, framed by a line saying when it started and a line saying how it ended: `~/.local/state/micromux/cleanup/<config-key>/<service>.log` on Linux and `~/Library/Application Support/com.romnn.micromux/cleanup/<config-key>/<service>.log` on macOS, where `<config-key>` is a digest of the config file's path. With [`MICROMUX_STATE_DIR`]({{< relref "sessions.md" >}}#isolated-state) set, it is `cleanup/<config-key>/<service>.log` in that directory.
+**Output.** Each line the cleanup prints appears in the run's log as `[cleanup] <line>`. The output of the latest cleanup is also kept in a file, framed by a line saying when it started and a line saying how it ended: `~/.local/state/micromux/cleanup/<config-key>/<service>.log` on Linux and `~/Library/Application Support/com.romnn.micromux/cleanup/<config-key>/<service>.log` on macOS, where `<config-key>` is a digest of the config file's path. With [`MICROMUX_STATE_DIR`]({{< ref "sessions.md" >}}#isolated-state) set, it is `cleanup/<config-key>/<service>.log` in that directory.
 
 **Status.** The service's timeline records `CleanupStarted`, then `CleanupFinished` or `CleanupFailed` with the exit code or the timeout, and its status carries `last_cleanup`: the run it followed, whether it succeeded, its exit code, and whether it timed out. The MCP `diagnose` tool reports every service whose last cleanup failed. A failure is only reported: it never blocks a restart or the session.
 
@@ -262,7 +263,7 @@ micromux ctl renew desktop-app                             # lists who waits
 micromux ctl release desktop-app
 ```
 
-`reserve` grants the resource at once when it is free and queues the request otherwise, and it requests a start of every service of the session that names the resource and starts with the session, so neither one with `disabled: true` nor a manual job, and no job whose run already finished. A reservation with no such service is refused. `--for` and `--reason` are shown to everyone else and change nothing about the grant; reserving again renews the request, takes them if given, and enables nothing. `wait --reservation` only looks: it reports once the session holds the resource and extends nothing; wait for a service to be ready with `ctl wait SERVICE`. The MCP server has the same operations as `reserve_resource`, `wait_for_reservation`, `renew_reservation`, and `release_resource`. See [the control plane]({{< relref "../agent-control/control-plane.md" >}}#shared-resources) for the exit codes.
+`reserve` grants the resource at once when it is free and queues the request otherwise, and it requests a start of every service of the session that names the resource and starts with the session, so neither one with `disabled: true` nor a manual job, and no job whose run already finished. A reservation with no such service is refused. `--for` and `--reason` are shown to everyone else and change nothing about the grant; reserving again renews the request, takes them if given, and enables nothing. `wait --reservation` only looks: it reports once the session holds the resource and extends nothing; wait for a service to be ready with `ctl wait SERVICE`. The MCP server has the same operations as `reserve_resource`, `wait_for_reservation`, `renew_reservation`, and `release_resource`. See [the control plane]({{< ref "../agent-control/control-plane.md" >}}#shared-resources) for the exit codes.
 
 **A turn, and handing over.** A grant is protected for an hour after it was granted or last renewed, its `renew_by` deadline. Each renewal lists the queue, so a holder sees the demand. Past the deadline, the holder keeps the resource for as long as nobody waits for it, and a renewal extends it. Once a request waits, the holder notices within seconds: the session stops and disables its services that need the resource and passes it to the next request, and a renewal can no longer stop that. The session keeps its own queued request alive while a service waits for it.
 
@@ -272,7 +273,7 @@ micromux ctl release desktop-app
 
 **Who may control these services.** Only clients working in the session's own project may start, restart, enable, disable, or replace a service that names a resource, type into it in an attached TUI, reserve, renew, or release for the session, apply a reconcile or a reload that touches such a service, or stop the session while it holds, waits for, or runs a resource. Your working directory decides your project: the config found at or above it, whatever `-c` selects. Every other client is refused, with the project that may. The scope is cooperative: it keeps sessions of one user from taking each other's resources by accident, it is no security boundary. The session's own TUI may always; it has no keys to reserve, renew, or release, which are for agents and scripts.
 
-**In the TUI.** Under each service that names a resource, the list notes until when the session's turn is protected and how many sessions wait, or which session holds the resource and the place of a queued start; a pane above the logs details the selected service's reservation. See [the terminal UI]({{< relref "../tui.md" >}}#shared-resources).
+**In the TUI.** Under each service that names a resource, the list notes until when the session's turn is protected and how many sessions wait, or which session holds the resource and the place of a queued start; a pane above the logs details the selected service's reservation. See [the terminal UI]({{< ref "../tui.md" >}}#shared-resources).
 
 **Changing `resource`.** A config reload or a reconcile refuses to add, remove, or rename the `resource` of a service that runs or is to start; disable the service first.
 
@@ -302,4 +303,4 @@ services:
     restart: "no"              # one-shot: never restarted
 ```
 
-See [Dependencies]({{< relref "dependencies.md" >}}), [Healthchecks]({{< relref "healthchecks.md" >}}), [Restart policies]({{< relref "restart-policies.md" >}}), and [Logs]({{< relref "logs.md" >}}) for each of these in depth.
+See [Dependencies]({{< ref "dependencies.md" >}}), [Healthchecks]({{< ref "healthchecks.md" >}}), [Restart policies]({{< ref "restart-policies.md" >}}), and [Logs]({{< ref "logs.md" >}}) for each of these in depth.

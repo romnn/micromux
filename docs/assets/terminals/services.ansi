@@ -1,0 +1,13 @@
+$ micromux ctl ls
+API server           id=api origin=configured desired=Enabled execution=Running health=Healthy generation=1
+web                  id=web origin=configured desired=Enabled execution=Running health=- generation=1
+worker               id=worker origin=configured desired=Enabled execution=Running health=- generation=1
+postgres             id=postgres origin=configured desired=Enabled execution=Running health=Healthy generation=1
+redis                id=redis origin=configured desired=Enabled execution=Running health=Healthy generation=1
+migrate              id=migrate origin=configured kind=job desired=Enabled execution=Completed health=- generation=1
+payments             id=payments origin=configured desired=Enabled execution=Running health=Unhealthy generation=1
+checkout             id=checkout origin=configured desired=Enabled execution=Blocked health=- generation=0
+seed                 id=seed origin=configured kind=job run=manual desired=Enabled execution=Pending health=- generation=0
+E2E browser          id=e2e origin=configured resource=browser desired=Enabled execution=Running health=- generation=1
+  resources:
+    - browser: held by demo (~/dev/micromux/examples/demo), reason "taken to start e2e", granted just now (at 12:00 +00:00), must renew within 1h (by 13:00 +00:00)

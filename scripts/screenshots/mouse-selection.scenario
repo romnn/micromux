@@ -1,0 +1,13 @@
+# A drag over four of `api`'s request lines highlights them, and the footer offers `y` to copy them.
+# The reports are SGR mouse reports with one-based columns and rows: the logs' text starts in column
+# 32, and the 12:00:02 POST line is drawn on row 12.
+wait "Services"
+type "-----"
+settle
+send "\e[<0;32;12M"
+settle
+send "\e[<32;71;15M"
+settle
+send "\e[<0;71;15m"
+shot mouse-selection
+key q

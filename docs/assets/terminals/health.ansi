@@ -1,0 +1,3 @@
+$ micromux ctl health payments
+attempt 1 `sh -c "echo 'connect: connection refused'; exit 1"` -> success=false exit_code=1
+  connect: connection refused

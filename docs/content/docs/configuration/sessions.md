@@ -1,6 +1,7 @@
 ---
-title: Sessions, ports, and hostnames
+title: "Sessions, ports, and hostnames"
 weight: 6
+description: "Session names, ports allocated per checkout, browser hostnames on the shared proxy, and the variables micromux gives every service."
 ---
 
 # Sessions, ports, and hostnames
@@ -69,7 +70,7 @@ Names must be environment variable names. `MICROMUX_*` names and the variables m
 
 ## Injected variables
 
-These variables are available to every [interpolation]({{< relref "services.md" >}}#variable-interpolation) — `env_file` contents, `environment`, `ports`, `command`, `healthcheck.test`, and the `working_dir` and `env_file` paths — and are set in every service process, dynamic services included:
+These variables are available to every [interpolation]({{< ref "services.md" >}}#variable-interpolation) — `env_file` contents, `environment`, `ports`, `command`, `healthcheck.test`, and the `working_dir` and `env_file` paths — and are set in every service process, dynamic services included:
 
 | Variable | Value |
 |---|---|
@@ -81,7 +82,7 @@ These variables are available to every [interpolation]({{< relref "services.md" 
 
 **They win over every other definition.** An `env_file` line or `environment` entry of the same name is ignored, so an existing `.env` that says `API_PORT=9540` keeps working outside micromux, while inside micromux the allocated port replaces it, and a later line such as `API_URL=http://127.0.0.1:${API_PORT}` sees the allocated value.
 
-To use them from your own shell, for a migration or a seed script against the session's services, run the command with `micromux exec`, print them with `micromux env`, or write them to a dotenv file with `micromux env --file`, together with the [session-wide `env_file`]({{< relref "services.md" >}}#session-wide-env-files); see [Run commands in the session environment]({{< relref "../agent-control/control-plane.md" >}}#run-commands-in-the-session-environment).
+To use them from your own shell, for a migration or a seed script against the session's services, run the command with `micromux exec`, print them with `micromux env`, or write them to a dotenv file with `micromux env --file`, together with the [session-wide `env_file`]({{< ref "services.md" >}}#session-wide-env-files); see [Run commands in the session environment]({{< ref "../agent-control/control-plane.md" >}}#run-commands-in-the-session-environment).
 
 ## Hostnames
 
@@ -131,7 +132,7 @@ routes:
 
 Visit `http://localhost` (including your proxy port when it is not 80) to see the registered sessions and their endpoints. Each session also shows its current Git branch and, when available, a link to its open GitHub PR. Session names stay the same.
 
-To disable both Git and GitHub metadata fetching, set this in your [user config]({{< relref "../tui.md" >}}#user-config) for all projects, or in a project's `micromux.yaml`:
+To disable both Git and GitHub metadata fetching, set this in your [user config]({{< ref "../tui.md" >}}#user-config) for all projects, or in a project's `micromux.yaml`:
 
 ```yaml
 git:
@@ -190,7 +191,7 @@ The port a session started with stays its port: if the proxy goes away, the sess
 
 ## Restarting to apply changes
 
-`session` (including `port_range`), `allocate_ports`, `routes`, and `proxy` are read once, when the session starts. A config reload — [`reconcile_config`]({{< relref "../agent-control/control-plane.md" >}}), or a restart that re-reads the config — that changes any of them is rejected; restart the session to apply the change.
+`session` (including `port_range`), `allocate_ports`, `routes`, and `proxy` are read once, when the session starts. A config reload — [`reconcile_config`]({{< ref "../agent-control/control-plane.md" >}}), or a restart that re-reads the config — that changes any of them is rejected; restart the session to apply the change.
 
 `validate_config` never reserves anything. It uses the assignment a session already has, or provisional values for names that were never assigned or may move to their preferred port, and says so in a note.
 

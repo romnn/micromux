@@ -1,7 +1,8 @@
 ---
 title: Configuration
-weight: 4
-bookCollapseSection: true
+weight: 2
+collapsed: true
+description: "Where micromux finds micromux.yaml, its top-level keys, which settings services inherit, and the TUI options."
 ---
 
 # Configuration
@@ -19,7 +20,7 @@ services:
     # …
 ```
 
-Add the `$schema` comment at the top and an editor with the YAML language server gives you completion and validation against [`micromux.schema.json`]({{< relref "reference.md" >}}).
+Add the `$schema` comment at the top and an editor with the YAML language server gives you completion and validation against [`micromux.schema.json`]({{< ref "reference.md" >}}).
 
 ## Top-level keys
 
@@ -28,23 +29,23 @@ Add the `$schema` comment at the top and an editor with the YAML language server
 | `version` | Config format version. Use `"1"`. |
 | `name` | Session name shown to agents via the control plane. Defaults to the working-directory name. |
 | `strict` | Treat config warnings as errors. Also `--strict` / `MICROMUX_STRICT`. |
-| `services` | The map of service definitions. See [Services]({{< relref "services.md" >}}). |
-| `restart` | Default [restart policy]({{< relref "restart-policies.md" >}}) inherited by services. |
-| `healthcheck` | Default [healthcheck timing]({{< relref "healthchecks.md" >}}) inherited by services (timing only — it never creates a probe). |
-| `logs` | Default [log retention]({{< relref "logs.md" >}}) inherited by services. |
+| `services` | The map of service definitions. See [Services]({{< ref "services.md" >}}). |
+| `restart` | Default [restart policy]({{< ref "restart-policies.md" >}}) inherited by services. |
+| `healthcheck` | Default [healthcheck timing]({{< ref "healthchecks.md" >}}) inherited by services (timing only — it never creates a probe). |
+| `logs` | Default [log retention]({{< ref "logs.md" >}}) inherited by services. |
 | `ui` | Terminal-UI options — see below. |
-| `control` | The [agent control plane]({{< relref "../agent-control/_index.md" >}}) and runtime-service policy. |
-| `session`, `allocate_ports`, `routes`, `proxy` | The session's name, its [allocated ports]({{< relref "sessions.md" >}}), and its hostnames on the shared proxy. |
+| `control` | The [agent control plane]({{< ref "../agent-control/_index.md" >}}) and runtime-service policy. |
+| `session`, `allocate_ports`, `routes`, `proxy` | The session's name, its [allocated ports]({{< ref "sessions.md" >}}), and its hostnames on the shared proxy. |
 
 ## In this section
 
-- **[Services]({{< relref "services.md" >}})** — `command`, working directory, environment, and ports.
-- **[Dependencies & startup order]({{< relref "dependencies.md" >}})** — `depends_on` and its conditions.
-- **[Healthchecks]({{< relref "healthchecks.md" >}})** — probes, timing, retries, and inherited defaults.
-- **[Restart policies]({{< relref "restart-policies.md" >}})** — `always`, `unless-stopped`, `on-failure[:N]`, `no`.
-- **[Logs]({{< relref "logs.md" >}})** — in-memory tail versus retained disk runs, and structured JSON.
-- **[Sessions, ports, and hostnames]({{< relref "sessions.md" >}})** — session names, allocated ports, the shared proxy, and the variables micromux injects.
-- **[Configuration reference]({{< relref "reference.md" >}})** — every key, and the JSON schema.
+- **[Services]({{< ref "services.md" >}})** — `command`, working directory, environment, and ports.
+- **[Dependencies & startup order]({{< ref "dependencies.md" >}})** — `depends_on` and its conditions.
+- **[Healthchecks]({{< ref "healthchecks.md" >}})** — probes, timing, retries, and inherited defaults.
+- **[Restart policies]({{< ref "restart-policies.md" >}})** — `always`, `unless-stopped`, `on-failure[:N]`, `no`.
+- **[Logs]({{< ref "logs.md" >}})** — in-memory tail versus retained disk runs, and structured JSON.
+- **[Sessions, ports, and hostnames]({{< ref "sessions.md" >}})** — session names, allocated ports, the shared proxy, and the variables micromux injects.
+- **[Configuration reference]({{< ref "reference.md" >}})** — every key, and the JSON schema.
 
 ## Inheritance
 
@@ -60,6 +61,6 @@ ui:
   copy_on_select: false  # copy a mouse selection when the drag ends, not on y (default off)
 ```
 
-`ui.mouse` and `ui.copy_on_select` can also be set for every project in your [user config]({{< relref "../tui.md#user-config" >}}), and per run with `--mouse on|off` and `--copy-on-select on|off`.
+`ui.mouse` and `ui.copy_on_select` can also be set for every project in your [user config]({{< ref "../tui.md#user-config" >}}), and per run with `--mouse on|off` and `--copy-on-select on|off`.
 
 Services that emit JSON logs are, by default, rendered in the TUI as compact colored log lines. Opt out per run with `--no-pretty-json-logs`, or for everyone with `ui: { pretty_json_logs: false }`. The raw JSON is always preserved for the control plane and MCP tools.

@@ -1,6 +1,7 @@
 ---
 title: Healthchecks
 weight: 3
+description: "Probe commands, their timing and retries, defaults every service inherits, and how to see why a probe fails."
 ---
 
 # Healthchecks
@@ -21,7 +22,7 @@ services:
 
 ## The probe
 
-`test` is the command to run, in the same string-or-array form as a service [`command`]({{< relref "services.md" >}}) and with the same [variable interpolation]({{< relref "services.md" >}}#variable-interpolation), so `["curl", "-fsS", "http://localhost:${PORT}/health"]` needs no shell. The Compose-style `CMD-SHELL` prefix runs the rest through a shell:
+`test` is the command to run, in the same string-or-array form as a service [`command`]({{< ref "services.md" >}}) and with the same [variable interpolation]({{< ref "services.md" >}}#variable-interpolation), so `["curl", "-fsS", "http://localhost:${PORT}/health"]` needs no shell. The Compose-style `CMD-SHELL` prefix runs the rest through a shell:
 
 ```yaml
 test: ["CMD-SHELL", "curl -fsS http://localhost:8080/health || exit 1"]
@@ -68,8 +69,8 @@ services:
 
 ## Inspecting a failing probe
 
-When a probe is failing, the [healthcheck pane]({{< relref "../tui.md" >}}) (`H`) shows the last attempt — its command, exit status, and output:
+When a probe is failing, the [healthcheck pane]({{< ref "../tui.md" >}}) (`H`) shows the last attempt — its command, exit status, and output:
 
-{{< terminal name="health" >}}
+{{< terminal "health" >}}
 
 From the shell, `micromux ctl health <id>` prints the same, and `--history` shows the retained attempts rather than only the latest.

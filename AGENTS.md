@@ -73,5 +73,13 @@ See [ADR 1](adr/0001-version-releases-by-what-users-see.md) and
 Any visual change to the TUI regenerates the documentation screenshots with
 `task docs:screenshots` and checks every image in `docs/static/images`: the
 header and the footer must each stay on one row. When the footer wraps, raise
-`COLS` in `crates/screenshot/src/scenario.rs` to the narrowest width
-that keeps it on one row, plus one column of margin.
+`size` in `scripts/screenshots.sh` to the narrowest width that keeps it on one
+row, plus one column of margin. The landing page's `hero` is the exception: it
+is narrower, so that it stays readable in the page's column, and its footer
+takes two rows.
+
+## Documentation site
+
+`task docs` previews the documentation site in `docs/` (Hugo with the recto
+theme) at http://localhost:1314/micromux/, and `task docs:build` builds it as
+the pages workflow does.

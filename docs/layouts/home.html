@@ -1,0 +1,44 @@
+{{- /* micromux's landing page: what it is and how to install it, the TUI with what its states mean,
+       then content/_index.md, which says how it works and how to start. */ -}}
+{{- define "main" }}
+<div class="landing intro">
+  {{- partial "recto/page-tools.html" . }}
+  {{- with .Params.intro }}
+  <header class="intro__header">
+    <h1 class="intro__title">{{ $.Title }}</h1>
+    <p class="intro__lead">{{ $.RenderString .lead }}</p>
+    <div class="commands" role="list" aria-label="Install">
+      {{- range .install }}
+      <div class="command" role="listitem">
+        <span class="command__via">{{ .via }}</span>
+        <code class="command__text">{{ .command }}</code>
+        <button type="button" class="icon-button" data-copy="{{ .command }}" aria-label="Copy the {{ .via }} command">{{ partial "recto/icon.html" "copy" }}{{ partial "recto/icon.html" "check" }}</button>
+      </div>
+      {{- end }}
+    </div>
+    <p class="intro__platforms">{{ .platforms }}</p>
+  </header>
+  {{- with .screenshot }}
+  {{- $size := images.Config (printf "static/images/%s.png" .name) }}
+  <figure class="intro__shot">
+    {{- /* A narrow screen scrolls the picture sideways inside this frame. */}}
+    <div class="intro__frame">
+      <img class="intro__shot--light" src="{{ printf "images/%s-light.png" .name | relURL }}" alt="{{ .alt }}" width="{{ $size.Width }}" height="{{ $size.Height }}">
+      <img class="intro__shot--dark" src="{{ printf "images/%s.png" .name | relURL }}" alt="{{ .alt }}" width="{{ $size.Width }}" height="{{ $size.Height }}">
+    </div>
+    <figcaption>
+      <dl class="states">
+        {{- range .states }}
+        <div class="state">
+          <dt style="--state-color: var(--ansi-{{ .color }})">{{ .label }}</dt>
+          <dd>{{ .text }}</dd>
+        </div>
+        {{- end }}
+      </dl>
+    </figcaption>
+  </figure>
+  {{- end }}
+  {{- end }}
+  <div class="prose">{{ partial "recto/content.html" . }}</div>
+</div>
+{{- end }}

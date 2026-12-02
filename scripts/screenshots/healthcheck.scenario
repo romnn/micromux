@@ -1,0 +1,9 @@
+# The unhealthy `payments` service, six rows below `api`, with its healthcheck pane open (`H`) and
+# wrapping on (`w`), so the probe's long command line shows whole.
+wait "Services"
+type "-----"
+key j j j j j j
+key H
+key w
+shot healthcheck
+key q

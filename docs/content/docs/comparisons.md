@@ -1,6 +1,7 @@
 ---
 title: How it compares
-weight: 7
+weight: 5
+description: "Where micromux differs from Docker Compose and from terminal multiplexers such as tmux, and when to use each."
 ---
 
 # How it compares
@@ -26,7 +27,7 @@ tmux and screen are **terminal multiplexers**: they tile terminals but know noth
 - **healthchecks and dependency conditions**;
 - a **single aggregated UI** for selecting services and reading logs, plus retained crash logs across restarts.
 
-Think of it as preconfigured panes that come with Compose-style dependencies, healthchecks, and restarts — and one control plane that [coding agents can drive]({{< relref "agent-control/_index.md" >}}).
+Think of it as preconfigured panes that come with Compose-style dependencies, healthchecks, and restarts — and one control plane that [coding agents can drive]({{< ref "agent-control/_index.md" >}}).
 
 ## At a glance
 

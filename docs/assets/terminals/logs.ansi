@@ -1,0 +1,9 @@
+$ micromux ctl logs api --tail 8
+[90m12:00:01[0m [32mGET   [0m /health        [32m200[0m   1ms
+[90m12:00:01[0m [32mGET   [0m /api/users     [32m200[0m  12ms
+[90m12:00:02[0m [36mPOST  [0m /api/orders    [32m201[0m  34ms
+[90m12:00:02[0m [32mGET   [0m /api/orders/9  [33m404[0m   2ms
+[90m12:00:03[0m [32mGET   [0m /api/products  [32m200[0m   8ms
+[90m12:00:03[0m [33mPUT   [0m /api/cart/42   [32m200[0m  17ms
+[90m12:00:04[0m [31mDELETE[0m /api/cart/42   [32m204[0m   9ms
+[90m12:00:04[0m [36mPOST  [0m /api/login     [32m200[0m  21ms

@@ -1,0 +1,7 @@
+# The dashboard as the demo settles into it, `api` selected with its logs.
+wait "Services"
+# Shrink the services sidebar from its initial 40 columns to the 30 its rows need with a column to
+# spare, which leaves the rest to the logs.
+type "-----"
+shot overview
+key q
