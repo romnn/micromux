@@ -14,7 +14,7 @@ as long as their protocol's major version matches.
 
 ## `micromux ctl`
 
-`ctl` is the shell client — the same control plane an agent uses, dogfooded from your terminal. It targets the session for the config resolved from the current directory (or one you name with `--session`).
+`ctl` is the shell client — the same control plane an agent uses, dogfooded from your terminal. It targets the session for the config in the current directory, or for the config you pass with `--config` or the session you name with `--session`. Like `micromux` itself, it looks for the config only in the current directory, not in its parents, so from a subdirectory of a project pass `--config`.
 
 {{< terminal "services" >}}
 
@@ -98,7 +98,7 @@ The session keeps its own queued request alive while a service waits for it, and
 
 `release` of a grant keeps the services running while nobody waits, and the reply says the session still holds the resource and hands it over as soon as another session queues; once one does, within seconds, the session stops its services that need the resource and the next session gets it after they and their cleanups are gone. `release` of a queued request drops it, with the starts that waited for it.
 
-Your working directory decides your project: the config found at or above it, whatever `-c` selects. A session lets only clients of its own project control its services that need a resource, reserve for it, or stop it while it holds, waits for, or runs one; it refuses everyone else, `ctl` and MCP clients in other worktrees included, and says which project may. A client whose working directory is outside any project names no project and is refused the same way:
+Your working directory decides your project: the config found in it or the nearest directory above it, whatever `-c` selects. Unlike the lookup that picks the session `micromux`, `ctl`, `env`, and `exec` run or reach, which looks only in the current directory, this one walks up. A session lets only clients of its own project control its services that need a resource, reserve for it, or stop it while it holds, waits for, or runs one; it refuses everyone else, `ctl` and MCP clients in other worktrees included, and says which project may. A client whose working directory is outside any project names no project and is refused the same way:
 
 ```text
 this connection did not name its project; run micromux from inside <project dir> (a client outside any project names none)
@@ -122,7 +122,7 @@ micromux env --file                                   # the path of a dotenv fil
 
 Both read the environment from the running session over the control plane, so they match what its services got, and `exec` and `env` never disagree. Without a running session they fail instead of falling back to `.env` files, unless you pass [`--if-running`](#without-a-session). On success they print nothing besides the requested output.
 
-**Which session.** Like `ctl`, they use the session for the config found at or above the current directory, or for `--config <path>`. A session for any other config does not count, not even one in a subdirectory. `--session` selects a session by `name:`, `pid:`, or `hash:`, as [`micromux attach`]({{< ref "../tui.md" >}}#attach-to-a-running-session) does.
+**Which session.** Like `ctl`, they use the session for the config in the current directory, or for `--config <path>`. They do not look in parent directories, so from a subdirectory of a project they fail with `missing config file` unless you pass `--config`; the MCP server, by contrast, finds the config at or above its directory. A session for any other config does not count, not even one in a subdirectory. `--session` selects a session by `name:`, `pid:`, or `hash:`, as [`micromux attach`]({{< ref "../tui.md" >}}#attach-to-a-running-session) does.
 
 **Which variables.**
 
