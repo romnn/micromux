@@ -85,8 +85,9 @@ pub async fn serve(
         move |source| ServeError::Io { path, source }
     };
 
-    // Become the one proxy of this user
-    let lock = acquire_lock(&paths.lock).await?;
+    // Become the one proxy of this user, until this returns: the lock goes only after the ports,
+    // so a successor finds them free.
+    let _lock = acquire_lock(&paths.lock).await?;
 
     // Bind every listener before announcing the socket, so a session that reaches the socket can
     // rely on the port
@@ -138,9 +139,6 @@ pub async fn serve(
     if let Err(err) = registration_acceptor.await {
         tracing::warn!(%err, "the registration acceptor failed");
     }
-    // The lock goes only after the ports, so a successor finds them free.
-    // ast-grep-ignore: no-explicit-drop
-    drop(lock);
     Ok(())
 }
 

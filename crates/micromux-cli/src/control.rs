@@ -47,10 +47,9 @@ fn session_name(configured: Option<String>, working_dir: &Path) -> String {
 pub fn release_at_shutdown(claim: Option<ProjectClaim>, shutdown: CancellationToken) {
     if let Some(claim) = claim {
         tokio::spawn(async move {
+            // The task holds the claim until the shutdown.
+            let _claim = claim;
             shutdown.cancelled().await;
-            // The task owns the claim until the shutdown, then releases it.
-            // ast-grep-ignore: no-explicit-drop
-            drop(claim);
         });
     }
 }

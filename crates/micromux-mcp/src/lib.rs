@@ -1513,10 +1513,9 @@ impl McpServer {
                 )
             })?;
         tokio::spawn(async move {
-            tokio::time::sleep(SESSION_START_WINDOW).await;
             // The task holds the start's slot in the budget for the window.
-            // ast-grep-ignore: no-explicit-drop
-            drop(budget);
+            let _budget = budget;
+            tokio::time::sleep(SESSION_START_WINDOW).await;
         });
         self.start_for_target_unchecked(target).await
     }
