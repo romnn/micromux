@@ -9,6 +9,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use color_eyre::eyre;
+use googletest::prelude::*;
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use similar_asserts::assert_eq;
 use vt100::MouseProtocolMode;
@@ -42,12 +43,12 @@ const HELLO_COPIED: &[u8] = b"\x1b]52;c;aGVsbG8=";
 /// The logs pane's border shows the command, so the command never spells the output out:
 /// otherwise the output would seem to be on screen, and be found on the border, before the
 /// service printed it, as on a slow machine. The pause makes every run that slow machine.
-const CONFIG: &str = indoc::indoc! {"
+const CONFIG: &str = indoc::indoc! {r#"
     version: 1
     services:
       app:
-        command: [\"sh\", \"-c\", \"sleep 0.3; w=world; echo hello $$w; sleep 30\"]
-"};
+        command: ["sh", "-c", "sleep 0.3; w=world; echo hello $$w; sleep 30"]
+"#};
 
 /// A program running in a pseudo-terminal, with the screen it drew and everything it wrote.
 struct Terminal {
@@ -129,6 +130,8 @@ impl Terminal {
         let deadline = Instant::now() + WAIT;
         while !done(self.parser.screen(), &self.written) {
             if Instant::now() >= deadline {
+                // An error, unlike a panic, lets a caller read the output to its end.
+                // ast-grep-ignore: no-eyre-bail-assertion-in-test-files
                 eyre::bail!(self.failure(&format!("timed out waiting for {what}")));
             }
             match self.output.recv_timeout(Duration::from_millis(50)) {
@@ -140,6 +143,8 @@ impl Terminal {
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => {
                     if !done(self.parser.screen(), &self.written) {
+                        // An error, unlike a panic, lets a caller read the output to its end.
+                        // ast-grep-ignore: no-eyre-bail-assertion-in-test-files
                         eyre::bail!(
                             self.failure(&format!("the program closed the terminal before {what}"))
                         );
@@ -223,7 +228,7 @@ impl Terminal {
     fn wait_for_exit(&mut self) -> eyre::Result<()> {
         let deadline = Instant::now() + WAIT;
         while self.child.try_wait()?.is_none() {
-            eyre::ensure!(Instant::now() < deadline, "micromux did not exit");
+            assert_that!(Instant::now(), lt(deadline), "micromux did not exit");
             std::thread::sleep(Duration::from_millis(50));
         }
         // Read what the TUI wrote on its way out.
@@ -351,13 +356,13 @@ impl Project {
         std::fs::write(
             &tmux,
             indoc::formatdoc!(
-                "
+                r#"
                     #!/bin/sh
-                    case \"$*\" in *display-message*) ;; *) exit 1 ;; esac
+                    case "$*" in *display-message*) ;; *) exit 1 ;; esac
                     tty=/dev/$(ps -o tty= -p $PPID | tr -d ' ')
                     [ {own_pane} = true ] || tty=/dev/pts/999999
-                    printf '%s\\ton\\t{format}\\n' \"$tty\"
-                "
+                    printf '%s\ton\t{format}\n' "$tty"
+                "#
             ),
         )?;
         std::fs::set_permissions(&tmux, std::fs::Permissions::from_mode(0o755))?;
@@ -447,7 +452,7 @@ fn wait_out_the_quit_hint(tui: &mut Terminal) -> eyre::Result<()> {
     tui.wait_until("the quit hint to go", |screen, _| {
         !screen.contents().contains("press q to quit")
     })?;
-    eyre::ensure!(tui.child.try_wait()?.is_none(), "a Ctrl-C stopped micromux");
+    assert_that!(tui.child.try_wait()?, none(), "a Ctrl-C stopped micromux");
     Ok(())
 }
 
@@ -580,7 +585,7 @@ fn mouse_capture_is_released_by_the_toggle_a_suspend_and_quitting() -> eyre::Res
     let status = std::process::Command::new("kill")
         .args(["-CONT", &pid.to_string()])
         .status()?;
-    eyre::ensure!(status.success(), "kill -CONT failed");
+    assert_that!(status.success(), eq(true), "kill -CONT failed");
     tui.wait_until("the terminal to be taken over afresh", |_, written| {
         contains(written.get(before..).unwrap_or_default(), b"\x1b[2J")
     })?;

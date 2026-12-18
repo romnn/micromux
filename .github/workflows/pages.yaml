@@ -43,6 +43,7 @@ jobs:
       # the site builds from Go, Hugo and illumine alone, without Rust or a micromux binary.
       - uses: jdx/mise-action@v5
         with:
+          auto_update: true
           install: false
           cache: true
           env: false

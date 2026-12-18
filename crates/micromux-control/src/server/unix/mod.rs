@@ -380,20 +380,18 @@ fn try_lock_owner(lock_file: &std::fs::File) -> std::io::Result<bool> {
 /// Discovery never lists lock files, so they are invisible, and their number is bounded by the
 /// configs that ever ran.
 pub(crate) fn prune_dead_socket(socket_path: &Path) -> std::io::Result<bool> {
+    // Held until this returns, so the unlink below happens under the lock.
     let lock_file = open_endpoint_lock(socket_path)?;
     match fs2::FileExt::try_lock_shared(&lock_file) {
         Ok(()) => {}
         Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => return Ok(false),
         Err(err) => return Err(err),
     }
-    let removed = match std::fs::remove_file(socket_path) {
+    match std::fs::remove_file(socket_path) {
         Ok(()) => Ok(true),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(err) => Err(err),
-    };
-    // Unlinking happens under the lock, which is released only now.
-    drop(lock_file);
-    removed
+    }
 }
 
 /// Whether an owner holds the lock at `lock_path`, which a missing file never is.
@@ -453,6 +451,7 @@ pub(super) async fn serve(
     }
     // Dropping `guard` here unlinks the socket and removes the environment files while the lock
     // is still held.
+    // ast-grep-ignore: no-explicit-drop
     drop(guard);
     Ok(())
 }
@@ -1696,6 +1695,7 @@ mod tests {
     use std::assert_matches;
 
     use color_eyre::eyre;
+    use googletest::prelude::*;
     use micromux::{
         ChangeKind, HealthAttempt, HealthLine, LogLine, OutputStream, RestartPolicy, ServiceEvent,
         ServiceEventKind, ServiceSnapshot, SessionChange,
@@ -1783,7 +1783,7 @@ mod tests {
 
     #[test]
     fn health_bounding_accounts_for_json_escaping() {
-        let escaped = "\\\"".repeat(1_300);
+        let escaped = r#"\""#.repeat(1_300);
         let mut attempt = Some(HealthAttempt {
             run_generation: 1,
             attempt: 7,
@@ -1814,7 +1814,7 @@ mod tests {
 
     #[test]
     fn event_bounding_keeps_the_requested_end_and_accounts_for_encoding() {
-        let escaped = "\\\"".repeat(1_300);
+        let escaped = r#"\""#.repeat(1_300);
         let events = (1..=200)
             .map(|seq| ServiceEvent {
                 seq,
@@ -1891,7 +1891,7 @@ mod tests {
 
     #[test]
     fn oversized_unpageable_response_becomes_a_readable_limit_error() {
-        let response = Response::Services(vec![snapshot(&"\\\"".repeat(RESPONSE_MAX_BYTES))]);
+        let response = Response::Services(vec![snapshot(&r#"\""#.repeat(RESPONSE_MAX_BYTES))]);
 
         let bounded = response_within_frame(&response);
 
@@ -2015,7 +2015,13 @@ mod tests {
             let claiming = scope.spawn(|| claim_project_at(&lock));
             // A claim that did not wait for the hold would be done long before this.
             std::thread::sleep(std::time::Duration::from_millis(200));
-            eyre::ensure!(!claiming.is_finished(), "a claim overtook the hold");
+            assert_that!(
+                claiming.is_finished(),
+                eq(false),
+                "a claim overtook the hold"
+            );
+            // Releasing the hold lets the claim through.
+            // ast-grep-ignore: no-explicit-drop
             drop(hold);
             Ok(claiming
                 .join()
@@ -2023,6 +2029,8 @@ mod tests {
         })?;
 
         assert!(hold_unclaimed_project_at(&lock)?.is_none());
+        // The released claim leaves the config unclaimed.
+        // ast-grep-ignore: no-explicit-drop
         drop(claim);
         assert!(hold_unclaimed_project_at(&lock)?.is_some());
         Ok(())
@@ -2048,6 +2056,8 @@ mod tests {
             "{held:?}"
         );
         let first_guard = bind_project(&first, &claim)?.ok_or_else(|| eyre::eyre!("lock busy"))?;
+        // The bound endpoint keeps the config claimed after the claim goes.
+        // ast-grep-ignore: no-explicit-drop
         drop(claim);
         let ControlEndpoint::Unix(first_path) = &first else {
             eyre::bail!("test endpoint was not Unix");
@@ -2062,6 +2072,8 @@ mod tests {
             claim_project_at(&project_lock),
             Err(crate::ClaimError::Held { .. })
         ));
+        // Releasing the first endpoint lets the second one bind.
+        // ast-grep-ignore: no-explicit-drop
         drop(first_guard);
         assert!(bind_project(&second, &claim_project_at(&project_lock)?)?.is_some());
         Ok(())
@@ -2100,16 +2112,19 @@ mod tests {
             move || -> eyre::Result<()> {
                 let endpoint = ControlEndpoint::Unix(socket_path.clone());
                 for attempt in 0..BINDS {
-                    let guard = super::bind(&endpoint)?
+                    let _guard = super::bind(&endpoint)?
                         .ok_or_else(|| eyre::eyre!("bind {attempt} read the pruner as an owner"))?;
                     // Stay bound long enough for the pruner to try the socket many times.
+                    // This closure runs on a blocking thread, outside the runtime.
+                    // ast-grep-ignore: no-thread-sleep-in-async
                     std::thread::sleep(std::time::Duration::from_micros(200));
                     let bound = std::fs::symlink_metadata(&socket_path)
                         .is_ok_and(|metadata| metadata.file_type().is_socket());
-                    if !bound {
-                        eyre::bail!("bind {attempt} lost its socket to the pruner");
-                    }
-                    drop(guard);
+                    assert_that!(
+                        bound,
+                        eq(true),
+                        "bind {attempt} lost its socket to the pruner"
+                    );
                 }
                 Ok(())
             }
@@ -2147,12 +2162,12 @@ mod tests {
     fn unscheduled_session(directory: &std::path::Path) -> eyre::Result<UnscheduledSession> {
         use std::sync::Arc;
 
-        let yaml = indoc::indoc! {"
+        let yaml = indoc::indoc! {r#"
             version: 1
             services:
               svc:
-                command: [\"true\"]
-        "};
+                command: ["true"]
+        "#};
         let config_path = directory.join("micromux.yaml");
         std::fs::write(&config_path, yaml)?;
         let config_path = CanonicalConfigPath::new(config_path)?;
@@ -2262,6 +2277,7 @@ mod tests {
         );
 
         // Once the scheduler is gone, nothing can deliver a resize.
+        // ast-grep-ignore: no-explicit-drop
         drop(runner);
         assert_matches!(
             dispatch(
@@ -2301,6 +2317,7 @@ mod tests {
         assert!(starting.exists());
 
         // Once the owner is gone, the same socket is proven dead.
+        // ast-grep-ignore: no-explicit-drop
         drop(owner);
         assert!(prune_dead_socket(&starting)?);
         assert!(!starting.exists());

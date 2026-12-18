@@ -524,8 +524,7 @@ mod tests {
 
     #[test]
     fn disk_shutdown_observes_worker_exit() {
-        let (mut worker, writer) = DiskLogWorker::spawn();
-        drop(writer);
+        let (mut worker, _) = DiskLogWorker::spawn();
 
         assert!(worker.shutdown_with_timeout(Duration::from_secs(1)));
     }
@@ -538,6 +537,8 @@ mod tests {
             .expect("the exact queue limit should fit");
 
         assert!(budget.try_reserve(1).is_none());
+        // Releasing the permit frees its bytes.
+        // ast-grep-ignore: no-explicit-drop
         drop(permit);
         assert!(budget.try_reserve(1).is_some());
     }
@@ -636,8 +637,8 @@ mod tests {
         }
         let contents = fs::read_to_string(path)?;
 
-        assert!(!contents.contains("\"seq\":1"));
-        assert!(contents.contains("\"seq\":2"));
+        assert!(!contents.contains(r#""seq":1"#));
+        assert!(contents.contains(r#""seq":2"#));
         let metadata = metadata.lock();
         assert_eq!(metadata.segment_epoch, 1);
         assert_eq!(metadata.line_count, 1);

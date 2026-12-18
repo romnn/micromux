@@ -678,7 +678,7 @@ async fn the_prompt_takes_altgr_characters_but_not_ctrl_chords() -> eyre::Result
             state: KeyEventState::NONE,
         });
     }
-    assert_eq!(app.search.prompt.as_deref(), Some("@{\\~"));
+    assert_eq!(app.search.prompt.as_deref(), Some(r"@{\~"));
     Ok(())
 }
 

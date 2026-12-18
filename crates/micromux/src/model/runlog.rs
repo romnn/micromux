@@ -497,12 +497,13 @@ mod tests {
             line: "second".to_string(),
             ..first.clone()
         };
-        let mut file = File::create(&path)?;
-        serde_json::to_writer(&mut file, &first)?;
-        file.write_all(b"\n")?;
-        file.flush()?;
-        let initial_len = file.metadata()?.len();
-        drop(file);
+        let initial_len = {
+            let mut file = File::create(&path)?;
+            serde_json::to_writer(&mut file, &first)?;
+            file.write_all(b"\n")?;
+            file.flush()?;
+            file.metadata()?.len()
+        };
 
         let mut second_encoded = serde_json::to_vec(&second)?;
         second_encoded.push(b'\n');
@@ -579,6 +580,8 @@ mod tests {
 
         let mode = fs::metadata(&path)?.permissions().mode() & !0o170_000;
         assert_eq!(mode, 0o700);
+        // The spool's lock goes before its directory.
+        // ast-grep-ignore: no-explicit-drop
         drop(lock);
         fs::remove_dir_all(path)?;
         Ok(())
@@ -631,11 +634,12 @@ mod tests {
             op: DiskLogOp::Append,
             line: "first".to_string(),
         };
-        let mut file = File::create(&path)?;
-        serde_json::to_writer(&mut file, &first)?;
-        file.write_all(b"\n")?;
-        metadata.lock().readable_len = file.metadata()?.len();
-        drop(file);
+        {
+            let mut file = File::create(&path)?;
+            serde_json::to_writer(&mut file, &first)?;
+            file.write_all(b"\n")?;
+            metadata.lock().readable_len = file.metadata()?.len();
+        }
 
         let mut index = RunLogReadIndex::default();
         let initial = read_run_log_file(&path, None, None, None, &mut index, &metadata)?
@@ -648,11 +652,12 @@ mod tests {
             line: "x".repeat(usize::try_from(old_scanned_to)?.saturating_add(32)),
             ..first
         };
-        let mut file = File::create(&path)?;
-        serde_json::to_writer(&mut file, &second)?;
-        file.write_all(b"\n")?;
-        let rotated_len = file.metadata()?.len();
-        drop(file);
+        let rotated_len = {
+            let mut file = File::create(&path)?;
+            serde_json::to_writer(&mut file, &second)?;
+            file.write_all(b"\n")?;
+            file.metadata()?.len()
+        };
         {
             let mut metadata = metadata.lock();
             metadata.segment_epoch = 2;

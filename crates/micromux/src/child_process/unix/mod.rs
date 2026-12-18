@@ -175,6 +175,7 @@ mod tests {
     use std::os::fd::AsRawFd as _;
 
     use color_eyre::eyre;
+    use googletest::prelude::*;
     use similar_asserts::assert_eq;
 
     /// A child started from [`super::command`] gets its piped stdout, but not an fd the
@@ -192,7 +193,7 @@ mod tests {
             ])
             .output()?;
 
-        eyre::ensure!(output.status.success(), "{output:?}");
+        assert_that!(output.status.success(), eq(true), "{output:?}");
         assert_eq!(String::from_utf8(output.stdout)?, "clean\n");
         Ok(())
     }
@@ -248,7 +249,7 @@ mod tests {
             });
         }
         let output = command.output()?;
-        eyre::ensure!(output.status.success(), "{output:?}");
+        assert_that!(output.status.success(), eq(true), "{output:?}");
         Ok(String::from_utf8(output.stdout)?.trim().to_string())
     }
 }

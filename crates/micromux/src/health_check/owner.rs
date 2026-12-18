@@ -63,6 +63,8 @@ impl DirectProbe {
     /// Asks the owner to kill the probe, and waits until it reaped it.
     pub(super) async fn stop(self) {
         let Self { stop, ended } = self;
+        // Closing the stop channel asks the owner to kill the probe.
+        // ast-grep-ignore: no-explicit-drop
         drop(stop);
         if ended.await.is_err() {
             tracing::debug!("the probe's owner ended without its end");
@@ -81,6 +83,7 @@ fn own(
 ) {
     let child = OwnedChild::spawn(&mut command);
     // The launch's copies of the output pipes go, so the output ends with what holds the pipes.
+    // ast-grep-ignore: no-explicit-drop
     drop(command);
     let mut child = match child {
         Ok(child) => child,

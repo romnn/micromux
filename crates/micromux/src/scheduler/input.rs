@@ -69,33 +69,34 @@ impl InputBudget {
         service_id: Arc<str>,
         bytes: usize,
     ) -> Result<InputPermit, InputBudgetExhausted> {
-        let mut state = self.state.lock();
-        let next_global = state
-            .used
-            .checked_add(bytes)
-            .ok_or(InputBudgetExhausted::Global)?;
-        if next_global > self.max_bytes {
-            return Err(InputBudgetExhausted::Global);
-        }
-        let service_used = state
-            .per_service
-            .get(service_id.as_ref())
-            .copied()
-            .unwrap_or(0);
-        let next_service = service_used
-            .checked_add(bytes)
-            .ok_or(InputBudgetExhausted::Service)?;
-        if next_service > self.per_service_max_bytes {
-            return Err(InputBudgetExhausted::Service);
-        }
-
-        state.used = next_global;
-        if bytes > 0 {
-            state
+        {
+            let mut state = self.state.lock();
+            let next_global = state
+                .used
+                .checked_add(bytes)
+                .ok_or(InputBudgetExhausted::Global)?;
+            if next_global > self.max_bytes {
+                return Err(InputBudgetExhausted::Global);
+            }
+            let service_used = state
                 .per_service
-                .insert(Arc::clone(&service_id), next_service);
+                .get(service_id.as_ref())
+                .copied()
+                .unwrap_or(0);
+            let next_service = service_used
+                .checked_add(bytes)
+                .ok_or(InputBudgetExhausted::Service)?;
+            if next_service > self.per_service_max_bytes {
+                return Err(InputBudgetExhausted::Service);
+            }
+
+            state.used = next_global;
+            if bytes > 0 {
+                state
+                    .per_service
+                    .insert(Arc::clone(&service_id), next_service);
+            }
         }
-        drop(state);
         Ok(InputPermit {
             budget: Arc::clone(self),
             service_id,
@@ -625,6 +626,8 @@ mod tests {
             control.prepare_input("svc".to_string(), vec![b'e']),
             Err(PtyInputPrepareError::BudgetExhausted { .. })
         );
+        // Releasing the first input frees its budget.
+        // ast-grep-ignore: no-explicit-drop
         drop(first);
         control.prepare_input("svc".to_string(), b"abcd".to_vec())?;
         Ok(())
@@ -758,6 +761,7 @@ mod tests {
         assert_eq!(*forwarding.size.borrow_and_update(), None);
 
         // Without a receiver the resize has nowhere to go.
+        // ast-grep-ignore: no-explicit-drop
         drop(forwarding);
         assert!(!control.try_resize(100, 30));
         Ok(())

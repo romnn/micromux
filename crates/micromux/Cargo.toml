@@ -80,6 +80,7 @@ tempfile.workspace = true
 chrono = { workspace = true, features = ["clock"] }
 
 [dev-dependencies]
+googletest.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 color-eyre.workspace = true
 dotenvy = "0.15"

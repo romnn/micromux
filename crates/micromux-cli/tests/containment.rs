@@ -6,6 +6,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use color_eyre::eyre;
+use googletest::prelude::*;
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
 use similar_asserts::assert_eq;
@@ -58,11 +59,11 @@ fn read_pid(path: &Path, deadline: Instant) -> eyre::Result<i32> {
         {
             return Ok(pid);
         }
-        eyre::ensure!(
-            Instant::now() < deadline,
-            "{} was never written",
-            path.display()
-        );
+        if Instant::now() >= deadline {
+            // An error, unlike a panic, lets callers stop the session before they fail.
+            // ast-grep-ignore: no-eyre-bail-assertion-in-test-files
+            eyre::bail!("{} was never written", path.display());
+        }
         std::thread::sleep(Duration::from_millis(50));
     }
 }
@@ -122,12 +123,12 @@ fn sigkilled_supervisor_takes_service_trees_with_it() -> eyre::Result<()> {
     )?;
     std::fs::write(
         directory.path().join("micromux.yaml"),
-        indoc::indoc! {"
+        indoc::indoc! {r#"
             version: 1
             services:
               tree:
-                command: [\"sh\", \"./tree.sh\"]
-        "},
+                command: ["sh", "./tree.sh"]
+        "#},
     )?;
     let mut names = vec!["detached.pid", "grouped.pid", "leader.pid"];
     if cfg!(target_os = "linux") {
@@ -151,10 +152,7 @@ fn sigkilled_supervisor_takes_service_trees_with_it() -> eyre::Result<()> {
     for pid in &survivors {
         let _ = kill(Pid::from_raw(*pid), Signal::SIGKILL);
     }
-    eyre::ensure!(
-        survivors.is_empty(),
-        "survived the supervisor: {survivors:?}"
-    );
+    assert_that!(survivors, is_empty(), "survived the supervisor");
     Ok(())
 }
 
@@ -168,12 +166,12 @@ fn services_restart_after_the_binary_is_removed() -> eyre::Result<()> {
     std::fs::copy(MICROMUX, &binary)?;
     std::fs::write(
         directory.path().join("micromux.yaml"),
-        indoc::indoc! {"
+        indoc::indoc! {r#"
             version: 1
             services:
               svc:
-                command: [\"sh\", \"-c\", \"echo $$ > svc.pid; exec sleep 300\"]
-        "},
+                command: ["sh", "-c", "echo $$ > svc.pid; exec sleep 300"]
+        "#},
     )?;
     let mut supervisor = serve(&binary, directory.path())?;
     let first = read_pids(directory.path(), &["svc.pid"], &mut supervisor)?;
@@ -243,7 +241,7 @@ fn shim_reports_the_command_status() -> eyre::Result<()> {
     assert_eq!(run(&["definitely-not-a-program-micromux"])?, Some(127));
     // The command does not inherit the variables that carried it.
     assert_eq!(
-        run(&["sh", "-c", "[ -z \"$MICROMUX_SHIM_ARG_0\" ] || exit 9"])?,
+        run(&["sh", "-c", r#"[ -z "$MICROMUX_SHIM_ARG_0" ] || exit 9"#])?,
         Some(0)
     );
     Ok(())
@@ -266,6 +264,8 @@ fn a_running_shim_holds_no_fd_the_supervisor_leaked() -> eyre::Result<()> {
             .process_group(0)
             .spawn()?,
     );
+    // Only the shim holds the writer from here on.
+    // ast-grep-ignore: no-explicit-drop
     drop(writer);
 
     // The reader sees the end of the pipe once no process holds the writer, which a shim that
@@ -278,8 +278,9 @@ fn a_running_shim_holds_no_fd_the_supervisor_leaked() -> eyre::Result<()> {
     let rest = ended_rx.recv_timeout(Duration::from_secs(10))??;
 
     assert_eq!(rest, Vec::<u8>::new());
-    eyre::ensure!(
-        shim.0.try_wait()?.is_none(),
+    assert_that!(
+        shim.0.try_wait()?,
+        none(),
         "the shim exited before the pipe ended"
     );
     Ok(())
@@ -300,7 +301,11 @@ fn wait_for_failed_exit(directory: &Path, service: &str) -> eyre::Result<String>
         if output.status.code() == Some(3) {
             return Ok(stderr);
         }
-        eyre::ensure!(Instant::now() < deadline, "{:?}: {stderr}", output.status);
+        if Instant::now() >= deadline {
+            // An error, unlike a panic, lets callers stop the session before they fail.
+            // ast-grep-ignore: no-eyre-bail-assertion-in-test-files
+            eyre::bail!("{:?}: {stderr}", output.status);
+        }
         std::thread::sleep(Duration::from_millis(100));
     }
 }
@@ -364,10 +369,11 @@ fn finished_probe(directory: &Path, service: &str) -> eyre::Result<Vec<String>> 
                 .map(|line| line.trim().to_string())
                 .collect());
         }
-        eyre::ensure!(
-            Instant::now() < deadline,
-            "{service} has no finished probe: {stdout}"
-        );
+        if Instant::now() >= deadline {
+            // An error, unlike a panic, lets callers stop the session before they fail.
+            // ast-grep-ignore: no-eyre-bail-assertion-in-test-files
+            eyre::bail!("{service} has no finished probe: {stdout}");
+        }
         std::thread::sleep(Duration::from_millis(100));
     }
 }
@@ -512,10 +518,7 @@ fn stop_then_kill_the_supervisor(signal: &str) -> eyre::Result<()> {
     assert!(disabled.success());
     service?;
     worker?;
-    eyre::ensure!(
-        survivors.is_empty(),
-        "survived the supervisor: {survivors:?}"
-    );
+    assert_that!(survivors, is_empty(), "survived the supervisor");
     let once = format!("{signal}\n");
     assert_eq!(std::fs::read_to_string(&signals)?, once);
     assert_eq!(std::fs::read_to_string(&worker_signals)?, once);
@@ -583,10 +586,7 @@ fn a_shim_without_the_channel_takes_the_supervisors_signal_as_the_stop() -> eyre
     let survivors = survivors_after(&pids, Duration::from_secs(30));
 
     assert!(supervised.success());
-    eyre::ensure!(
-        survivors.is_empty(),
-        "survived the shim's cleanup: {survivors:?}"
-    );
+    assert_that!(survivors, is_empty(), "survived the shim's cleanup");
     assert_eq!(
         std::fs::read_to_string(directory.path().join("interrupts"))?,
         "int\n"
@@ -654,7 +654,11 @@ fn exit_status(
         if let Some(status) = child.try_wait()? {
             return Ok(status);
         }
-        eyre::ensure!(Instant::now() < deadline, "still running after {timeout:?}");
+        if Instant::now() >= deadline {
+            // An error, unlike a panic, lets callers stop the session before they fail.
+            // ast-grep-ignore: no-eyre-bail-assertion-in-test-files
+            eyre::bail!("still running after {timeout:?}");
+        }
         std::thread::sleep(Duration::from_millis(20));
     }
 }
@@ -673,7 +677,7 @@ fn shim_reports_real_time_signal_deaths() -> eyre::Result<()> {
         }
         if Instant::now() >= deadline {
             let _ = shim.kill();
-            eyre::bail!("the shim kept running after its command died");
+            panic!("the shim kept running after its command died");
         }
         std::thread::sleep(Duration::from_millis(20));
     };
@@ -720,14 +724,14 @@ fn sigkilled_supervisor_hangs_up_hup_services_once() -> eyre::Result<()> {
     )?;
     std::fs::write(
         directory.path().join("micromux.yaml"),
-        indoc::indoc! {"
+        indoc::indoc! {r#"
             version: 1
             services:
               svc:
-                command: [\"sh\", \"./hup.sh\"]
+                command: ["sh", "./hup.sh"]
                 stop_signal: SIGHUP
                 stop_grace_period: 60s
-        "},
+        "#},
     )?;
     let mut supervisor = serve(Path::new(MICROMUX), directory.path())?;
     let pids = read_pids(directory.path(), &["svc.pid"], &mut supervisor)?;
@@ -736,10 +740,7 @@ fn sigkilled_supervisor_hangs_up_hup_services_once() -> eyre::Result<()> {
 
     // Well within the grace period, so the service ended on the signal, not the SIGKILL.
     let survivors = survivors_after(&pids, Duration::from_secs(20));
-    eyre::ensure!(
-        survivors.is_empty(),
-        "survived the supervisor: {survivors:?}"
-    );
+    assert_that!(survivors, is_empty(), "survived the supervisor");
     assert_eq!(
         std::fs::read_to_string(directory.path().join("hangups"))?,
         "hup\n"
@@ -836,10 +837,7 @@ fn shim_spares_a_process_group_it_does_not_lead() -> eyre::Result<()> {
 
     assert!(started?.success());
     pids?;
-    eyre::ensure!(
-        survivors.is_empty(),
-        "survived the shim's cleanup: {survivors:?}"
-    );
+    assert_that!(survivors, is_empty(), "survived the shim's cleanup");
     assert!(canary_alive, "the shim signaled a group it does not lead");
     Ok(())
 }
@@ -900,12 +898,11 @@ fn read_lines(path: &Path, lines: usize, timeout: Duration) -> eyre::Result<Stri
         if text.lines().count() >= lines {
             return Ok(text);
         }
-        eyre::ensure!(
-            Instant::now() < deadline,
-            "{} has {:?} instead of {lines} lines",
-            path.display(),
-            text
-        );
+        if Instant::now() >= deadline {
+            // An error, unlike a panic, lets callers stop the session before they fail.
+            // ast-grep-ignore: no-eyre-bail-assertion-in-test-files
+            eyre::bail!("{} has {:?} instead of {lines} lines", path.display(), text);
+        }
         std::thread::sleep(Duration::from_millis(50));
     }
 }
@@ -940,10 +937,7 @@ fn sigkilled_supervisor_runs_the_cleanup_exactly_once() -> eyre::Result<()> {
     supervisor.wait()?;
 
     let survivors = survivors_after(&pids, Duration::from_secs(20));
-    eyre::ensure!(
-        survivors.is_empty(),
-        "survived the supervisor: {survivors:?}"
-    );
+    assert_that!(survivors, is_empty(), "survived the supervisor");
     // The cleanup ran in `work` with the service's variable, and only once even after settling.
     read_lines(&work.join("cleanups"), 1, Duration::from_secs(20))?;
     std::thread::sleep(Duration::from_secs(2));
@@ -1028,10 +1022,7 @@ fn shims_hold_the_cleanup_lock_through_the_whole_teardown() -> eyre::Result<()> 
         !cleaned_early,
         "the cleanup ran before the service was gone"
     );
-    eyre::ensure!(
-        survivors.is_empty(),
-        "survived the supervisor: {survivors:?}"
-    );
+    assert_that!(survivors, is_empty(), "survived the supervisor");
     Ok(())
 }
 
@@ -1191,7 +1182,7 @@ fn a_cancelled_probes_detached_worker_is_gone_before_the_cleanup() -> eyre::Resu
     );
     // The cleanup found the probe's worker gone, and nothing outlived the session.
     assert_eq!(probe_worker?, "gone\n");
-    eyre::ensure!(survivors.is_empty(), "survived the stop: {survivors:?}");
+    assert_that!(survivors, is_empty(), "survived the stop");
     Ok(())
 }
 
@@ -1231,6 +1222,8 @@ fn a_lost_owner_leaves_the_teardown_and_the_cleanup_to_the_shim() -> eyre::Resul
             .process_group(0)
             .spawn()?,
     );
+    // Only the shim holds its end of the channel from here on.
+    // ast-grep-ignore: no-explicit-drop
     drop(shim_end);
     let mut report = [0; 5];
     (&supervisor).read_exact(&mut report)?;
@@ -1241,6 +1234,7 @@ fn a_lost_owner_leaves_the_teardown_and_the_cleanup_to_the_shim() -> eyre::Resul
         .collect::<eyre::Result<Vec<_>>>()?;
 
     // The owner is lost, and its end of the channel with it, while the supervisor lives on.
+    // ast-grep-ignore: no-explicit-drop
     drop(supervisor);
     let exited = exit_status(&mut shim.0, Duration::from_secs(30));
     let survivors = survivors_after(&pids, Duration::from_secs(10));
@@ -1254,10 +1248,7 @@ fn a_lost_owner_leaves_the_teardown_and_the_cleanup_to_the_shim() -> eyre::Resul
 
     assert_eq!(report, [1, 0, 0, 0, 0], "the shim did not report a start");
     exited?;
-    eyre::ensure!(
-        survivors.is_empty(),
-        "survived the lost owner: {survivors:?}"
-    );
+    assert_that!(survivors, is_empty(), "survived the lost owner");
     cleaned?;
     assert_eq!(
         std::fs::read_to_string(directory.path().join("cleanups"))?,
@@ -1332,7 +1323,11 @@ fn cleanup_outlives_a_supervisor_killed_during_it() -> eyre::Result<()> {
     let lock = std::fs::File::open(state.lock("svc"))?;
     let deadline = Instant::now() + Duration::from_secs(10);
     while lock.try_lock().is_err() {
-        eyre::ensure!(Instant::now() < deadline, "the cleanup's shim never exited");
+        assert_that!(
+            Instant::now(),
+            lt(deadline),
+            "the cleanup's shim never exited"
+        );
         std::thread::sleep(Duration::from_millis(50));
     }
     Ok(())
@@ -1379,7 +1374,7 @@ fn cleanup_only_shim_kills_a_cleanup_past_its_timeout() -> eyre::Result<()> {
         if Instant::now() >= deadline {
             let _ = kill(Pid::from_raw(-i32::try_from(shim.id())?), Signal::SIGKILL);
             let _ = shim.wait();
-            eyre::bail!("the cleanup-only shim outlived its cleanup's timeout");
+            panic!("the cleanup-only shim outlived its cleanup's timeout");
         }
         std::thread::sleep(Duration::from_millis(20));
     };
@@ -1407,12 +1402,12 @@ fn sessions_wait_for_a_previous_sessions_cleanup() -> eyre::Result<()> {
     let directory = tempfile::tempdir()?;
     std::fs::write(
         directory.path().join("micromux.yaml"),
-        indoc::indoc! {"
+        indoc::indoc! {r#"
             version: 1
             services:
               svc:
-                command: [\"sh\", \"-c\", \"echo $$ > svc.pid; exec sleep 300\"]
-        "},
+                command: ["sh", "-c", "echo $$ > svc.pid; exec sleep 300"]
+        "#},
     )?;
     let state = CleanupState::of(directory.path())?;
     let lock_path = state.lock("removed");
@@ -1431,6 +1426,8 @@ fn sessions_wait_for_a_previous_sessions_cleanup() -> eyre::Result<()> {
     let mut supervisor = serve(Path::new(MICROMUX), directory.path())?;
     std::thread::sleep(Duration::from_secs(2));
     let started_early = directory.path().join("svc.pid").exists();
+    // The lock goes once the start was seen to wait for it.
+    // ast-grep-ignore: no-explicit-drop
     drop(lock);
     let pids = read_pids(directory.path(), &["svc.pid"], &mut supervisor);
     supervisor.kill()?;
@@ -1497,8 +1494,15 @@ fn handover_after_a_kill(root: &Path, config: &str, kill_after: &Path) -> eyre::
         std::thread::sleep(Duration::from_millis(100));
     };
     let text = String::from_utf8_lossy(&queued.stdout);
-    eyre::ensure!(
-        queued.status.success() && text.contains("waiting at position 1"),
+    assert_that!(
+        queued.status.success(),
+        eq(true),
+        "{text}{}",
+        String::from_utf8_lossy(&queued.stderr)
+    );
+    assert_that!(
+        text,
+        contains_substring("waiting at position 1"),
         "{text}{}",
         String::from_utf8_lossy(&queued.stderr)
     );
@@ -1519,14 +1523,24 @@ fn handover_after_a_kill(root: &Path, config: &str, kill_after: &Path) -> eyre::
     let granted = ctl(&["wait", "--reservation", "desk", "--timeout", "10s"])?;
 
     let _ = ctl(&["stop"]);
+    // The second session goes before the checks.
+    // ast-grep-ignore: no-explicit-drop
     drop(second);
-    eyre::ensure!(
+    assert_that!(
         started.exists(),
+        eq(true),
         "the queued session's service never started"
     );
     let text = String::from_utf8_lossy(&granted.stdout);
-    eyre::ensure!(
-        granted.status.success() && text.contains("desk: granted"),
+    assert_that!(
+        granted.status.success(),
+        eq(true),
+        "{text}{}",
+        String::from_utf8_lossy(&granted.stderr)
+    );
+    assert_that!(
+        text,
+        contains_substring("desk: granted"),
         "{text}{}",
         String::from_utf8_lossy(&granted.stderr)
     );
@@ -1577,12 +1591,12 @@ fn a_killed_holder_hands_its_resource_on_only_after_its_cleanup() -> eyre::Resul
     // The service notes as it starts whether the holder's cleanup had ended by then, and exits
     // on its own after a second; its cleanup takes three seconds.
     let config = indoc::formatdoc!(
-        "
+        r#"
             version: 1
             services:
               app:
                 resource: desk
-                restart: \"no\"
+                restart: "no"
                 command:
                   - sh
                   - -c
@@ -1592,7 +1606,7 @@ fn a_killed_holder_hands_its_resource_on_only_after_its_cleanup() -> eyre::Resul
                     - sh
                     - -c
                     - echo > {cleaning}; sleep 3; echo > {cleaned}
-        ",
+        "#,
         cleaning = cleaning.display(),
         cleaned = cleaned.display()
     );
@@ -1742,6 +1756,8 @@ fn channel_shim(
         ),
         supervisor,
     };
+    // Only the shim holds its end of the channel from here on.
+    // ast-grep-ignore: no-explicit-drop
     drop(shim_end);
     Ok(channel)
 }
@@ -1756,13 +1772,13 @@ fn owning_shim(
 ) -> eyre::Result<Channel> {
     let channel = channel_shim(directory, command, cleanup, args, true)?;
     let started = channel.report()?;
-    eyre::ensure!(
-        started
-            == Report {
-                tag: tag::STARTED_OWNING_CLEANUP,
-                value: 0,
-            },
-        "the shim does not own the cleanup: {started:?}"
+    assert_that!(
+        started,
+        eq(Report {
+            tag: tag::STARTED_OWNING_CLEANUP,
+            value: 0,
+        }),
+        "the shim does not own the cleanup"
     );
     Ok(channel)
 }
@@ -1927,6 +1943,8 @@ fn an_owning_shim_starts_nothing_without_the_cleanup_lock() -> eyre::Result<()> 
     let report_while_held = waiting.report();
     waiting.close()?;
     let waiting_status = exit_status(&mut waiting.shim.0, Duration::from_secs(30))?;
+    // The holder releases the lock once the waiting shim reported.
+    // ast-grep-ignore: no-explicit-drop
     drop(holder);
 
     // The failure carries the errno of the lock's directory, which cannot be created.

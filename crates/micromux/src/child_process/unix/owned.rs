@@ -221,6 +221,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use color_eyre::eyre;
+    use googletest::prelude::*;
     use similar_asserts::assert_eq;
 
     use super::{FinishCalls, OwnedChild};
@@ -384,7 +385,11 @@ mod tests {
         let pid = pid_of(&child)?;
         let deadline = Instant::now() + Duration::from_secs(10);
         while !directory.path().join("moved").exists() {
-            eyre::ensure!(Instant::now() < deadline, "the child never left its group");
+            assert_that!(
+                Instant::now(),
+                lt(deadline),
+                "the child never left its group"
+            );
             std::thread::sleep(Duration::from_millis(10));
         }
 
@@ -414,7 +419,7 @@ mod tests {
         let mut child = OwnedChild::spawn(&mut command)?;
         let deadline = Instant::now() + Duration::from_secs(10);
         while !child.has_exited()? {
-            eyre::ensure!(Instant::now() < deadline, "the child never exited");
+            assert_that!(Instant::now(), lt(deadline), "the child never exited");
             std::thread::sleep(Duration::from_millis(10));
         }
         let worker = std::fs::read_to_string(directory.path().join("worker.pid"))?

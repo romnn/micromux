@@ -2,6 +2,7 @@ use std::assert_matches;
 use std::fs;
 
 use color_eyre::eyre::{self, OptionExt as _};
+use googletest::prelude::*;
 use nix::{sys::signal::Signal, unistd::Pid};
 use similar_asserts::assert_eq;
 
@@ -110,7 +111,7 @@ fn force_kill_reaps_descendants_that_left_the_process_group() -> eyre::Result<()
     if escapees.is_empty() {
         let _ = child.kill();
         let _ = child.wait();
-        eyre::bail!("expected the escaped sleep to appear under the shell");
+        panic!("expected the escaped sleep to appear under the shell");
     }
 
     // The premise of the test is that `killpg` alone cannot reach these; if the
@@ -154,12 +155,14 @@ fn force_kill_reaps_descendants_that_left_the_process_group() -> eyre::Result<()
             let _ = crate::process_tree::send_signal(descendant.stamp, Signal::SIGKILL);
         }
     }
-    eyre::ensure!(
-        leader_group > 0,
+    assert_that!(
+        leader_group,
+        gt(0),
         "no descendant left the leader's group; killpg alone would have reaped these"
     );
-    eyre::ensure!(
+    assert_that!(
         all_gone,
+        eq(true),
         "escaped descendants survived the forced kill: {escapees:?}"
     );
     Ok(())
@@ -219,9 +222,14 @@ fn request_delivers_configured_stop_signal() -> eyre::Result<()> {
     let _ = child.wait();
     let _ = fs::remove_dir_all(&fixture_dir);
 
-    eyre::ensure!(trap_installed, "fixture never installed its INT trap");
-    eyre::ensure!(
+    assert_that!(
+        trap_installed,
+        eq(true),
+        "fixture never installed its INT trap"
+    );
+    assert_that!(
         marker_written,
+        eq(true),
         "INT trap did not run; the configured stop signal was not delivered"
     );
     Ok(())
@@ -302,12 +310,14 @@ fn descendants_are_reaped_when_the_leader_exits_first() -> eyre::Result<()> {
     }
     let _ = fs::remove_dir_all(&fixture_dir);
 
-    eyre::ensure!(
-        !escapees.is_empty(),
+    assert_that!(
+        escapees,
+        not(is_empty()),
         "expected the TERM-ignoring child to be retained from the graceful pass"
     );
-    eyre::ensure!(
+    assert_that!(
         all_gone,
+        eq(true),
         "descendant that ignored SIGTERM survived after the leader exited"
     );
     Ok(())
@@ -377,12 +387,14 @@ fn an_owner_whose_task_is_gone_sweeps_and_reaps_its_child() -> eyre::Result<()> 
         .join()
         .map_err(|_| eyre::eyre!("the owner's thread panicked"))?;
 
-    eyre::ensure!(
+    assert_that!(
         escapee_gone,
+        eq(true),
         "escapee {escapee_pid} survived the sweep of a run whose task is gone"
     );
-    eyre::ensure!(
+    assert_that!(
         child_reaped,
+        eq(true),
         "the child {root} of a run whose task is gone was not reaped"
     );
     Ok(())
@@ -521,16 +533,19 @@ fn kill_verification_reaps_surviving_descendants() -> eyre::Result<()> {
 
     let status =
         status.ok_or_else(|| eyre::eyre!("the reaper did not kill the surviving descendant"))?;
-    eyre::ensure!(
-        status.signal() == Some(nix::libc::SIGKILL),
+    assert_that!(
+        status.signal(),
+        eq(Some(nix::libc::SIGKILL)),
         "the reaper must escalate to SIGKILL, got {status:?}"
     );
-    eyre::ensure!(
+    assert_that!(
         worker_swept,
+        eq(true),
         "the expansion must sweep the worker the retained stamps did not name"
     );
-    eyre::ensure!(
+    assert_that!(
         worker_gone,
+        eq(true),
         "the swept worker survived the forced termination"
     );
     Ok(())
@@ -626,7 +641,7 @@ fn paste_occupies_one_atomic_writer_queue_entry() -> eyre::Result<()> {
 #[test]
 fn input_byte_budget_is_shared_across_service_queues() -> eyre::Result<()> {
     let input_budget = InputBudget::shared_with_limit(2 * MAX_PTY_PASTE_BYTES);
-    let (first_queue, first_queued) = std_mpsc::sync_channel(2);
+    let (first_queue, _first_queued) = std_mpsc::sync_channel(2);
     let first = PtyHandles {
         write_queue: Arc::new(Mutex::new(Some(first_queue))),
     };
@@ -665,7 +680,6 @@ fn input_byte_budget_is_shared_across_service_queues() -> eyre::Result<()> {
         paste,
         PtyInputKind::Paste,
     )?)?;
-    drop(first_queued);
     Ok(())
 }
 
@@ -677,7 +691,7 @@ fn pty_input_write_times_out_when_the_slave_queue_is_full() -> eyre::Result<()> 
         .openpty(portable_pty::PtySize::default())
         .map_err(|err| eyre::eyre!("failed to open test PTY: {err}"))?;
     let mut command = portable_pty::CommandBuilder::new("sh");
-    command.args(["-c", "stty raw -echo; : > \"$READY\"; exec sleep 60"]);
+    command.args(["-c", r#"stty raw -echo; : > "$READY"; exec sleep 60"#]);
     command.env("READY", &ready_file);
     let mut child = pair
         .slave
@@ -705,7 +719,7 @@ fn pty_input_write_times_out_when_the_slave_queue_is_full() -> eyre::Result<()> 
         if Instant::now() >= ready_deadline {
             let _ = child.kill();
             let _ = child.wait();
-            eyre::bail!("stalled raw-mode reader did not become ready");
+            panic!("stalled raw-mode reader did not become ready");
         }
         thread::sleep(Duration::from_millis(10));
     }
@@ -718,19 +732,22 @@ fn pty_input_write_times_out_when_the_slave_queue_is_full() -> eyre::Result<()> 
 
     let _ = child.kill();
     let _ = child.wait();
-    if !matches!(
+    std::assert_matches!(
         &write_result,
-        Err(err) if err.kind() == io::ErrorKind::TimedOut
-    ) {
-        eyre::bail!("stalled PTY write did not time out: {write_result:?}");
-    }
+        Err(err) if err.kind() == io::ErrorKind::TimedOut,
+        "stalled PTY write did not time out"
+    );
     let earliest_timeout = PTY_INPUT_WRITE_TIMEOUT.saturating_sub(Duration::from_millis(100));
-    if write_elapsed < earliest_timeout {
-        eyre::bail!("stalled PTY write returned before the retry deadline");
-    }
-    if write_elapsed >= Duration::from_secs(3) {
-        eyre::bail!("stalled PTY write exceeded its retry deadline");
-    }
+    assert_that!(
+        write_elapsed,
+        ge(earliest_timeout),
+        "stalled PTY write returned before the retry deadline"
+    );
+    assert_that!(
+        write_elapsed,
+        lt(Duration::from_secs(3)),
+        "stalled PTY write exceeded its retry deadline"
+    );
     Ok(())
 }
 
@@ -742,7 +759,7 @@ fn active_pty_input_retains_its_global_budget_without_blocking_enqueue() -> eyre
         .openpty(portable_pty::PtySize::default())
         .map_err(|err| eyre::eyre!("failed to open test PTY: {err}"))?;
     let mut command = portable_pty::CommandBuilder::new("sh");
-    command.args(["-c", "stty raw -echo; : > \"$READY\"; exec sleep 60"]);
+    command.args(["-c", r#"stty raw -echo; : > "$READY"; exec sleep 60"#]);
     command.env("READY", &ready_file);
     let mut child = pair
         .slave
@@ -774,7 +791,7 @@ fn active_pty_input_retains_its_global_budget_without_blocking_enqueue() -> eyre
         if Instant::now() >= ready_deadline {
             let _ = child.kill();
             let _ = child.wait();
-            eyre::bail!("stalled raw-mode reader did not become ready");
+            panic!("stalled raw-mode reader did not become ready");
         }
         thread::sleep(Duration::from_millis(10));
     }
@@ -821,9 +838,11 @@ fn active_pty_input_retains_its_global_budget_without_blocking_enqueue() -> eyre
     let _ = child.kill();
     let _ = child.wait();
     let latest_enqueue = PTY_INPUT_WRITE_TIMEOUT.saturating_sub(Duration::from_millis(100));
-    if enqueue_elapsed >= latest_enqueue {
-        eyre::bail!("PTY input enqueue waited for slave backpressure");
-    }
+    assert_that!(
+        enqueue_elapsed,
+        lt(latest_enqueue),
+        "PTY input enqueue waited for slave backpressure"
+    );
     Ok(())
 }
 
@@ -841,7 +860,7 @@ fn pty_input_write_retries_backpressure_for_an_active_raw_reader() -> eyre::Resu
     let mut command = portable_pty::CommandBuilder::new("sh");
     command.args([
         "-c",
-        "stty raw -echo; : > \"$READY\"; exec head -c \"$INPUT_LEN\" > \"$OUTPUT\"",
+        r#"stty raw -echo; : > "$READY"; exec head -c "$INPUT_LEN" > "$OUTPUT""#,
     ]);
     command.env("READY", &ready_file);
     command.env("OUTPUT", &output_file);
@@ -863,6 +882,8 @@ fn pty_input_write_retries_backpressure_for_an_active_raw_reader() -> eyre::Resu
         let ready_deadline = Instant::now() + Duration::from_secs(3);
         while !ready_file.exists() {
             if Instant::now() >= ready_deadline {
+                // An error, unlike a panic, lets the caller kill the reader first.
+                // ast-grep-ignore: no-eyre-bail-assertion-in-test-files
                 eyre::bail!("raw-mode reader did not become ready");
             }
             thread::sleep(Duration::from_millis(10));
@@ -884,6 +905,8 @@ fn pty_input_write_retries_backpressure_for_an_active_raw_reader() -> eyre::Resu
         let output_deadline = Instant::now() + Duration::from_secs(3);
         while fs::metadata(&output_file).map_or(0, |metadata| metadata.len()) < expected_len {
             if Instant::now() >= output_deadline {
+                // An error, unlike a panic, lets the caller kill the reader first.
+                // ast-grep-ignore: no-eyre-bail-assertion-in-test-files
                 eyre::bail!("raw-mode reader received truncated input");
             }
             thread::sleep(Duration::from_millis(10));
@@ -895,12 +918,16 @@ fn pty_input_write_retries_backpressure_for_an_active_raw_reader() -> eyre::Resu
         let _ = child.kill();
     }
     let wait_result = child.wait();
+    // The terminal closes once the child was reaped.
+    // ast-grep-ignore: no-explicit-drop
     drop(terminal);
     transfer_result?;
     let status = wait_result?;
-    if !status.success() {
-        eyre::bail!("raw-mode reader exited with {status}");
-    }
+    assert_that!(
+        status.success(),
+        eq(true),
+        "raw-mode reader exited with {status}"
+    );
     Ok(())
 }
 
@@ -944,6 +971,8 @@ fn pty_input_timeout_measures_stalls_instead_of_total_transfer_time() -> eyre::R
     let started = Instant::now();
     let result = writer.write_input(&vec![b'x'; INPUT_LEN]);
     let elapsed = started.elapsed();
+    // Closing the writer ends the reader.
+    // ast-grep-ignore: no-explicit-drop
     drop(writer);
     let received = reader
         .join()
@@ -951,9 +980,11 @@ fn pty_input_timeout_measures_stalls_instead_of_total_transfer_time() -> eyre::R
 
     result?;
     assert_eq!(received, INPUT_LEN);
-    if elapsed <= PTY_INPUT_WRITE_TIMEOUT {
-        eyre::bail!("test transfer did not outlive one stall interval");
-    }
+    assert_that!(
+        elapsed,
+        gt(PTY_INPUT_WRITE_TIMEOUT),
+        "test transfer did not outlive one stall interval"
+    );
     Ok(())
 }
 
@@ -994,6 +1025,8 @@ fn pty_terminal_response_survives_extended_backpressure() -> eyre::Result<()> {
         let ready_deadline = Instant::now() + Duration::from_secs(3);
         while !ready_file.exists() {
             if Instant::now() >= ready_deadline {
+                // An error, unlike a panic, lets the caller kill the reader first.
+                // ast-grep-ignore: no-eyre-bail-assertion-in-test-files
                 eyre::bail!("delayed raw-mode reader did not become ready");
             }
             thread::sleep(Duration::from_millis(10));
@@ -1015,6 +1048,8 @@ fn pty_terminal_response_survives_extended_backpressure() -> eyre::Result<()> {
         let output_deadline = Instant::now() + Duration::from_secs(4);
         while fs::metadata(&output_file).map_or(0, |metadata| metadata.len()) < expected_len {
             if Instant::now() >= output_deadline {
+                // An error, unlike a panic, lets the caller kill the reader first.
+                // ast-grep-ignore: no-eyre-bail-assertion-in-test-files
                 eyre::bail!("raw-mode reader received a truncated terminal response");
             }
             thread::sleep(Duration::from_millis(10));
@@ -1026,12 +1061,16 @@ fn pty_terminal_response_survives_extended_backpressure() -> eyre::Result<()> {
         let _ = child.kill();
     }
     let wait_result = child.wait();
+    // The terminal closes once the child was reaped.
+    // ast-grep-ignore: no-explicit-drop
     drop(terminal);
     transfer_result?;
     let status = wait_result?;
-    if !status.success() {
-        eyre::bail!("delayed raw-mode reader exited with {status}");
-    }
+    assert_that!(
+        status.success(),
+        eq(true),
+        "delayed raw-mode reader exited with {status}"
+    );
     Ok(())
 }
 
@@ -1072,7 +1111,7 @@ fn dropping_the_terminal_cancels_a_blocked_terminal_response() -> eyre::Result<(
         .openpty(portable_pty::PtySize::default())
         .map_err(|err| eyre::eyre!("failed to open test PTY: {err}"))?;
     let mut command = portable_pty::CommandBuilder::new("sh");
-    command.args(["-c", "stty raw -echo; : > \"$READY\"; exec sleep 60"]);
+    command.args(["-c", r#"stty raw -echo; : > "$READY"; exec sleep 60"#]);
     command.env("READY", &ready_file);
     let mut child = pair
         .slave
@@ -1098,6 +1137,8 @@ fn dropping_the_terminal_cancels_a_blocked_terminal_response() -> eyre::Result<(
         let ready_deadline = Instant::now() + Duration::from_secs(3);
         while !ready_file.exists() {
             if Instant::now() >= ready_deadline {
+                // An error, unlike a panic, still lets the caller kill the reader.
+                // ast-grep-ignore: no-eyre-bail-assertion-in-test-files
                 eyre::bail!("stalled raw-mode reader did not become ready");
             }
             thread::sleep(Duration::from_millis(10));
@@ -1116,6 +1157,7 @@ fn dropping_the_terminal_cancels_a_blocked_terminal_response() -> eyre::Result<(
 
         // Keep the slave open so only the terminal's drop can wake the blocked worker and
         // release its writer endpoint.
+        // ast-grep-ignore: no-explicit-drop
         drop(terminal);
         writer_dropped_rx
             .recv_timeout(Duration::from_secs(1))

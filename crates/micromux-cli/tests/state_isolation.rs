@@ -10,6 +10,7 @@ use std::process::{Child, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use color_eyre::eyre;
+use googletest::prelude::*;
 use similar_asserts::assert_eq;
 
 mod common;
@@ -92,6 +93,8 @@ impl Session {
         let _ = run(&self.directory, &["ctl", "stop"]);
         let deadline = Instant::now() + Duration::from_secs(20);
         while self.supervisor.try_wait()?.is_none() {
+            // An error, unlike a panic, lets the drop kill a session that never stopped.
+            // ast-grep-ignore: no-eyre-ensure-in-test-files
             eyre::ensure!(Instant::now() < deadline, "the session never stopped");
             std::thread::sleep(Duration::from_millis(50));
         }
@@ -240,10 +243,14 @@ fn start(source: ProxyPortSource) -> eyre::Result<Option<Started>> {
             if stderr.contains(&format!("cannot listen on port {proxy_port}:")) {
                 return Ok(None);
             }
+            // The guard first lets a session that lost its port through, which an assertion
+            // cannot do.
+            // ast-grep-ignore: no-eyre-bail-assertion-in-test-files
             eyre::bail!("the session exited before it answered `ctl ls`: {stderr}");
         }
-        eyre::ensure!(
-            Instant::now() < deadline,
+        assert_that!(
+            Instant::now(),
+            lt(deadline),
             "the session never answered `ctl ls`: {}",
             stderr()
         );
@@ -350,8 +357,9 @@ fn assert_port_registry(directory: &Path, proxy_port: u16) -> eyre::Result<()> {
     // The registry in the state directory holds the session's port, and its lock names no holder
     // once the session finished allocating.
     let output = run(directory, &["env", "ISOLATED_PORT", "MICROMUX_PROXY_PORT"])?;
-    eyre::ensure!(
+    assert_that!(
         output.status.success(),
+        eq(true),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );

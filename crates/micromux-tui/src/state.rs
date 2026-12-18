@@ -841,9 +841,9 @@ mod tests {
             assert_eq!(pane.text.text.lines, cold(&pane), "step {step}");
         }
         assert_eq!(fg(&pane, 1), Some(ratatui::style::Color::Red));
-        // After the reset, lines draw in the terminal's own colors.
-        assert_eq!(fg(&pane, 3), Some(ratatui::style::Color::Reset));
-        assert_eq!(fg(&pane, 5), Some(ratatui::style::Color::Reset));
+        // After the reset, lines set no color and draw in the pane's.
+        assert_eq!(fg(&pane, 3), None);
+        assert_eq!(fg(&pane, 5), None);
         assert_eq!(pane.text.text.lines.len(), 6);
     }
 

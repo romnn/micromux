@@ -332,7 +332,9 @@ impl PtyWriter {
                     }
                     // Keep the reservation until the payload allocation is gone, so neither
                     // retained-input budget undercounts live bytes.
+                    // ast-grep-ignore: no-explicit-drop
                     drop(data);
+                    // ast-grep-ignore: no-explicit-drop
                     drop(permit);
                 }
                 PtyWrite::TerminalResponse(data) => {

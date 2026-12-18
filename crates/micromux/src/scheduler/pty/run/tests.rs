@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use color_eyre::eyre::{self, OptionExt as _};
+use googletest::prelude::*;
 use similar_asserts::assert_eq;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -239,17 +240,18 @@ async fn until(
 }
 
 /// Waits for the pid that a process writes to `path`.
-async fn pid_in(path: &Path) -> eyre::Result<i32> {
+async fn pid_in(path: &Path) -> i32 {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
         if let Some(pid) = std::fs::read_to_string(path)
             .ok()
             .and_then(|pid| pid.trim().parse().ok())
         {
-            return Ok(pid);
+            return pid;
         }
-        eyre::ensure!(
-            tokio::time::Instant::now() < deadline,
+        assert_that!(
+            tokio::time::Instant::now(),
+            lt(deadline),
             "nothing wrote its pid to {}",
             path.display()
         );
@@ -310,6 +312,8 @@ async fn a_run_stopped_before_its_spawn_spawns_nothing() -> eyre::Result<()> {
     // The launch opened the terminal and waits before its spawn, when the stop comes.
     tokio::time::sleep(Duration::from_millis(100)).await;
     run.terminate.cancel();
+    // Releasing the stall lets the held-up stage go on.
+    // ast-grep-ignore: no-explicit-drop
     drop(stall);
     let (events, end) = until_end(&mut run).await?;
 
@@ -327,7 +331,7 @@ async fn a_failed_report_after_a_stop_runs_no_cleanup() -> eyre::Result<()> {
     let fixture = Fixture::new()?;
     fixture.hold()?;
     let mut run = run(fixture.service("failed", "sleep 60", "failed")?, true);
-    let shim = pid_in(&fixture.path("shim-pid")).await?;
+    let shim = pid_in(&fixture.path("shim-pid")).await;
 
     run.terminate.cancel();
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -359,7 +363,7 @@ async fn a_started_report_after_a_stop_runs_the_cleanup_once() -> eyre::Result<(
     let fixture = Fixture::new()?;
     fixture.hold()?;
     let mut run = run(fixture.service("started", "sleep 60", "started")?, true);
-    let shim = pid_in(&fixture.path("shim-pid")).await?;
+    let shim = pid_in(&fixture.path("shim-pid")).await;
 
     run.terminate.cancel();
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -393,7 +397,7 @@ async fn a_shim_that_exits_without_a_report_runs_no_cleanup() -> eyre::Result<()
     let mut service = fixture.service("silent", "sleep 60", "none")?;
     service.spec.cleanup = None;
     let mut run = run(service, true);
-    let shim = pid_in(&fixture.path("shim-pid")).await?;
+    let shim = pid_in(&fixture.path("shim-pid")).await;
 
     run.terminate.cancel();
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -420,17 +424,17 @@ async fn a_shim_that_exits_without_a_report_runs_no_cleanup() -> eyre::Result<()
 
 /// Holds up the runtime's one thread until one of its tasks was woken from elsewhere, as a launch
 /// that hands its result over wakes its run's task, so the task takes that result late.
-fn wait_for_a_wake() -> eyre::Result<()> {
+fn wait_for_a_wake() {
     let metrics = tokio::runtime::Handle::current().metrics();
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while metrics.global_queue_depth() == 0 {
-        eyre::ensure!(
-            std::time::Instant::now() < deadline,
+        assert_that!(
+            std::time::Instant::now(),
+            lt(deadline),
             "the launch never handed its result over"
         );
         std::thread::sleep(Duration::from_millis(1));
     }
-    Ok(())
 }
 
 /// Runs a contained launch whose shim reports its start and exits before the run's task takes the
@@ -454,7 +458,7 @@ async fn start_read_after_the_reap(late: bool) -> eyre::Result<(Vec<ProcessEvent
         true,
         deadline.into(),
     );
-    let shim = pid_in(&fixture.path("shim-pid")).await?;
+    let shim = pid_in(&fixture.path("shim-pid")).await;
 
     // The runtime's one thread stays here until the launch handed its result over, so the
     // runtime polls the run's task before it looks for readiness: the task sees the shim's exit
@@ -467,10 +471,14 @@ async fn start_read_after_the_reap(late: bool) -> eyre::Result<(Vec<ProcessEvent
         rustix::process::WaitIdOptions::EXITED | rustix::process::WaitIdOptions::NOWAIT,
     )?;
     if late {
+        // Blocking the runtime's one thread is the point: its task must not run until then.
+        // ast-grep-ignore: no-thread-sleep-in-async
         std::thread::sleep(deadline.saturating_duration_since(std::time::Instant::now()));
     }
+    // Releasing the stall lets the held-up stage go on.
+    // ast-grep-ignore: no-explicit-drop
     drop(stall);
-    wait_for_a_wake()?;
+    wait_for_a_wake();
     until_end(&mut run).await
 }
 
@@ -520,13 +528,16 @@ async fn a_launch_taken_past_its_deadline_reports_no_start() -> eyre::Result<()>
         false,
         deadline.into(),
     );
-    pid_in(&pid_file).await?;
+    pid_in(&pid_file).await;
 
     // The runtime's one thread stays here past the deadline, until the launch handed its result
     // over, so the run's task finds both ready at once.
+    // ast-grep-ignore: no-thread-sleep-in-async
     std::thread::sleep(deadline.saturating_duration_since(std::time::Instant::now()));
+    // Releasing the stall lets the held-up stage go on.
+    // ast-grep-ignore: no-explicit-drop
     drop(stall);
-    wait_for_a_wake()?;
+    wait_for_a_wake();
     let (events, end) = until_end(&mut run).await?;
 
     assert!(!events.iter().any(is_started), "a late start was reported");
@@ -547,7 +558,7 @@ async fn a_launch_taken_past_its_deadline_reports_no_start() -> eyre::Result<()>
 async fn a_shim_that_stays_after_its_failure_is_left_to_exit() -> eyre::Result<()> {
     let fixture = Fixture::new()?;
     let mut run = run(fixture.service("stays", "sleep 60", "failed-stay")?, true);
-    let shim = pid_in(&fixture.path("shim-pid")).await?;
+    let shim = pid_in(&fixture.path("shim-pid")).await;
 
     // The failure stops the run; a supervisor that killed the shim would have done so by now,
     // past the grace period and a margin of five seconds.
@@ -561,7 +572,11 @@ async fn a_shim_that_stays_after_its_failure_is_left_to_exit() -> eyre::Result<(
             nix::sys::signal::Signal::SIGKILL,
         )?;
     }
-    eyre::ensure!(!ended_early, "the run ended while its shim stayed");
+    assert_that!(
+        ended_early,
+        eq(false),
+        "the run ended while its shim stayed"
+    );
     let (events, end) = until_end(&mut run).await?;
 
     assert!(stayed, "the shim was killed");
@@ -599,12 +614,16 @@ async fn a_lost_direct_run_kills_what_its_stop_retained() -> eyre::Result<()> {
     // The stop's grace outlasts the loss of the process, which ignores the stop.
     service.spec.stop_grace_period = Duration::from_secs(60);
     let mut run = run(service, false);
-    let helper = pid_in(&fixture.path("helper-pid")).await?;
-    let parent = pid_in(&fixture.path("parent-pid")).await?;
+    let helper = pid_in(&fixture.path("helper-pid")).await;
+    let parent = pid_in(&fixture.path("parent-pid")).await;
 
     // The stop retains the helper, which ignores it, while its parent dies of it.
     run.terminate.cancel();
-    eyre::ensure!(reaped(parent), "the helper's parent outlived the stop");
+    assert_that!(
+        reaped(parent),
+        eq(true),
+        "the helper's parent outlived the stop"
+    );
     run.task.abort();
     let aborted = (&mut run.task).await;
     let gone = reaped(helper);
@@ -646,21 +665,26 @@ fn lose_run(loss: Loss, contained: bool, during_launch: bool) -> eyre::Result<(F
     let pid = runtime.block_on(async {
         let mut run = run(service, contained);
         let pid = if contained {
-            pid_in(&fixture.path("shim-pid")).await?
+            pid_in(&fixture.path("shim-pid")).await
         } else {
-            pid_in(&pid_file).await?
+            pid_in(&pid_file).await
         };
         if !during_launch {
             let event = tokio::time::timeout(Duration::from_secs(10), run.events_rx.recv())
                 .await?
                 .ok_or_eyre("the run ended early")?;
-            eyre::ensure!(is_started(&event), "the run did not start: {event:?}");
+            assert_that!(
+                is_started(&event),
+                eq(true),
+                "the run did not start: {event:?}"
+            );
         }
         if let Loss::Abort = loss {
             run.task.abort();
             let aborted = (&mut run.task).await;
-            eyre::ensure!(
+            assert_that!(
                 aborted.is_err_and(|err| err.is_cancelled()),
+                eq(true),
                 "the task was not aborted"
             );
         }
@@ -668,6 +692,7 @@ fn lose_run(loss: Loss, contained: bool, during_launch: bool) -> eyre::Result<(F
     })?;
     runtime.shutdown_background();
     // A launch stuck past its task's loss ends now, and finds nobody to hand its process to.
+    // ast-grep-ignore: no-explicit-drop
     drop(stall);
     Ok((fixture, pid))
 }
@@ -805,7 +830,12 @@ fn owning_shim() -> eyre::Result<()> {
             std::fs::write(cleanup_log, header)?;
             channel.report_log_ready(header.len());
             let mut cleanup_log = std::fs::OpenOptions::new().append(true).open(cleanup_log)?;
-            write!(cleanup_log, "line one\nline two")?;
+            indoc::writedoc!(
+                cleanup_log,
+                "
+                line one
+                line two"
+            )?;
         }
     }
     wait_while(true, Path::new("hold-cleanup"));
@@ -834,7 +864,7 @@ async fn released_before_the_probe_ended(
     run: &Run,
     id: &str,
     stall: stalls::Stall,
-) -> eyre::Result<bool> {
+) -> bool {
     let released = || {
         fixture
             .read("shim-log")
@@ -849,23 +879,27 @@ async fn released_before_the_probe_ended(
     };
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     while !probe_ended() {
-        eyre::ensure!(
-            tokio::time::Instant::now() < deadline,
+        assert_that!(
+            tokio::time::Instant::now(),
+            lt(deadline),
             "the probe never ended"
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     tokio::time::sleep(Duration::from_millis(500)).await;
     let released_early = released();
+    // Releasing the stall lets the held-up stage go on.
+    // ast-grep-ignore: no-explicit-drop
     drop(stall);
     while !released() {
-        eyre::ensure!(
-            tokio::time::Instant::now() < deadline,
+        assert_that!(
+            tokio::time::Instant::now(),
+            lt(deadline),
             "the supervisor never ended its requests"
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    Ok(released_early)
+    released_early
 }
 
 /// The run waits for its probe to end, however long the probe's teardown takes, so the cleanup
@@ -933,7 +967,7 @@ async fn a_stop_before_the_start_closes_the_channel() -> eyre::Result<()> {
     let fixture = Fixture::owning()?;
     fixture.hold()?;
     let mut run = run(fixture.service("early", "sleep 60", "")?, true);
-    let shim = pid_in(&fixture.path("shim-pid")).await?;
+    let shim = pid_in(&fixture.path("shim-pid")).await;
 
     // The stop comes before the shim's start report.
     run.terminate.cancel();
@@ -942,7 +976,15 @@ async fn a_stop_before_the_start_closes_the_channel() -> eyre::Result<()> {
     let (events, end) = until_end(&mut run).await?;
 
     // The shim read the stop as an end of file, which also ended the requests.
-    assert_eq!(fixture.read("shim-log"), "offer\nclosed\nclosed\ndone\n");
+    assert_eq!(
+        fixture.read("shim-log"),
+        indoc::indoc! {"
+        offer
+        closed
+        closed
+        done
+    "}
+    );
     assert!(
         !events.iter().any(is_started),
         "a stopped run reported its start"
@@ -964,12 +1006,12 @@ async fn a_stop_after_the_start_is_a_request_and_the_cleanup_follows_the_probe()
     service.spec.healthcheck = Some(probe_until_stopped());
     let stall = stalls::stall("stopped", Stage::ProbeStopped);
     let mut run = run(service, true);
-    let shim = pid_in(&fixture.path("shim-pid")).await?;
+    let shim = pid_in(&fixture.path("shim-pid")).await;
     let started = until(&mut run, is_started).await?;
-    pid_in(&fixture.path("probe-pid")).await?;
+    pid_in(&fixture.path("probe-pid")).await;
 
     run.terminate.cancel();
-    let released_early = released_before_the_probe_ended(&fixture, &run, "stopped", stall).await?;
+    let released_early = released_before_the_probe_ended(&fixture, &run, "stopped", stall).await;
     let (events, end) = until_end(&mut run).await?;
 
     assert!(started.is_empty(), "{started:?}");
@@ -977,7 +1019,15 @@ async fn a_stop_after_the_start_is_a_request_and_the_cleanup_follows_the_probe()
         !released_early,
         "the cleanup was released before the probe ended"
     );
-    assert_eq!(fixture.read("shim-log"), "offer\nstop\nclosed\ndone\n");
+    assert_eq!(
+        fixture.read("shim-log"),
+        indoc::indoc! {"
+        offer
+        stop
+        closed
+        done
+    "}
+    );
     let killed = events.iter().position(is_killed);
     let cleanup_started = events.iter().position(is_cleanup_started);
     assert!(killed.is_some() && killed < cleanup_started, "{events:?}");
@@ -1001,28 +1051,41 @@ async fn a_service_that_ends_on_its_own_is_cleaned_up_after_its_probe() -> eyre:
         .insert("SHIM_ENDS_ON_ITS_OWN".to_string(), "1".to_string());
     let stall = stalls::stall("ending", Stage::ProbeStopped);
     let mut run = run(service, true);
-    let shim = pid_in(&fixture.path("shim-pid")).await?;
+    let shim = pid_in(&fixture.path("shim-pid")).await;
     until(&mut run, is_started).await?;
-    pid_in(&fixture.path("probe-pid")).await?;
+    pid_in(&fixture.path("probe-pid")).await;
 
     // The service ends while its probe runs, and the cleanup holds.
     fixture.touch("hold-cleanup")?;
     fixture.touch("end")?;
     let before = until(&mut run, is_cleanup_started).await?;
-    let released_early = released_before_the_probe_ended(&fixture, &run, "ending", stall).await?;
+    let released_early = released_before_the_probe_ended(&fixture, &run, "ending", stall).await;
     let cleaning = fixture.read("shim-log");
     std::fs::remove_file(fixture.path("hold-cleanup"))?;
     let (after, end) = until_end(&mut run).await?;
 
     // The scheduler learned of the cleanup while it ran, not once the shim was reaped.
-    assert_eq!(cleaning, "offer\nclosed\n");
+    assert_eq!(
+        cleaning,
+        indoc::indoc! {"
+        offer
+        closed
+    "}
+    );
     assert!(
         !released_early,
         "the cleanup was released before the probe ended"
     );
     assert!(!before.iter().any(is_killed), "{before:?}");
     assert!(after.is_empty(), "{after:?}");
-    assert_eq!(fixture.read("shim-log"), "offer\nclosed\ndone\n");
+    assert_eq!(
+        fixture.read("shim-log"),
+        indoc::indoc! {"
+        offer
+        closed
+        done
+    "}
+    );
     assert_eq!(end.exit_code, Some(3));
     assert_eq!(end.cleanup, Some(cleaned()));
     assert!(reaped(shim), "the shim was not reaped");
@@ -1062,7 +1125,10 @@ async fn the_cleanup_log_is_mirrored_whole_from_its_header() -> eyre::Result<()>
     assert_eq!(mirrored, ["[cleanup] line one", "[cleanup] line two"]);
     assert_eq!(
         fixture.read("cleanup.log"),
-        "micromux: cleanup after run 1\nline one\nline two"
+        indoc::indoc! {"
+            micromux: cleanup after run 1
+            line one
+            line two"}
     );
     assert_eq!(end.cleanup, Some(cleaned()));
     Ok(())
@@ -1077,9 +1143,9 @@ async fn a_lost_run_ends_its_probe_and_leaves_the_cleanup_to_its_owner() -> eyre
     let mut service = fixture.service("lost-owner", "sleep 60", "")?;
     service.spec.healthcheck = Some(probe_until_stopped());
     let mut run = run(service, true);
-    let shim = pid_in(&fixture.path("shim-pid")).await?;
+    let shim = pid_in(&fixture.path("shim-pid")).await;
     until(&mut run, is_started).await?;
-    let probe = pid_in(&fixture.path("probe-pid")).await?;
+    let probe = pid_in(&fixture.path("probe-pid")).await;
 
     run.task.abort();
     let aborted = (&mut run.task).await;
@@ -1096,7 +1162,15 @@ async fn a_lost_run_ends_its_probe_and_leaves_the_cleanup_to_its_owner() -> eyre
     assert!(aborted.is_err_and(|err| err.is_cancelled()));
     assert!(probe_gone, "the lost run's probe still runs");
     assert!(shim_reaped, "the shim was not reaped");
-    assert_eq!(fixture.read("shim-log"), "offer\nclosed\nclosed\ndone\n");
+    assert_eq!(
+        fixture.read("shim-log"),
+        indoc::indoc! {"
+        offer
+        closed
+        closed
+        done
+    "}
+    );
     Ok(())
 }
 
@@ -1108,7 +1182,7 @@ async fn a_lost_run_closes_its_channel_while_its_launch_is_stuck() -> eyre::Resu
     let id = "stuck-launch";
     let stall = stalls::stall(id, Stage::Spawned);
     let mut run = run(fixture.service(id, "sleep 60", "started")?, true);
-    let shim = pid_in(&fixture.path("shim-pid")).await?;
+    let shim = pid_in(&fixture.path("shim-pid")).await;
 
     run.task.abort();
     let aborted = (&mut run.task).await;
@@ -1118,6 +1192,8 @@ async fn a_lost_run_closes_its_channel_while_its_launch_is_stuck() -> eyre::Resu
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     let closed_while_stuck = fixture.read("shim-log");
+    // Releasing the stall lets the held-up stage go on.
+    // ast-grep-ignore: no-explicit-drop
     drop(stall);
 
     assert!(aborted.is_err_and(|err| err.is_cancelled()));
@@ -1161,8 +1237,9 @@ fn exited(pid: i32) -> eyre::Result<bool> {
 async fn until_exited(pid: i32) -> eyre::Result<()> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     while !exited(pid)? {
-        eyre::ensure!(
-            tokio::time::Instant::now() < deadline,
+        assert_that!(
+            tokio::time::Instant::now(),
+            lt(deadline),
             "the process {pid} did not exit"
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1186,8 +1263,8 @@ async fn the_leader_stays_unreaped_until_its_group_was_swept() -> eyre::Result<(
     service.spec.stop_grace_period = Duration::from_secs(2);
     let mut run = run(service, false);
     until(&mut run, is_started).await?;
-    let leader = pid_in(&fixture.path("leader-pid")).await?;
-    let escapee = pid_in(&fixture.path("escapee-pid")).await?;
+    let leader = pid_in(&fixture.path("leader-pid")).await;
+    let escapee = pid_in(&fixture.path("escapee-pid")).await;
 
     run.terminate.cancel();
     until_exited(leader).await?;
@@ -1229,23 +1306,28 @@ fn a_direct_teardown_outlives_its_task_and_runtime() -> eyre::Result<()> {
     let pids = runtime.block_on(async {
         let mut run = run(service, false);
         until(&mut run, is_started).await?;
-        let leader = pid_in(&fixture.path("leader-pid")).await?;
-        let escapee = pid_in(&fixture.path("escapee-pid")).await?;
+        let leader = pid_in(&fixture.path("leader-pid")).await;
+        let escapee = pid_in(&fixture.path("escapee-pid")).await;
         run.terminate.cancel();
         until_exited(leader).await?;
         // The drain abandons the run as its deadline passes: it aborts the task and joins it.
         run.task.abort();
         let joined = tokio::time::timeout(Duration::from_secs(5), &mut run.task).await;
-        eyre::ensure!(
+        assert_that!(
             joined.is_ok_and(|aborted| aborted.is_err_and(|err| err.is_cancelled())),
+            eq(true),
             "the abandoned task did not end at once"
         );
         eyre::Ok([leader, escapee])
     });
+    // The runtime goes, and the run's task with it.
+    // ast-grep-ignore: no-explicit-drop
     drop(runtime);
     let [leader, escapee] = pids?;
     // The leader exited, so it is alive only as a zombie that its owner has not reaped.
     let held = alive(escapee) && alive(leader);
+    // Releasing the stall lets the held-up stage go on.
+    // ast-grep-ignore: no-explicit-drop
     drop(stall);
     let escapee_gone = reaped(escapee);
     if !escapee_gone {
@@ -1283,11 +1365,10 @@ fn an_abandoned_run_leaves_a_stalled_cleanup_log_to_its_shim() -> eyre::Result<(
 
     let fixture = Fixture::owning()?;
     let log = fixture.path("cleanup.log");
-    eyre::ensure!(
-        std::process::Command::new("mkfifo")
-            .arg(&log)
-            .status()?
-            .success(),
+    let made = std::process::Command::new("mkfifo").arg(&log).status()?;
+    assert_that!(
+        made.success(),
+        eq(true),
         "cannot make the cleanup log a FIFO"
     );
     let mut service = fixture.service("stalled", "sleep 60", "")?;
@@ -1335,11 +1416,12 @@ fn an_abandoned_run_leaves_a_stalled_cleanup_log_to_its_shim() -> eyre::Result<(
         .build()?;
     let shim = runtime.block_on(async {
         let mut run = run(service, true);
-        let shim = pid_in(&fixture.path("shim-pid")).await?;
+        let shim = pid_in(&fixture.path("shim-pid")).await;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         while !fixture.read("shim-log").contains("stalled-log") {
-            eyre::ensure!(
-                tokio::time::Instant::now() < deadline,
+            assert_that!(
+                tokio::time::Instant::now(),
+                lt(deadline),
                 "the shim never reported its log"
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1348,13 +1430,18 @@ fn an_abandoned_run_leaves_a_stalled_cleanup_log_to_its_shim() -> eyre::Result<(
         tokio::time::sleep(Duration::from_millis(200)).await;
         run.task.abort();
         let aborted = (&mut run.task).await;
-        eyre::ensure!(
+        assert_that!(
             aborted.is_err_and(|err| err.is_cancelled()),
+            eq(true),
             "the task was not aborted"
         );
         eyre::Ok(shim)
     });
+    // The runtime goes, and the run's task with it.
+    // ast-grep-ignore: no-explicit-drop
     drop(runtime);
+    // Closing the channel tells the abandoned run it is gone.
+    // ast-grep-ignore: no-explicit-drop
     drop(abandoned_tx);
     let shim = shim?;
     std::fs::remove_file(fixture.path("hold-cleanup"))?;
@@ -1371,7 +1458,12 @@ fn an_abandoned_run_leaves_a_stalled_cleanup_log_to_its_shim() -> eyre::Result<(
     assert!(shim_reaped, "the shim was not reaped");
     assert_eq!(
         fixture.read("shim-log"),
-        "offer\nclosed\nstalled-log\ndone\n"
+        indoc::indoc! {"
+            offer
+            closed
+            stalled-log
+            done
+        "}
     );
     Ok(())
 }
@@ -1390,12 +1482,14 @@ async fn a_lost_launch_kills_what_its_exited_leader_left_in_its_group() -> eyre:
     service.spec.cleanup = None;
     let stall = stalls::stall(id, Stage::Spawned);
     let mut run = run(service, false);
-    let leader = pid_in(&fixture.path("leader-pid")).await?;
-    let worker = pid_in(&fixture.path("worker-pid")).await?;
+    let leader = pid_in(&fixture.path("leader-pid")).await;
+    let worker = pid_in(&fixture.path("worker-pid")).await;
     until_exited(leader).await?;
 
     run.task.abort();
     let aborted = (&mut run.task).await;
+    // Releasing the stall lets the held-up stage go on.
+    // ast-grep-ignore: no-explicit-drop
     drop(stall);
     let worker_gone = reaped(worker);
     if !worker_gone {
@@ -1431,8 +1525,8 @@ async fn a_leader_that_exits_on_its_own_has_only_its_group_killed() -> eyre::Res
     service.spec.cleanup = None;
     let mut run = run(service, false);
     let (events, end) = until_end(&mut run).await?;
-    let member = pid_in(&fixture.path("member-pid")).await?;
-    let outsider = pid_in(&fixture.path("outsider-pid")).await?;
+    let member = pid_in(&fixture.path("member-pid")).await;
+    let outsider = pid_in(&fixture.path("outsider-pid")).await;
     let member_gone = reaped(member);
     // A zombie counts as gone, as one the kill reached would be until it is reaped.
     let outsider_alive = crate::process_tree::stamp(u32::try_from(outsider)?).is_some();
@@ -1470,13 +1564,15 @@ async fn a_slow_stop_reaches_the_service_before_the_hangup() -> eyre::Result<()>
     let grace = service.spec.stop_grace_period;
     let mut run = run(service, false);
     until(&mut run, is_started).await?;
-    pid_in(&fixture.path("leader-pid")).await?;
+    pid_in(&fixture.path("leader-pid")).await;
 
     // The owner is held up before its stop signal, past the grace period and the hangup's delay.
     let stall = stalls::stall(id, Stage::Stop);
     run.terminate.cancel();
     tokio::time::sleep(grace + super::super::PTY_HANGUP_AFTER_ESCALATION + Duration::from_secs(1))
         .await;
+    // Releasing the stall lets the held-up stage go on.
+    // ast-grep-ignore: no-explicit-drop
     drop(stall);
     let (_, end) = until_end(&mut run).await?;
 

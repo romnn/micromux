@@ -46,6 +46,8 @@ fn proxy_info(
         {
             return Ok((pid, port));
         }
+        // An error, unlike a panic, lets the caller stop the successor before it fails.
+        // ast-grep-ignore: no-eyre-ensure-in-test-files
         eyre::ensure!(Instant::now() < deadline, "no proxy answered as expected");
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -139,7 +141,7 @@ async fn a_newer_release_replaces_the_running_proxy() -> eyre::Result<()> {
             let _ = old.kill();
             break None;
         }
-        std::thread::sleep(Duration::from_millis(50));
+        tokio::time::sleep(Duration::from_millis(50)).await;
     };
     let successor = proxy_info(&paths.socket, |info| lists(info, "one"));
     // The successor outlives the test otherwise; without a session, it stops at once.
@@ -149,7 +151,7 @@ async fn a_newer_release_replaces_the_running_proxy() -> eyre::Result<()> {
         .is_ok_and(|reply| reply.get("type").and_then(serde_json::Value::as_str) == Some("busy"))
         && Instant::now() < deadline
     {
-        std::thread::sleep(Duration::from_millis(50));
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
     assert_eq!(served?, session_port);

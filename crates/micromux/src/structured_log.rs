@@ -177,12 +177,12 @@ pub fn sanitize_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for ch in text.chars() {
         match ch {
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str(r"\n"),
+            '\r' => out.push_str(r"\r"),
+            '\t' => out.push_str(r"\t"),
             ch if ch.is_control() => {
                 use std::fmt::Write as _;
-                let _ = write!(out, "\\u{:04x}", u32::from(ch));
+                let _ = write!(out, r"\u{:04x}", u32::from(ch));
             }
             ch => out.push(ch),
         }
@@ -421,7 +421,7 @@ mod tests {
             sanitize_text(indoc::indoc! {"
             a
             \u{1b}"}),
-            "a\\n\\u001b"
+            r"a\n\u001b"
         );
     }
 }

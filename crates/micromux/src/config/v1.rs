@@ -2027,6 +2027,7 @@ mod tests {
     use crate::{LogDisplay, LogLimit, LogRetention, StructuredLogLevel, config};
     use codespan_reporting::diagnostic::Diagnostic;
     use color_eyre::eyre;
+    use googletest::prelude::*;
     use indoc::indoc;
     use similar_asserts::assert_eq;
     use std::path::Path;
@@ -2227,28 +2228,28 @@ mod tests {
         for (field, yaml) in [
             (
                 "healthcheck interval",
-                indoc::indoc! {"
+                indoc::indoc! {r#"
                     version: 1
                     services:
                       app:
-                        command: \"true\"
+                        command: "true"
                         healthcheck:
-                          test: \"true\"
+                          test: "true"
                           interval: 0s
-                "},
+                "#},
             ),
             (
                 "healthcheck timeout",
-                indoc::indoc! {"
+                indoc::indoc! {r#"
                     version: 1
                     healthcheck:
                       timeout: 0s
                     services:
                       app:
-                        command: \"true\"
+                        command: "true"
                         healthcheck:
-                          test: \"true\"
-                "},
+                          test: "true"
+                "#},
             ),
         ] {
             let mut diagnostics: Vec<Diagnostic<usize>> = Vec::new();
@@ -2262,13 +2263,13 @@ mod tests {
 
     #[test]
     fn stop_grace_period_must_be_positive() {
-        let yaml = indoc::indoc! {"
+        let yaml = indoc::indoc! {r#"
                 version: 1
                 services:
                   app:
-                    command: \"true\"
+                    command: "true"
                     stop_grace_period: 0s
-            "};
+            "#};
         let mut diagnostics: Vec<Diagnostic<usize>> = Vec::new();
         let error = config::from_str(yaml, Path::new("."), 0, None, &mut diagnostics)
             .expect_err("zero stop grace should be rejected");
@@ -2280,13 +2281,13 @@ mod tests {
 
     #[test]
     fn stop_grace_period_must_not_exceed_five_minutes() {
-        let yaml = indoc::indoc! {"
+        let yaml = indoc::indoc! {r#"
                 version: 1
                 services:
                   app:
-                    command: \"true\"
+                    command: "true"
                     stop_grace_period: 301s
-            "};
+            "#};
         let mut diagnostics: Vec<Diagnostic<usize>> = Vec::new();
         let error = config::from_str(yaml, Path::new("."), 0, None, &mut diagnostics)
             .expect_err("excessive stop grace should be rejected");
@@ -2355,48 +2356,51 @@ mod tests {
             "USR2",
             "usr2",
             "sighup",
-            "\" SIGTERM \"",
+            r#"" SIGTERM ""#,
         ] {
             let yaml = indoc::formatdoc!(
-                "
+                r#"
                     version: 1
                     services:
                       app:
-                        command: \"true\"
+                        command: "true"
                         stop_signal: {accepted}
-                "
+                "#
             );
             let mut diagnostics: Vec<Diagnostic<usize>> = Vec::new();
             config::from_str(&yaml, Path::new("."), 0, None, &mut diagnostics)
                 .map_err(|err| eyre::eyre!("parser rejected `{accepted}`: {err}"))?;
 
             let document: serde_json::Value = serde_yaml::from_str(&yaml)?;
-            eyre::ensure!(
-                schema.validate(&document).is_ok(),
+            assert_that!(
+                schema.validate(&document),
+                ok(anything()),
                 "parser accepts `{accepted}` but the schema rejects it"
             );
         }
 
         // Interior whitespace is not trimmed, so both validators must refuse it.
-        for rejected in ["SIGSTOP", "SIGKILL", "KILL", "nonsense", "\"SIG TERM\""] {
+        for rejected in ["SIGSTOP", "SIGKILL", "KILL", "nonsense", r#""SIG TERM""#] {
             let yaml = indoc::formatdoc!(
-                "
+                r#"
                     version: 1
                     services:
                       app:
-                        command: \"true\"
+                        command: "true"
                         stop_signal: {rejected}
-                "
+                "#
             );
             let mut diagnostics: Vec<Diagnostic<usize>> = Vec::new();
-            eyre::ensure!(
-                config::from_str(&yaml, Path::new("."), 0, None, &mut diagnostics).is_err(),
+            assert_that!(
+                config::from_str(&yaml, Path::new("."), 0, None, &mut diagnostics),
+                err(anything()),
                 "schema rejects `{rejected}` but the parser accepts it"
             );
 
             let document: serde_json::Value = serde_yaml::from_str(&yaml)?;
-            eyre::ensure!(
-                schema.validate(&document).is_err(),
+            assert_that!(
+                schema.validate(&document),
+                err(anything()),
                 "parser rejects `{rejected}` but the schema accepts it"
             );
         }
@@ -2426,26 +2430,27 @@ mod tests {
             "on_failure:5",
             "on-failure:3",
             "on-failure=3",
-            "\"on-failure: 3\"",
-            "\"on-failure : 3\"",
-            "\" always \"",
+            r#""on-failure: 3""#,
+            r#""on-failure : 3""#,
+            r#"" always ""#,
         ] {
             let yaml = indoc::formatdoc!(
-                "
+                r#"
                     version: 1
                     services:
                       app:
-                        command: \"true\"
+                        command: "true"
                         restart: {accepted}
-                "
+                "#
             );
             let mut diagnostics: Vec<Diagnostic<usize>> = Vec::new();
             config::from_str(&yaml, Path::new("."), 0, None, &mut diagnostics)
                 .map_err(|err| eyre::eyre!("parser rejected `{accepted}`: {err}"))?;
 
             let document: serde_json::Value = serde_yaml::from_str(&yaml)?;
-            eyre::ensure!(
-                schema.validate(&document).is_ok(),
+            assert_that!(
+                schema.validate(&document),
+                ok(anything()),
                 "parser accepts `{accepted}` but the schema rejects it"
             );
         }
@@ -2454,28 +2459,30 @@ mod tests {
         // fail — on both sides.
         for rejected in [
             "on-failure3",
-            "\"on-failure:\"",
+            r#""on-failure:""#,
             "on-failure:x",
             "sometimes",
         ] {
             let yaml = indoc::formatdoc!(
-                "
+                r#"
                     version: 1
                     services:
                       app:
-                        command: \"true\"
+                        command: "true"
                         restart: {rejected}
-                "
+                "#
             );
             let mut diagnostics: Vec<Diagnostic<usize>> = Vec::new();
-            eyre::ensure!(
-                config::from_str(&yaml, Path::new("."), 0, None, &mut diagnostics).is_err(),
+            assert_that!(
+                config::from_str(&yaml, Path::new("."), 0, None, &mut diagnostics),
+                err(anything()),
                 "schema rejects `{rejected}` but the parser accepts it"
             );
 
             let document: serde_json::Value = serde_yaml::from_str(&yaml)?;
-            eyre::ensure!(
-                schema.validate(&document).is_err(),
+            assert_that!(
+                schema.validate(&document),
+                err(anything()),
                 "parser rejects `{rejected}` but the schema accepts it"
             );
         }
@@ -2486,13 +2493,13 @@ mod tests {
     /// config error instead of being silently coerced.
     #[test]
     fn stop_signal_rejects_unsupported_names() {
-        let yaml = indoc::indoc! {"
+        let yaml = indoc::indoc! {r#"
                 version: 1
                 services:
                   app:
-                    command: \"true\"
+                    command: "true"
                     stop_signal: SIGSTOP
-            "};
+            "#};
         let mut diagnostics: Vec<Diagnostic<usize>> = Vec::new();
         let error = config::from_str(yaml, Path::new("."), 0, None, &mut diagnostics)
             .expect_err("unsupported stop signal should be rejected");
@@ -2558,27 +2565,29 @@ mod tests {
             .build(&schema)?;
         let parse = |env_file: &str| -> eyre::Result<Option<Vec<(String, bool)>>> {
             let yaml = indoc::formatdoc!(
-                "
+                r#"
                     version: 1
                     env_file: {env_file}
                     services:
                       app:
-                        command: \"true\"
-                "
+                        command: "true"
+                "#
             );
             let mut diagnostics: Vec<Diagnostic<usize>> = Vec::new();
             let parsed = config::from_str(&yaml, Path::new("."), 0, None, &mut diagnostics);
             let document: serde_json::Value = serde_yaml::from_str(&yaml)?;
-            eyre::ensure!(
-                parsed.is_ok() == schema.validate(&document).is_ok(),
+            assert_that!(
+                parsed.is_ok(),
+                eq(schema.validate(&document).is_ok()),
                 "the schema disagrees with the parser about `{env_file}`"
             );
             let Ok(parsed) = parsed else {
                 return Ok(None);
             };
             // A known key draws no unknown-field warning.
-            eyre::ensure!(
-                diagnostics.is_empty(),
+            assert_that!(
+                diagnostics,
+                is_empty(),
                 "unexpected diagnostics for `{env_file}`"
             );
             Ok(Some(
@@ -2598,25 +2607,25 @@ mod tests {
             Some(vec![entry(".env", true)])
         );
         assert_eq!(
-            parse("[.env, { path: \"${ENV_DIR:-.}/.env.local\", optional: true }]")?,
+            parse(r#"[.env, { path: "${ENV_DIR:-.}/.env.local", optional: true }]"#)?,
             Some(vec![
                 entry(".env", false),
                 entry("${ENV_DIR:-.}/.env.local", true)
             ])
         );
         assert_eq!(parse("[{ optional: true }]")?, None);
-        assert_eq!(parse("{ path: .env, optional: \"yes\" }")?, None);
+        assert_eq!(parse(r#"{ path: .env, optional: "yes" }"#)?, None);
         assert_eq!(parse("42")?, None);
 
         // Without the key, nothing is loaded.
         let mut diagnostics: Vec<Diagnostic<usize>> = Vec::new();
         let parsed = config::from_str(
-            indoc::indoc! {"
+            indoc::indoc! {r#"
                 version: 1
                 services:
                   app:
-                    command: \"true\"
-            "},
+                    command: "true"
+            "#},
             Path::new("."),
             0,
             None,
@@ -2698,9 +2707,9 @@ mod tests {
             .map(|value| value.as_ref().as_str())
             .collect::<Vec<_>>();
         let expected = if cfg!(windows) {
-            vec!["cmd.exe", "/S", "/C", "echo \"a b\""]
+            vec!["cmd.exe", "/S", "/C", r#"echo "a b""#]
         } else {
-            vec!["sh", "-c", "echo \"a b\""]
+            vec!["sh", "-c", r#"echo "a b""#]
         };
         assert_eq!(argv, expected);
         Ok(())
@@ -2759,13 +2768,13 @@ mod tests {
     fn malformed_cleanups_are_rejected() {
         let parse = |cleanup: &str| {
             let yaml = indoc::formatdoc!(
-                "
+                r#"
                     version: 1
                     services:
                       app:
-                        command: \"true\"
+                        command: "true"
                         cleanup: {cleanup}
-                "
+                "#
             );
             let mut diagnostics: Vec<Diagnostic<usize>> = Vec::new();
             config::from_str(&yaml, Path::new("."), 0, None, &mut diagnostics).map(|_| ())
@@ -2785,30 +2794,30 @@ mod tests {
         assert!(parse("{ command: [] }").is_err());
         // A zero or an excessive timeout
         assert!(matches!(
-            parse("{ command: \"true\", timeout: 0s }"),
+            parse(r#"{ command: "true", timeout: 0s }"#),
             Err(config::ConfigError::InvalidValue { message, .. }) if message.contains("cleanup timeout must be greater than zero")
         ));
         assert!(matches!(
-            parse("{ command: \"true\", timeout: 61m }"),
+            parse(r#"{ command: "true", timeout: 61m }"#),
             Err(config::ConfigError::InvalidValue { message, .. }) if message.contains("must not exceed 1h")
         ));
-        assert!(parse("{ command: \"true\", timeout: 1h }").is_ok());
+        assert!(parse(r#"{ command: "true", timeout: 1h }"#).is_ok());
         // A timeout that is not a duration
-        assert!(parse("{ command: \"true\", timeout: soon }").is_err());
+        assert!(parse(r#"{ command: "true", timeout: soon }"#).is_err());
     }
 
     /// An unknown `cleanup` key is a warning, or an error in strict mode.
     #[test]
     fn unknown_cleanup_keys_are_diagnosed() -> eyre::Result<()> {
-        let yaml = indoc::indoc! {"
+        let yaml = indoc::indoc! {r#"
             version: 1
             services:
               app:
-                command: \"true\"
+                command: "true"
                 cleanup:
-                  command: \"true\"
+                  command: "true"
                   retries: 3
-        "};
+        "#};
         for strict in [false, true] {
             let mut diagnostics: Vec<Diagnostic<usize>> = Vec::new();
             let _ = config::from_str(yaml, Path::new("."), 0, Some(strict), &mut diagnostics)?;
@@ -2843,23 +2852,25 @@ mod tests {
             .build(&schema)?;
         let check = |allocate_ports: &str, accepted: bool| -> eyre::Result<()> {
             let yaml = indoc::formatdoc!(
-                "
+                r#"
                     version: 1
                     allocate_ports: {allocate_ports}
                     services:
                       app:
-                        command: \"true\"
-                "
+                        command: "true"
+                "#
             );
             let mut diagnostics: Vec<Diagnostic<usize>> = Vec::new();
             let parsed = config::from_str(&yaml, Path::new("."), 0, None, &mut diagnostics);
             let document: serde_json::Value = serde_yaml::from_str(&yaml)?;
-            eyre::ensure!(
-                parsed.is_ok() == accepted,
+            assert_that!(
+                parsed.is_ok(),
+                eq(accepted),
                 "the parser disagrees about `{allocate_ports}`"
             );
-            eyre::ensure!(
-                schema.validate(&document).is_ok() == accepted,
+            assert_that!(
+                schema.validate(&document).is_ok(),
+                eq(accepted),
                 "the schema disagrees about `{allocate_ports}`"
             );
             Ok(())
@@ -2869,7 +2880,7 @@ mod tests {
         check("[{ name: WEB_PORT }]", true)?;
         check("[{ prefer: 3000 }]", false)?;
         check("[{ name: WEB_PORT, prefer: 80 }]", false)?;
-        check("[{ name: WEB_PORT, prefer: \"3000\" }]", false)?;
+        check(r#"[{ name: WEB_PORT, prefer: "3000" }]"#, false)?;
         check("[{ name: MICROMUX_PORT, prefer: 3000 }]", false)?;
         check("[3000]", false)?;
         Ok(())
@@ -2886,28 +2897,30 @@ mod tests {
             .build(&schema)?;
         let check = |cleanup: &str, accepted: bool| -> eyre::Result<()> {
             let yaml = indoc::formatdoc!(
-                "
+                r#"
                     version: 1
                     services:
                       app:
-                        command: \"true\"
+                        command: "true"
                         cleanup: {cleanup}
-                "
+                "#
             );
             let mut diagnostics: Vec<Diagnostic<usize>> = Vec::new();
             let parsed = config::from_str(&yaml, Path::new("."), 0, None, &mut diagnostics);
             let document: serde_json::Value = serde_yaml::from_str(&yaml)?;
-            eyre::ensure!(
-                parsed.is_ok() == accepted,
+            assert_that!(
+                parsed.is_ok(),
+                eq(accepted),
                 "the parser disagrees about `{cleanup}`"
             );
-            eyre::ensure!(
-                schema.validate(&document).is_ok() == accepted,
+            assert_that!(
+                schema.validate(&document).is_ok(),
+                eq(accepted),
                 "the schema disagrees about `{cleanup}`"
             );
             Ok(())
         };
-        check("{ command: \"docker compose down\" }", true)?;
+        check(r#"{ command: "docker compose down" }"#, true)?;
         check("{ command: [docker, compose, down], timeout: 2m }", true)?;
         check("docker compose down", false)?;
         check("{ timeout: 2m }", false)?;
@@ -2915,83 +2928,89 @@ mod tests {
         Ok(())
     }
 
-    /// Without process containment a dead holder's services would outlive its grant, so
-    /// platforms other than Unix reject `resource` (see ADR 6).
-    #[cfg(not(unix))]
-    #[test]
-    fn resources_are_rejected_without_containment() {
-        let mut diagnostics: Vec<Diagnostic<usize>> = Vec::new();
-        let parsed = config::from_str(
-            indoc::indoc! {"
-                version: 1
-                services:
-                  app:
-                    command: \"true\"
-                    resource: desktop-app
-            "},
-            Path::new("."),
-            0,
-            None,
-            &mut diagnostics,
-        );
-        assert!(
-            parsed.is_err_and(|err| err.to_string().contains("not supported on this platform")),
-            "resource must be rejected"
-        );
-    }
-
-    /// The parser and the published schema agree on which `resource` names are valid, and the
-    /// parser keeps the name.
-    ///
-    /// Only Unix supports resources (see ADR 6).
-    #[cfg(unix)]
-    #[test]
-    fn resource_names_match_the_published_schema() -> eyre::Result<()> {
-        let schema: serde_json::Value =
-            serde_json::from_str(include_str!("../../../../micromux.schema.json"))?;
-        let schema = jsonschema::options()
-            .with_draft(jsonschema::Draft::Draft7)
-            .build(&schema)?;
-        let check = |resource: &str, accepted: bool| -> eyre::Result<()> {
-            let yaml = indoc::formatdoc!(
-                "
-                    version: 1
-                    services:
-                      app:
-                        command: \"true\"
-                        resource: {resource}
-                "
-            );
-            let mut diagnostics: Vec<Diagnostic<usize>> = Vec::new();
-            let parsed = config::from_str(&yaml, Path::new("."), 0, None, &mut diagnostics);
-            let document: serde_json::Value = serde_yaml::from_str(&yaml)?;
-            eyre::ensure!(
-                parsed.is_ok() == accepted,
-                "the parser disagrees about `{resource}`"
-            );
-            eyre::ensure!(
-                schema.validate(&document).is_ok() == accepted,
-                "the schema disagrees about `{resource}`"
-            );
-            if let Ok(parsed) = parsed {
-                let parsed = parsed
-                    .config
-                    .services
-                    .values()
-                    .next()
-                    .and_then(|service| service.resource.as_ref())
-                    .map(|resource| resource.inner.clone());
-                eyre::ensure!(parsed.as_deref() == Some(resource), "lost `{resource}`");
+    cfg_select! {
+        unix => {
+            /// The parser and the published schema agree on which `resource` names are valid, and
+            /// the parser keeps the name.
+            ///
+            /// Only Unix supports resources (see ADR 6).
+            #[test]
+            fn resource_names_match_the_published_schema() -> eyre::Result<()> {
+                let schema: serde_json::Value =
+                    serde_json::from_str(include_str!("../../../../micromux.schema.json"))?;
+                let schema = jsonschema::options()
+                    .with_draft(jsonschema::Draft::Draft7)
+                    .build(&schema)?;
+                let check = |resource: &str, accepted: bool| -> eyre::Result<()> {
+                    let yaml = indoc::formatdoc!(
+                        r#"
+                            version: 1
+                            services:
+                              app:
+                                command: "true"
+                                resource: {resource}
+                        "#
+                    );
+                    let mut diagnostics: Vec<Diagnostic<usize>> = Vec::new();
+                    let parsed = config::from_str(&yaml, Path::new("."), 0, None, &mut diagnostics);
+                    let document: serde_json::Value = serde_yaml::from_str(&yaml)?;
+                    assert_that!(
+                        parsed.is_ok(),
+                        eq(accepted),
+                        "the parser disagrees about `{resource}`"
+                    );
+                    assert_that!(
+                        schema.validate(&document).is_ok(),
+                        eq(accepted),
+                        "the schema disagrees about `{resource}`"
+                    );
+                    if let Ok(parsed) = parsed {
+                        let parsed = parsed
+                            .config
+                            .services
+                            .values()
+                            .next()
+                            .and_then(|service| service.resource.as_ref())
+                            .map(|resource| resource.inner.clone());
+                        assert_that!(parsed.as_deref(), eq(Some(resource)), "lost `{resource}`");
+                    }
+                    Ok(())
+                };
+                check("desktop-app", true)?;
+                check("gpu0", true)?;
+                check("Desktop", false)?;
+                check("-desktop", false)?;
+                check("desk_app", false)?;
+                check(&"a".repeat(64), false)?;
+                Ok(())
             }
-            Ok(())
-        };
-        check("desktop-app", true)?;
-        check("gpu0", true)?;
-        check("Desktop", false)?;
-        check("-desktop", false)?;
-        check("desk_app", false)?;
-        check(&"a".repeat(64), false)?;
-        Ok(())
+        }
+        _ => {
+            /// Without process containment a dead holder's services would outlive its grant, so
+            /// platforms other than Unix reject `resource` (see ADR 6).
+            #[test]
+            fn resources_are_rejected_without_containment() {
+                let mut diagnostics: Vec<Diagnostic<usize>> = Vec::new();
+                let parsed = config::from_str(
+                    indoc::indoc! {r#"
+                        version: 1
+                        services:
+                          app:
+                            command: "true"
+                            resource: desktop-app
+                    "#},
+                    Path::new("."),
+                    0,
+                    None,
+                    &mut diagnostics,
+                );
+                assert_that!(
+                    parsed.err().map(|err| err.to_string()),
+                    some(contains_substring("not supported on this platform")),
+                    "resource must be rejected"
+                );
+            }
+        }
     }
 
     #[test]
@@ -3631,14 +3650,14 @@ mod tests {
     fn dynamic_working_roots_reject_unset_variables() {
         let variable = format!("MICROMUX_UNSET_DYNAMIC_ROOT_{}", std::process::id());
         let yaml = indoc::formatdoc!(
-            "
+            r#"
                 version: 1
                 control:
                   dynamic_services:
                     enabled: true
-                    allowed_working_roots: [\"${{{variable}}}/sandbox\"]
+                    allowed_working_roots: ["${{{variable}}}/sandbox"]
                 services: {{}}
-            "
+            "#
         );
         let mut diagnostics = Vec::new();
 
@@ -3797,13 +3816,13 @@ mod tests {
         }
         for (yaml, expected) in cases {
             let yaml = indoc::formatdoc!(
-                "
+                r#"
                 version: 1
                 {yaml}
                 services:
                   app:
-                    command: [\"true\"]
-            "
+                    command: ["true"]
+            "#
             );
             let result = config::from_str(&yaml, Path::new("."), 0usize, None, &mut Vec::new());
             let message = result.err().map(|err| err.to_string()).unwrap_or_default();
@@ -3893,13 +3912,13 @@ mod tests {
             ),
         ] {
             let yaml = indoc::formatdoc!(
-                "
+                r#"
                 version: 1
                 {yaml}
                 services:
                   app:
-                    command: [\"true\"]
-            "
+                    command: ["true"]
+            "#
             );
             let mut diagnostics = Vec::new();
             let result = config::from_str(&yaml, Path::new("."), 0usize, None, &mut diagnostics);

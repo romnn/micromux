@@ -885,10 +885,10 @@ mod tests {
 
     #[test]
     fn dotenv_strips_inline_comments_outside_quotes() -> eyre::Result<()> {
-        let env = parse_dotenv(indoc::indoc! {"
+        let env = parse_dotenv(indoc::indoc! {r#"
             FOO=bar # comment
-            BAR=\"x # y\" # z
-        "})?;
+            BAR="x # y" # z
+        "#})?;
         assert_eq!(env.inner.get("FOO").map(RawValue::as_str), Some("bar"));
         assert_eq!(env.inner.get("BAR").map(RawValue::as_str), Some("x # y"));
         Ok(())
@@ -899,9 +899,9 @@ mod tests {
         let env = parse_dotenv("A=\"x\\n\\\"y\\\"\\\\z\"\n")?;
         assert_eq!(
             env.inner.get("A").map(RawValue::as_str),
-            Some(indoc::indoc! {"
+            Some(indoc::indoc! {r#"
                 x
-                \"y\"\\z"})
+                "y"\z"#})
         );
         Ok(())
     }
@@ -935,12 +935,12 @@ mod tests {
 
     #[test]
     fn dotenv_stray_quote_does_not_disable_comment_stripping() -> eyre::Result<()> {
-        let env = parse_dotenv(indoc::indoc! {"
+        let env = parse_dotenv(indoc::indoc! {r#"
             FOO=don't # comment
-            PRICE=5\" # usd
-        "})?;
+            PRICE=5" # usd
+        "#})?;
         assert_eq!(env.inner.get("FOO").map(RawValue::as_str), Some("don't"));
-        assert_eq!(env.inner.get("PRICE").map(RawValue::as_str), Some("5\""));
+        assert_eq!(env.inner.get("PRICE").map(RawValue::as_str), Some(r#"5""#));
         Ok(())
     }
 
@@ -996,28 +996,30 @@ mod tests {
         "plain",
         " padded ",
         "it's",
-        "say \"hi\" now",
-        "\"quoted\"",
-        "ends in a quote\"",
-        "\\\"",
+        r#"say "hi" now"#,
+        r#""quoted""#,
+        r#"ends in a quote""#,
+        r#"\""#,
         "$HOME",
         "${HOME}",
         "${HOME:-default}",
         "$$",
-        "\\$HOME",
+        r"\$HOME",
         "cost: 5$",
         "$(date)",
-        "C:\\new\\table",
-        "\\\\ in the middle",
+        r"C:\new\table",
+        r"\\ in the middle",
         indoc::indoc! {r"
             line
             break"},
-        "crlf\r\nbreak",
-        "trailing newline\n",
         indoc::indoc! {"
+            crlf\r
+            break"},
+        "trailing newline\n",
+        indoc::indoc! {r#"
             newline
-            then a quote\""},
-        "\\n is no newline",
+            then a quote""#},
+        r"\n is no newline",
         "tab\there",
         "carriage\rreturn",
         "# not a comment",
@@ -1026,7 +1028,7 @@ mod tests {
         "postgres://user:p@ss@127.0.0.1:5432/db?sslmode=disable",
         "ünïcödé ✓",
         "'single'",
-        "{\"json\": \"value\"}",
+        r#"{"json": "value"}"#,
     ];
 
     #[test]
@@ -1047,12 +1049,12 @@ mod tests {
             ("URL", "postgres://u:p@127.0.0.1:${PORT}/db"),
             (
                 "ESCAPED",
-                indoc::indoc! {"
-                a\"b\\c
-                d$e"},
+                indoc::indoc! {r#"
+                a"b\c
+                d$e"#},
             ),
             ("RAW", "tab\tand\rcarriage"),
-            ("ENDS_IN_QUOTE", "--flag=\"x\""),
+            ("ENDS_IN_QUOTE", r#"--flag="x""#),
         ])?;
 
         assert_eq!(
@@ -1076,10 +1078,15 @@ mod tests {
         let result = to_dotenv([
             ("NOT-SHELL", "x"),
             ("1A", "x"),
-            ("ENDS_IN_BACKSLASH", "secret\\"),
-            ("BOTH_QUOTES", "secret's \"x\""),
+            ("ENDS_IN_BACKSLASH", r"secret\"),
+            ("BOTH_QUOTES", r#"secret's "x""#),
             // godotenv would turn the single-quoted CRLF into a bare LF.
-            ("CRLF_ENDS_IN_QUOTE", "secret\r\nbreak\""),
+            (
+                "CRLF_ENDS_IN_QUOTE",
+                indoc::indoc! {"
+                    secret\r
+                    break\""},
+            ),
             ("KEPT", "x"),
         ]);
 
@@ -1351,8 +1358,8 @@ mod tests {
             while let Some(ch) = chars.next() {
                 let replacement = match (ch, chars.peek().copied()) {
                     ('\\', Some('$')) => "$$",
-                    ('\\', Some('"')) => "\"",
-                    ('\\', Some('\\')) => "\\",
+                    ('\\', Some('"')) => r#"""#,
+                    ('\\', Some('\\')) => r"\",
                     ('\\', Some('n')) => "\n",
                     ('\\', Some('r')) => "\r",
                     ('\\', Some('t')) => "\t",

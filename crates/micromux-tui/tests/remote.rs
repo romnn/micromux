@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use color_eyre::eyre::{self, OptionExt as _};
+use googletest::prelude::*;
 use micromux::CancellationToken;
 use micromux_control::{ControlEndpoint, ControlServer, SessionIdentity, bind};
 use micromux_tui::RemoteSource;
@@ -106,17 +107,19 @@ fn build_session(dir: &Path, yaml: &str) -> eyre::Result<Session> {
     })
 }
 
-async fn wait_for_running(source: &RemoteSource) -> eyre::Result<u64> {
+async fn wait_for_running(source: &RemoteSource) -> u64 {
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
         if let Some(snapshot) = source.service("svc")
             && snapshot.execution == micromux::Execution::Running
         {
-            return Ok(snapshot.run_generation);
+            return snapshot.run_generation;
         }
-        if Instant::now() >= deadline {
-            eyre::bail!("remote source did not observe a running service");
-        }
+        assert_that!(
+            Instant::now(),
+            lt(deadline),
+            "remote source did not observe a running service"
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
@@ -138,13 +141,15 @@ async fn remote_source_observes_logs_and_restart_generation() -> eyre::Result<()
         {
             break line.line;
         }
-        if Instant::now() >= deadline {
-            eyre::bail!("remote source did not observe the service log");
-        }
+        assert_that!(
+            Instant::now(),
+            lt(deadline),
+            "remote source did not observe the service log"
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     };
 
-    let initial_generation = wait_for_running(&source).await?;
+    let initial_generation = wait_for_running(&source).await;
     source.restart("svc".to_string());
 
     let deadline = Instant::now() + Duration::from_secs(3);
@@ -163,9 +168,11 @@ async fn remote_source_observes_logs_and_restart_generation() -> eyre::Result<()
             assert!(!lines.iter().any(|line| line.line == initial_line));
             break;
         }
-        if Instant::now() >= deadline {
-            eyre::bail!("remote source did not observe the restart generation");
-        }
+        assert_that!(
+            Instant::now(),
+            lt(deadline),
+            "remote source did not observe the restart generation"
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
@@ -182,7 +189,7 @@ async fn remote_terminal_types_into_and_resizes_the_service() -> eyre::Result<()
     let session = build_session(dir.path(), INTERACTIVE_YAML)?;
     let source = RemoteSource::connect(session.endpoint.clone(), std::env::current_dir()?).await?;
     let terminal = source.terminal();
-    wait_for_running(&source).await?;
+    wait_for_running(&source).await;
 
     assert!(terminal.try_resize(120, 33));
     // The resize and the input travel separately, so keep typing until a line reports the size.
@@ -200,9 +207,11 @@ async fn remote_terminal_types_into_and_resizes_the_service() -> eyre::Result<()
         if echoed && resized {
             break;
         }
-        if Instant::now() >= deadline {
-            eyre::bail!("the service did not report the forwarded input and size");
-        }
+        assert_that!(
+            Instant::now(),
+            lt(deadline),
+            "the service did not report the forwarded input and size"
+        );
     }
 
     source.cancel();
@@ -215,15 +224,17 @@ async fn wait_for_logs<T>(
     source: &RemoteSource,
     timeout: Duration,
     check: impl Fn(&micromux::LogsSince) -> Option<T>,
-) -> eyre::Result<T> {
+) -> T {
     let deadline = Instant::now() + timeout;
     loop {
         if let Some(found) = source.logs_since("svc", 0).as_ref().and_then(&check) {
-            return Ok(found);
+            return found;
         }
-        if Instant::now() >= deadline {
-            eyre::bail!("the mirror did not show the expected logs");
-        }
+        assert_that!(
+            Instant::now(),
+            lt(deadline),
+            "the mirror did not show the expected logs"
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
@@ -256,7 +267,7 @@ async fn a_replaced_session_instance_is_mirrored_as_a_new_log_stream() -> eyre::
             .find(|line| line.line.contains("attached-line"))
             .map(|line| line.line.clone())
     })
-    .await?;
+    .await;
     let stream = source
         .logs_since("svc", 0)
         .ok_or_eyre("the service is mirrored")?
@@ -274,7 +285,7 @@ async fn a_replaced_session_instance_is_mirrored_as_a_new_log_stream() -> eyre::
                 .any(|line| line.line.contains("attached-line") && line.line != initial_line);
         replaced.then(|| logs.lines.clone())
     })
-    .await?;
+    .await;
     assert!(!lines.iter().any(|line| line.line == initial_line));
 
     source.cancel();
@@ -301,9 +312,11 @@ async fn detach_after_resolution_leaves_the_session_running() -> eyre::Result<()
     )
     .await?;
     let source = RemoteSource::connect(resolved.endpoint, std::env::current_dir()?).await?;
-    wait_for_running(&source).await?;
+    wait_for_running(&source).await;
 
     source.cancel();
+    // The source goes, and its connection with it.
+    // ast-grep-ignore: no-explicit-drop
     drop(source);
     tokio::time::sleep(Duration::from_millis(50)).await;
 

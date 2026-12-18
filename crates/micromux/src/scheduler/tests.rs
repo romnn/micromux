@@ -3,6 +3,7 @@ use crate::config;
 use crate::service::Service;
 use crate::test_util::{service_config, spanned_string, unique_tmp_dir};
 use color_eyre::eyre;
+use googletest::prelude::*;
 use indoc::indoc;
 use std::assert_matches;
 use std::fs;
@@ -351,7 +352,7 @@ async fn assert_dynamic_creation_and_idempotency(harness: &Harness) -> eyre::Res
         snapshot.execution == Execution::Running && snapshot.run_generation == 1
     })
     .await?;
-    wait_for_log(&harness.reader, "debug", "dynamic").await?;
+    wait_for_log(&harness.reader, "debug", "dynamic").await;
 
     let replay = dynamic_accepted(harness.control.start_dynamic(Caller::Local, params).await)?;
     assert!(replay.idempotent_replay);
@@ -419,14 +420,21 @@ async fn assert_dynamic_retirement(harness: &Harness) -> eyre::Result<()> {
         .map_err(|_| eyre::eyre!("scheduler stopped"))?;
     assert!(matches!(restart, Err(CommandRejection::InvalidState(_))));
 
-    let events = harness.reader.events("debug", None, None).0;
-    for kind in [
-        ServiceEventKind::Created,
-        ServiceEventKind::Replaced,
-        ServiceEventKind::Retired,
-    ] {
-        assert!(events.iter().any(|event| event.kind == kind));
-    }
+    let kinds: Vec<_> = harness
+        .reader
+        .events("debug", None, None)
+        .0
+        .iter()
+        .map(|event| event.kind)
+        .collect();
+    assert_that!(
+        kinds,
+        contains_each![
+            eq(&ServiceEventKind::Created),
+            eq(&ServiceEventKind::Replaced),
+            eq(&ServiceEventKind::Retired),
+        ]
+    );
     Ok(())
 }
 
@@ -473,17 +481,15 @@ where
             return Ok(snapshot);
         }
         if tokio::time::Instant::now() >= deadline {
+            // An error, unlike a panic, lets callers stop the session before they fail.
+            // ast-grep-ignore: no-eyre-bail-assertion-in-test-files
             eyre::bail!("timed out waiting for a condition on `{id}`");
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
 
-async fn wait_for_log(
-    reader: &crate::model::SessionModelReader,
-    id: &str,
-    needle: &str,
-) -> eyre::Result<()> {
+async fn wait_for_log(reader: &crate::model::SessionModelReader, id: &str, needle: &str) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
         if reader
@@ -491,11 +497,13 @@ async fn wait_for_log(
             .iter()
             .any(|line| line.line.contains(needle))
         {
-            return Ok(());
+            return;
         }
-        if tokio::time::Instant::now() >= deadline {
-            eyre::bail!("timed out waiting for `{needle}` in `{id}` logs");
-        }
+        assert_that!(
+            tokio::time::Instant::now(),
+            lt(deadline),
+            "timed out waiting for `{needle}` in `{id}` logs"
+        );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
@@ -503,7 +511,7 @@ async fn wait_for_log(
 async fn wait_for_finished_health_attempt(
     reader: &crate::model::SessionModelReader,
     id: &str,
-) -> eyre::Result<crate::model::HealthAttempt> {
+) -> crate::model::HealthAttempt {
     wait_for_finished_health_attempt_after(reader, id, 0).await
 }
 
@@ -511,7 +519,7 @@ async fn wait_for_finished_health_attempt_after(
     reader: &crate::model::SessionModelReader,
     id: &str,
     after_attempt: u64,
-) -> eyre::Result<crate::model::HealthAttempt> {
+) -> crate::model::HealthAttempt {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
         if let Some(attempt) = reader
@@ -520,11 +528,13 @@ async fn wait_for_finished_health_attempt_after(
             .rev()
             .find(|attempt| attempt.attempt > after_attempt && attempt.result.is_some())
         {
-            return Ok(attempt);
+            return attempt;
         }
-        if tokio::time::Instant::now() >= deadline {
-            eyre::bail!("timed out waiting for a finished healthcheck on `{id}`");
-        }
+        assert_that!(
+            tokio::time::Instant::now(),
+            lt(deadline),
+            "timed out waiting for a finished healthcheck on `{id}`"
+        );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
@@ -1067,7 +1077,7 @@ async fn dynamic_service_create_replace_stop_and_idempotency() -> eyre::Result<(
         snapshot.execution == Execution::Running && snapshot.run_generation == 2
     })
     .await?;
-    wait_for_log(&harness.reader, "debug", "replaced").await?;
+    wait_for_log(&harness.reader, "debug", "replaced").await;
 
     assert_dynamic_retirement(&harness).await?;
 
@@ -1655,9 +1665,11 @@ async fn retired_eviction_keeps_live_dependency_targets() -> eyre::Result<()> {
             assert!(snapshots.iter().any(|snapshot| snapshot.id == newest));
             break;
         }
-        if tokio::time::Instant::now() >= deadline {
-            eyre::bail!("retired dynamic roster did not return to its bounded size");
-        }
+        assert_that!(
+            tokio::time::Instant::now(),
+            lt(deadline),
+            "retired dynamic roster did not return to its bounded size"
+        );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 
@@ -1748,9 +1760,11 @@ async fn retired_eviction_keeps_dependencies_until_their_dependents_are_evicted(
             );
             break;
         }
-        if tokio::time::Instant::now() >= deadline {
-            eyre::bail!("retired dynamic roster did not return to its bounded size");
-        }
+        assert_that!(
+            tokio::time::Instant::now(),
+            lt(deadline),
+            "retired dynamic roster did not return to its bounded size"
+        );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 
@@ -1791,7 +1805,7 @@ async fn retired_eviction_waits_for_slow_processes_and_log_readers() -> eyre::Re
                 )
                 .await,
         )?;
-        wait_for_log(&harness.reader, id, "ready").await?;
+        wait_for_log(&harness.reader, id, "ready").await;
     }
     for id in &retired_ids {
         dynamic_accepted(harness.control.stop_dynamic(Caller::Local, id).await)?;
@@ -1965,16 +1979,13 @@ fn ordered_service_yaml(ids: &[&str]) -> String {
         services:
     "});
     for id in ids {
-        let definition = format!(
-            indoc! {r#"
+        let definition = indoc::formatdoc! {r#"
             {id}:
               command: ["sh", "-c", "echo {id}-ready; sleep 60"]
               healthcheck:
                 test: ["CMD", "true"]
                 interval: 1h
-        "#},
-            id = id
-        );
+        "#};
         for line in definition.lines() {
             yaml.push_str("  ");
             yaml.push_str(line);
@@ -2005,7 +2016,7 @@ async fn reconcile_reorders_running_services_without_replacing_their_state() -> 
         Some(reload_config(&config_path)?),
     );
     for id in ["api", "worker", "query"] {
-        wait_for_log(&harness.reader, id, &format!("{id}-ready")).await?;
+        wait_for_log(&harness.reader, id, &format!("{id}-ready")).await;
         wait_until(&harness.reader, id, |snapshot| {
             snapshot.health == Some(crate::Health::Healthy)
         })
@@ -2224,7 +2235,7 @@ async fn apply_reconcile_and_assert(
             .iter()
             .any(|line| line.line.contains("x-old"))
     );
-    wait_for_log(&harness.reader, "z", "z-new").await?;
+    wait_for_log(&harness.reader, "z", "z-new").await;
     let stale_y = harness
         .reader
         .service("y")
@@ -2240,7 +2251,7 @@ async fn apply_reconcile_and_assert(
             && snapshot.execution == Execution::Running
     })
     .await?;
-    wait_for_log(&harness.reader, "y", "y-new").await?;
+    wait_for_log(&harness.reader, "y", "y-new").await;
 
     fs::write(
         config_path,
@@ -2279,7 +2290,8 @@ async fn apply_reconcile_and_assert(
     })
     .await?;
     assert_eq!(revived_x.origin, OriginKind::Configured);
-    wait_for_log(&harness.reader, "x", "x-revived").await
+    wait_for_log(&harness.reader, "x", "x-revived").await;
+    Ok(())
 }
 
 #[tokio::test]
@@ -2300,8 +2312,8 @@ async fn reconcile_dry_run_and_apply_cover_add_remove_change_reload_and_revival(
     )?;
     let services = services_from_config_path(&config_path)?;
     let harness = spawn_harness(services, Some(reload_config(&config_path)?));
-    wait_for_log(&harness.reader, "x", "x-old").await?;
-    wait_for_log(&harness.reader, "y", "y-old").await?;
+    wait_for_log(&harness.reader, "x", "x-old").await;
+    wait_for_log(&harness.reader, "y", "y-old").await;
     // The output can arrive before the run's start is applied, which sets the pid.
     let before_x = wait_until(&harness.reader, "x", |snapshot| snapshot.pid.is_some()).await?;
     let before_y = wait_until(&harness.reader, "y", |snapshot| snapshot.pid.is_some()).await?;
@@ -2513,13 +2525,13 @@ async fn reconcile_marks_a_changed_env_file_stale() -> eyre::Result<()> {
 /// The config of [`spawn_session_env_file_harness`], whose session-wide `env_file` is `env_file`.
 fn session_env_file_yaml(env_file: &str) -> String {
     indoc::formatdoc!(
-        "
+        r#"
             version: 1
             env_file: {env_file}
             services:
               svc:
-                command: [\"sh\", \"-c\", \"sleep 60\"]
-        "
+                command: ["sh", "-c", "sleep 60"]
+        "#
     )
 }
 
@@ -2690,7 +2702,7 @@ async fn dynamic_services_sit_on_the_loaded_session_env_file() -> eyre::Result<(
     // A FIFO nobody writes blocks whoever opens it for reading.
     fs::remove_file(&file)?;
     let status = std::process::Command::new("mkfifo").arg(&file).status()?;
-    eyre::ensure!(status.success(), "mkfifo failed: {status}");
+    assert_that!(status.success(), eq(true), "mkfifo failed: {status}");
 
     let mut params = dynamic_params("debug", &["sh", "-c", "sleep 60"]);
     params.spec.environment = Some(indexmap::IndexMap::from([
@@ -2794,7 +2806,7 @@ async fn reconcile_applies_log_display_without_a_restart() -> eyre::Result<()> {
     )?;
     let services = services_from_config_path(&config_path)?;
     let harness = spawn_harness(services, Some(reload_config(&config_path)?));
-    wait_for_log(&harness.reader, "svc", "ready").await?;
+    wait_for_log(&harness.reader, "svc", "ready").await;
     // The output can arrive before the run's start is applied, which sets the pid.
     let before = wait_until(&harness.reader, "svc", |snapshot| snapshot.pid.is_some()).await?;
     // The configured settings are visible from the first snapshot on.
@@ -2862,7 +2874,7 @@ async fn reconcile_rejects_dynamic_dependencies_collisions_and_invalid_files_wit
         dir.path().to_path_buf(),
         enabled_dynamic_policy(dir.path())?,
     );
-    wait_for_log(&harness.reader, "svc", "base-running").await?;
+    wait_for_log(&harness.reader, "svc", "base-running").await;
     let mut params = dynamic_params("job", &["sh", "-c", "sleep 60"]);
     params.spec.depends_on = Some(vec![crate::DependencySpec {
         service: "svc".to_string(),
@@ -3016,7 +3028,7 @@ async fn restart_reloads_latest_service_config_before_spawning() -> eyre::Result
     let harness = spawn_harness(services, Some(reload_config(&config_path)?));
     let id = "svc".to_string();
 
-    wait_for_log(&harness.reader, "svc", "old-config").await?;
+    wait_for_log(&harness.reader, "svc", "old-config").await;
     fs::write(&config_path, reload_test_yaml("new-config"))?;
 
     let acks = accepted(harness.control.restart(Caller::Local, &id).await)?;
@@ -3025,7 +3037,7 @@ async fn restart_reloads_latest_service_config_before_spawning() -> eyre::Result
         snapshot.run_generation == 2 && snapshot.execution == Execution::Running
     })
     .await?;
-    wait_for_log(&harness.reader, "svc", "new-config").await?;
+    wait_for_log(&harness.reader, "svc", "new-config").await;
 
     let logs = harness.reader.logs("svc", None);
     assert!(logs.iter().any(|line| line.line.contains("new-config")));
@@ -3048,7 +3060,7 @@ async fn reload_preserves_dynamic_roster_and_rejects_collisions() -> eyre::Resul
         dir.path().to_path_buf(),
         enabled_dynamic_policy(dir.path())?,
     );
-    wait_for_log(&harness.reader, "svc", "old-config").await?;
+    wait_for_log(&harness.reader, "svc", "old-config").await;
     dynamic_accepted(
         harness
             .control
@@ -3065,7 +3077,7 @@ async fn reload_preserves_dynamic_roster_and_rejects_collisions() -> eyre::Resul
 
     fs::write(&config_path, reload_test_yaml("new-config"))?;
     accepted(harness.control.restart(Caller::Local, &"svc".into()).await)?;
-    wait_for_log(&harness.reader, "svc", "new-config").await?;
+    wait_for_log(&harness.reader, "svc", "new-config").await;
     assert!(
         harness
             .reader
@@ -3107,7 +3119,7 @@ async fn restart_rejects_invalid_reloaded_config_without_killing_current_run() -
     let harness = spawn_harness(services, Some(reload_config(&config_path)?));
     let id = "svc".to_string();
 
-    wait_for_log(&harness.reader, "svc", "still-running").await?;
+    wait_for_log(&harness.reader, "svc", "still-running").await;
     let before = wait_until(&harness.reader, "svc", |snapshot| {
         snapshot.run_generation == 1 && snapshot.execution == Execution::Running
     })
@@ -3151,13 +3163,13 @@ async fn automatic_restart_reloads_latest_service_config_before_spawning() -> ey
     let services = services_from_config_path(&config_path)?;
     let harness = spawn_harness(services, Some(reload_config(&config_path)?));
 
-    wait_for_log(&harness.reader, "svc", "old-auto").await?;
+    wait_for_log(&harness.reader, "svc", "old-auto").await;
     fs::write(
         &config_path,
         auto_reload_test_yaml("echo new-auto; sleep 60")?,
     )?;
 
-    wait_for_log(&harness.reader, "svc", "new-auto").await?;
+    wait_for_log(&harness.reader, "svc", "new-auto").await;
     wait_until(&harness.reader, "svc", |snapshot| {
         snapshot.run_generation >= 2 && snapshot.execution == Execution::Running
     })
@@ -3277,7 +3289,7 @@ async fn healthcheck_inherits_environment() -> eyre::Result<()> {
             spanned_string("sh"),
             vec![
                 spanned_string("-c"),
-                spanned_string("[ \"$HC_FOO\" = \"bar\" ]"),
+                spanned_string(r#"[ "$HC_FOO" = "bar" ]"#),
             ],
         ),
         start_delay: None,
@@ -3299,7 +3311,7 @@ async fn healthcheck_inherits_environment() -> eyre::Result<()> {
     services.insert("svc".to_string(), Service::new("svc", config_dir, cfg)?);
     let harness = spawn_harness(services, None);
 
-    let attempt = wait_for_finished_health_attempt(&harness.reader, "svc").await?;
+    let attempt = wait_for_finished_health_attempt(&harness.reader, "svc").await;
     assert_eq!(attempt.result.map(|result| result.success), Some(true));
 
     harness.shutdown.cancel();
@@ -3342,9 +3354,11 @@ async fn service_exit_stops_and_reaps_its_active_healthcheck() -> eyre::Result<(
     let harness = spawn_harness(services, None);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     while !pid_path.exists() {
-        if tokio::time::Instant::now() >= deadline {
-            eyre::bail!("healthcheck did not write its pid");
-        }
+        assert_that!(
+            tokio::time::Instant::now(),
+            lt(deadline),
+            "healthcheck did not write its pid"
+        );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     let pid = fs::read_to_string(&pid_path)?.trim().parse::<i32>()?;
@@ -3392,7 +3406,7 @@ async fn healthcheck_inherits_working_dir() -> eyre::Result<()> {
     services.insert("svc".to_string(), Service::new("svc", &dir, cfg)?);
     let harness = spawn_harness(services, None);
 
-    let attempt = wait_for_finished_health_attempt(&harness.reader, "svc").await?;
+    let attempt = wait_for_finished_health_attempt(&harness.reader, "svc").await;
     assert_eq!(attempt.result.map(|result| result.success), Some(true));
 
     harness.shutdown.cancel();
@@ -3435,7 +3449,7 @@ async fn healthcheck_keeps_working_dir_anchor_after_config_reconciliation() -> e
 
     let services = services_from_config_path(&config_path)?;
     let harness = spawn_harness(services, Some(reload_config(&config_path)?));
-    let initial = wait_for_finished_health_attempt(&harness.reader, "svc").await?;
+    let initial = wait_for_finished_health_attempt(&harness.reader, "svc").await;
     assert_eq!(initial.result.map(|result| result.success), Some(true));
 
     fs::write(&config_path, yaml("after"))?;
@@ -3460,7 +3474,7 @@ async fn healthcheck_keeps_working_dir_anchor_after_config_reconciliation() -> e
         .last()
         .map_or(initial.attempt, |attempt| attempt.attempt);
     let reconciled =
-        wait_for_finished_health_attempt_after(&harness.reader, "svc", watermark).await?;
+        wait_for_finished_health_attempt_after(&harness.reader, "svc", watermark).await;
     assert_eq!(reconciled.result.map(|result| result.success), Some(true));
 
     harness.shutdown.cancel();
@@ -3496,7 +3510,7 @@ async fn healthcheck_spawn_error_emits_log_line() -> eyre::Result<()> {
     services.insert("svc".to_string(), Service::new("svc", config_dir, cfg)?);
     let harness = spawn_harness(services, None);
 
-    let attempt = wait_for_finished_health_attempt(&harness.reader, "svc").await?;
+    let attempt = wait_for_finished_health_attempt(&harness.reader, "svc").await;
     assert!(
         attempt
             .output
@@ -3621,9 +3635,11 @@ async fn shutdown_drains_running_service() -> eyre::Result<()> {
         {
             break pid;
         }
-        if tokio::time::Instant::now() >= deadline {
-            eyre::bail!("service did not write pid file");
-        }
+        assert_that!(
+            tokio::time::Instant::now(),
+            lt(deadline),
+            "service did not write pid file"
+        );
         tokio::time::sleep(Duration::from_millis(10)).await;
     };
 
@@ -3760,9 +3776,11 @@ mod escaped_session {
                 .args(["--exact", HELPER_TEST, "--nocapture", "--test-threads=1"])
                 .env(HELPER_MODE, "spawner")
                 .status()?;
-            if !status.success() {
-                eyre::bail!("escaped-session spawner exited with {status}");
-            }
+            assert_that!(
+                status.success(),
+                eq(true),
+                "escaped-session spawner exited with {status}"
+            );
             // Stay alive so termination has to escalate past the ignored SIGTERM; the
             // writer keeps running independently until the PTY is torn down. The bound
             // is a backstop, far longer than the test needs.
@@ -3780,9 +3798,11 @@ mod escaped_session {
             return Ok(());
         }
 
-        if mode != "writer" {
-            eyre::bail!("unknown escaped-session helper mode `{mode}`");
-        }
+        assert_that!(
+            mode,
+            eq("writer"),
+            "unknown escaped-session helper mode `{mode}`"
+        );
 
         nix::unistd::setsid()?;
         // Bound the writer's lifetime independently of the teardown ladder under test.
@@ -3811,7 +3831,7 @@ mod escaped_session {
         let executable = std::env::current_exe()?.to_string_lossy().into_owned();
         let command_args = [
             "-c",
-            "trap '' TERM; exec \"$@\"",
+            r#"trap '' TERM; exec "$@""#,
             "sh",
             &executable,
             "--exact",
@@ -3850,6 +3870,8 @@ mod escaped_session {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
             while !ready_file.exists() {
                 if tokio::time::Instant::now() >= deadline {
+                    // An error, unlike a panic, lets the test stop the session before it fails.
+                    // ast-grep-ignore: no-eyre-bail-assertion-in-test-files
                     eyre::bail!("escaped-session writer did not become ready");
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -3865,6 +3887,8 @@ mod escaped_session {
             .await?;
             // A prompt restart would mean `SIGTERM` killed the parent before escalation ran.
             if restart_requested_at.elapsed() < Duration::from_millis(500) {
+                // An error, unlike a panic, lets the test stop the session before it fails.
+                // ast-grep-ignore: no-eyre-bail-assertion-in-test-files
                 eyre::bail!("fixture restarted before forced termination could run");
             }
 
@@ -3876,6 +3900,8 @@ mod escaped_session {
                 tokio::time::Instant::now() + POST_EXIT_DRAIN_GRACE + Duration::from_secs(5);
             while !exited_file.exists() {
                 if tokio::time::Instant::now() >= deadline {
+                    // An error, unlike a panic, lets the test stop the session before it fails.
+                    // ast-grep-ignore: no-eyre-bail-assertion-in-test-files
                     eyre::bail!("escaped-session writer retained the slave PTY after restart");
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -3985,6 +4011,8 @@ mod escaped_descendants {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         while !(ready.exists() && pid_file.exists()) {
             if tokio::time::Instant::now() >= deadline {
+                // An error, unlike a panic, lets callers stop the session before they fail.
+                // ast-grep-ignore: no-eyre-bail-assertion-in-test-files
                 eyre::bail!("escapee fixture did not become ready");
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -4025,7 +4053,11 @@ mod escaped_descendants {
         kill_best_effort(escapee);
         let _ = fs::remove_dir_all(&fixture_dir);
         scheduler_result??;
-        eyre::ensure!(gone, "escapee {escapee} survived session shutdown");
+        assert_that!(
+            gone,
+            eq(true),
+            "escapee {escapee} survived session shutdown"
+        );
         Ok(())
     }
 
@@ -4055,6 +4087,8 @@ mod escaped_descendants {
                 snapshot.run_generation >= 2 && snapshot.execution == Execution::Running
             })
             .await?;
+            // An error, unlike a panic, lets the test stop the session before it fails.
+            // ast-grep-ignore: no-eyre-ensure-in-test-files
             eyre::ensure!(
                 wait_until_gone(first).await,
                 "generation 1 escapee {first} survived into generation 2"
@@ -4124,14 +4158,20 @@ mod escaped_descendants {
         };
         let _ = fs::remove_dir_all(&fixture_dir);
         scheduler_result??;
-        eyre::ensure!(escapee_gone, "escapee {escapee} survived session shutdown");
-        eyre::ensure!(
-            worker.is_some(),
+        assert_that!(
+            escapee_gone,
+            eq(true),
+            "escapee {escapee} survived session shutdown"
+        );
+        assert_that!(
+            worker,
+            some(anything()),
             "the escapee never recorded a late-forked worker; the fixture did not \
              exercise the expansion"
         );
-        eyre::ensure!(
+        assert_that!(
             worker_gone,
+            eq(true),
             "late-forked worker {worker:?} survived session shutdown"
         );
         Ok(())
@@ -4180,13 +4220,15 @@ mod escaped_descendants {
         };
         let _ = fs::remove_dir_all(&fixture_dir);
         scheduler_result??;
-        eyre::ensure!(
-            worker.is_some(),
+        assert_that!(
+            worker,
+            some(anything()),
             "the leader {leader} never recorded its TERM-handler helper; the fixture \
              did not exercise the leader-group recovery"
         );
-        eyre::ensure!(
+        assert_that!(
             worker_gone,
+            eq(true),
             "helper {worker:?} forked by the terminating leader survived session shutdown"
         );
         Ok(())
@@ -4229,8 +4271,9 @@ mod escaped_descendants {
         let done = fixture_dir.join("done").exists();
         let _ = fs::remove_dir_all(&fixture_dir);
         scheduler_result??;
-        eyre::ensure!(
+        assert_that!(
             done,
+            eq(true),
             "helper of leader {leader} was killed mid-grace; its cleanup marker never \
              appeared"
         );
@@ -4398,7 +4441,7 @@ async fn stale_log_from_previous_run_is_ignored() -> eyre::Result<()> {
         snapshot.run_generation >= 2 && snapshot.execution == Execution::Running
     })
     .await?;
-    wait_for_log(&harness.reader, "svc", "second-run").await?;
+    wait_for_log(&harness.reader, "svc", "second-run").await;
     tokio::time::sleep(Duration::from_millis(1200)).await;
     assert!(
         !harness
@@ -4441,9 +4484,12 @@ async fn pty_append_records_are_lossless_under_load() -> eyre::Result<()> {
         if logs.len() >= 5000 {
             break logs;
         }
-        if tokio::time::Instant::now() >= deadline {
-            eyre::bail!("expected 5000 log lines, got {}", logs.len());
-        }
+        assert_that!(
+            tokio::time::Instant::now(),
+            lt(deadline),
+            "expected 5000 log lines, got {}",
+            logs.len()
+        );
         tokio::time::sleep(Duration::from_millis(10)).await;
     };
 
@@ -4492,7 +4538,7 @@ async fn repeated_carriage_returns_do_not_emit_blank_records() -> eyre::Result<(
     // `a\r\r\n` carries a redundant carriage return: the cursor is already at column 0, so it must
     // not open a second record. macos ptys emit exactly this, duplicating the CR of a CRLF pair
     // when output-queue backpressure splits the write. `b\n\n` must still keep its blank line.
-    let cfg = service_config("svc", ("sh", &["-c", "printf 'a\\r\\r\\nb\\n\\nc\\n'"]));
+    let cfg = service_config("svc", ("sh", &["-c", r"printf 'a\r\r\nb\n\nc\n'"]));
     let mut services: ServiceMap = ServiceMap::new();
     services.insert("svc".to_string(), Service::new("svc", config_dir, cfg)?);
     let harness = spawn_harness(services, None);
@@ -4508,14 +4554,14 @@ async fn repeated_carriage_returns_do_not_emit_blank_records() -> eyre::Result<(
         if logs.len() >= 4 {
             break logs;
         }
-        if tokio::time::Instant::now() >= deadline {
-            eyre::bail!(
-                "expected 4 records, got {:?}",
-                logs.iter()
-                    .map(|line| line.line.as_str())
-                    .collect::<Vec<_>>()
-            );
-        }
+        assert_that!(
+            tokio::time::Instant::now(),
+            lt(deadline),
+            "expected 4 records, got {:?}",
+            logs.iter()
+                .map(|line| line.line.as_str())
+                .collect::<Vec<_>>()
+        );
         tokio::time::sleep(Duration::from_millis(10)).await;
     };
 
@@ -4542,17 +4588,17 @@ async fn repeated_carriage_returns_do_not_emit_blank_records() -> eyre::Result<(
 async fn carriage_return_records_match_terminal_semantics() -> eyre::Result<()> {
     let cases: &[(&str, &[&str])] = &[
         // A CR re-emitted after a completed `\r\n` pair must not open a blank record.
-        ("printf '559\\n\\r560\\n'", &["559", "560"]),
+        (r"printf '559\n\r560\n'", &["559", "560"]),
         // A leading CR at column 0 is a cursor no-op, not a blank line.
-        ("printf '\\rfoo\\n'", &["foo"]),
+        (r"printf '\rfoo\n'", &["foo"]),
         // Any run of CRs collapses into one record boundary.
-        ("printf 'a\\r\\r\\r\\nb\\n'", &["a", "b"]),
+        (r"printf 'a\r\r\r\nb\n'", &["a", "b"]),
         // Progress-bar rewrites stay separate records (lossless capture, not screen-final state).
-        ("printf 'x\\ry\\rz\\n'", &["x", "y", "z"]),
+        (r"printf 'x\ry\rz\n'", &["x", "y", "z"]),
         // Genuine blank lines (LF-completed) survive, including consecutive ones.
-        ("printf 'a\\n\\n\\nb\\n'", &["a", "", "", "b"]),
+        (r"printf 'a\n\n\nb\n'", &["a", "", "", "b"]),
         // A blank line written explicitly as CRLF pairs survives too.
-        ("printf 'a\\r\\n\\r\\nb\\r\\n'", &["a", "", "b"]),
+        (r"printf 'a\r\n\r\nb\r\n'", &["a", "", "b"]),
     ];
 
     let config_dir = Path::new(".");
@@ -4577,9 +4623,11 @@ async fn carriage_return_records_match_terminal_semantics() -> eyre::Result<()> 
             if lines == *expected {
                 break;
             }
-            if tokio::time::Instant::now() >= deadline {
-                eyre::bail!("{script}: expected {expected:?}, got {lines:?}");
-            }
+            assert_that!(
+                tokio::time::Instant::now(),
+                lt(deadline),
+                "{script}: expected {expected:?}, got {lines:?}"
+            );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
 
@@ -4742,7 +4790,7 @@ async fn enable_after_disable_does_not_clear_logs() -> eyre::Result<()> {
     );
     let harness = spawn_harness(services, None);
 
-    wait_for_log(&harness.reader, "svc", "first-run").await?;
+    wait_for_log(&harness.reader, "svc", "first-run").await;
     accepted(harness.control.disable(Caller::Local, &"svc".into()).await)?;
     wait_until(&harness.reader, "svc", |snapshot| {
         snapshot.desired == Desired::Disabled && snapshot.execution == Execution::Exited
@@ -4912,7 +4960,7 @@ async fn restart_all_skips_disabled_services() -> eyre::Result<()> {
     while tokio::time::Instant::now() < deadline {
         match timeout(Duration::from_millis(100), test_events_rx.recv()).await {
             Ok(Some(Event::Started { service_id })) if service_id == "disabled" => {
-                eyre::bail!("RestartAll restarted a disabled service");
+                eyre::bail!("restarting every service also restarted the disabled one");
             }
             Ok(Some(Event::Started { service_id })) if service_id == "enabled" => {
                 saw_enabled_restart = true;
@@ -5099,7 +5147,7 @@ async fn restart_all_leaves_a_gated_dependent_blocked_with_an_explained_log() ->
         snapshot.execution == Execution::Running
     })
     .await?;
-    wait_for_log(&harness.reader, "app", "app-started").await?;
+    wait_for_log(&harness.reader, "app", "app-started").await;
 
     // Disabling the gate first makes the block permanent, so the assertions below describe the
     // stalled state itself rather than a race against a dependency that is about to come back.
@@ -5146,7 +5194,7 @@ async fn restart_all_leaves_a_gated_dependent_blocked_with_an_explained_log() ->
         snapshot.execution == Execution::Running && snapshot.run_generation == 2
     })
     .await?;
-    wait_for_log(&harness.reader, "app", "app-started").await?;
+    wait_for_log(&harness.reader, "app", "app-started").await;
     assert!(
         !harness
             .reader
@@ -5174,8 +5222,8 @@ async fn emits_log_lines() -> eyre::Result<()> {
     );
     let harness = spawn_harness(services, None);
 
-    wait_for_log(&harness.reader, "svc", "hello").await?;
-    wait_for_log(&harness.reader, "svc", "err").await?;
+    wait_for_log(&harness.reader, "svc", "hello").await;
+    wait_for_log(&harness.reader, "svc", "err").await;
 
     harness.shutdown.cancel();
     harness.handle.await??;
@@ -5185,7 +5233,7 @@ async fn emits_log_lines() -> eyre::Result<()> {
 #[tokio::test]
 async fn non_alt_screen_control_sequences_keep_raw_log_records() -> eyre::Result<()> {
     let json = r#"{"timestamp":"2026-07-01T22:22:21.512105Z","level":"INFO","fields":{"message":"connecting to qdrant","connection_uri":"http://localhost:6334"},"target":"demo_api_service::setup","filename":"services/demo-api-service/src/setup.rs","line_number":234}"#;
-    let command = format!("printf '\\033[2Kbuilding\\r'; printf '%s\\n' '{json}'");
+    let command = format!(r"printf '\033[2Kbuilding\r'; printf '%s\n' '{json}'");
     let config_dir = Path::new(".");
     let mut services: ServiceMap = ServiceMap::new();
     services.insert(
@@ -5198,7 +5246,7 @@ async fn non_alt_screen_control_sequences_keep_raw_log_records() -> eyre::Result
     );
     let harness = spawn_harness(services, None);
 
-    wait_for_log(&harness.reader, "svc", "connecting to qdrant").await?;
+    wait_for_log(&harness.reader, "svc", "connecting to qdrant").await;
     let line = harness
         .reader
         .logs("svc", None)
@@ -5228,7 +5276,7 @@ async fn alt_screen_transitions_classify_bytes_at_the_transition_point() -> eyre
                     "sh",
                     &[
                         "-c",
-                        "printf 'before\\n\\033[?1049hinside\\033[?1049lafter\\n'",
+                        r"printf 'before\n\033[?1049hinside\033[?1049lafter\n'",
                     ],
                 ),
             ),
@@ -5236,7 +5284,7 @@ async fn alt_screen_transitions_classify_bytes_at_the_transition_point() -> eyre
     );
     let harness = spawn_harness(services, None);
 
-    wait_for_log(&harness.reader, "svc", "after").await?;
+    wait_for_log(&harness.reader, "svc", "after").await;
     let logs = harness.reader.logs("svc", None);
     assert!(logs.iter().any(|line| line.line == "before"));
     assert!(logs.iter().any(|line| line.line == "after"));
@@ -5255,7 +5303,7 @@ async fn unterminated_ansi_strings_recover_across_line_breaks() -> eyre::Result<
     let line_breaks = pty::ANSI_SEQUENCE_PAYLOAD_MAX_BYTES + 1;
     // Disable newline translation so each emitted byte advances the filter's recovery bound once.
     let script = format!(
-        "stty -onlcr; printf '\\033]'; i=0; while [ \"$$i\" -lt {line_breaks} ]; do printf '\\n'; i=$((i + 1)); done; printf 'visible\\n'"
+        r#"stty -onlcr; printf '\033]'; i=0; while [ "$$i" -lt {line_breaks} ]; do printf '\n'; i=$((i + 1)); done; printf 'visible\n'"#
     );
     services.insert(
         "svc".to_string(),
@@ -5267,7 +5315,7 @@ async fn unterminated_ansi_strings_recover_across_line_breaks() -> eyre::Result<
     );
     let harness = spawn_harness(services, None);
 
-    wait_for_log(&harness.reader, "svc", "visible").await?;
+    wait_for_log(&harness.reader, "svc", "visible").await;
     let logs = harness.reader.logs("svc", None);
     assert!(logs.iter().any(|line| line.line == "visible"));
     assert!(
@@ -5300,7 +5348,7 @@ async fn child_sees_tty() -> eyre::Result<()> {
     );
     let harness = spawn_harness(services, None);
 
-    wait_for_log(&harness.reader, "svc", "tty").await?;
+    wait_for_log(&harness.reader, "svc", "tty").await;
     assert!(
         harness
             .reader
@@ -5336,7 +5384,7 @@ async fn send_input_reaches_process() -> eyre::Result<()> {
         .terminal
         .prepare_input("svc".to_string(), b"hello\r".to_vec())?;
     harness.terminal.try_send(input)?;
-    wait_for_log(&harness.reader, "svc", "got:hello").await?;
+    wait_for_log(&harness.reader, "svc", "got:hello").await;
 
     harness.shutdown.cancel();
     harness.handle.await??;
@@ -5387,7 +5435,7 @@ async fn input_for_a_replaced_run_is_discarded() -> eyre::Result<()> {
         .terminal
         .prepare_input("svc".to_string(), b"fresh\r".to_vec())?;
     harness.terminal.try_send(fresh)?;
-    wait_for_log(&harness.reader, "svc", "got:fresh").await?;
+    wait_for_log(&harness.reader, "svc", "got:fresh").await;
     assert!(
         !harness
             .reader
@@ -5542,7 +5590,7 @@ async fn resize_all_changes_stty_size_for_new_service() -> eyre::Result<()> {
             rows: 40,
         })
         .await?;
-    wait_for_log(&harness.reader, "app", "40 100").await?;
+    wait_for_log(&harness.reader, "app", "40 100").await;
     let input = harness
         .terminal
         .prepare_input("app".to_string(), b"go\r".to_vec())?;
@@ -5559,9 +5607,11 @@ async fn resize_all_changes_stty_size_for_new_service() -> eyre::Result<()> {
         if count >= 2 {
             break;
         }
-        if tokio::time::Instant::now() >= deadline {
-            eyre::bail!("app did not report the resized PTY twice");
-        }
+        assert_that!(
+            tokio::time::Instant::now(),
+            lt(deadline),
+            "app did not report the resized PTY twice"
+        );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 
@@ -5591,8 +5641,8 @@ async fn services_without_working_dir_run_in_the_config_directory() -> eyre::Res
 
     // The process prints the config directory, and the probe finds the marker next to the config.
     let expected = config_dir.canonicalize()?;
-    wait_for_log(&harness.reader, "svc", expected.to_string_lossy().as_ref()).await?;
-    let attempt = wait_for_finished_health_attempt(&harness.reader, "svc").await?;
+    wait_for_log(&harness.reader, "svc", expected.to_string_lossy().as_ref()).await;
+    let attempt = wait_for_finished_health_attempt(&harness.reader, "svc").await;
     assert_eq!(attempt.result.map(|result| result.success), Some(true));
 
     harness.shutdown.cancel();
@@ -5613,10 +5663,10 @@ async fn programs_with_a_directory_part_run_from_the_working_directory() -> eyre
     fs::create_dir_all(config_dir.join("bin"))?;
     fs::write(
         &script,
-        indoc::indoc! {"
+        indoc::indoc! {r#"
         #!/bin/sh
-        echo \"hello from $0\"
-    "},
+        echo "hello from $0"
+    "#},
     )?;
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
 
@@ -5628,8 +5678,8 @@ async fn programs_with_a_directory_part_run_from_the_working_directory() -> eyre
     let harness = spawn_harness(services, None);
 
     // Both spellings start the script in the config directory.
-    wait_for_log(&harness.reader, "dot", "hello from").await?;
-    wait_for_log(&harness.reader, "nested", "hello from").await?;
+    wait_for_log(&harness.reader, "dot", "hello from").await;
+    wait_for_log(&harness.reader, "nested", "hello from").await;
 
     harness.shutdown.cancel();
     harness.handle.await??;
@@ -5652,7 +5702,7 @@ async fn working_dir_is_used_for_spawn() -> eyre::Result<()> {
     services.insert("svc".to_string(), Service::new("svc", &config_dir, cfg)?);
     let harness = spawn_harness(services, None);
     let expected = work_abs.canonicalize()?;
-    wait_for_log(&harness.reader, "svc", expected.to_string_lossy().as_ref()).await?;
+    wait_for_log(&harness.reader, "svc", expected.to_string_lossy().as_ref()).await;
     assert!(
         harness
             .reader
@@ -5703,7 +5753,7 @@ async fn wait_longer_until<F>(
     reader: &crate::model::SessionModelReader,
     limit: Duration,
     mut predicate: F,
-) -> eyre::Result<crate::model::ServiceSnapshot>
+) -> crate::model::ServiceSnapshot
 where
     F: FnMut(&crate::model::ServiceSnapshot) -> bool,
 {
@@ -5712,11 +5762,13 @@ where
         if let Some(snapshot) = reader.service("svc")
             && predicate(&snapshot)
         {
-            return Ok(snapshot);
+            return snapshot;
         }
-        if tokio::time::Instant::now() >= deadline {
-            eyre::bail!("timed out waiting for a condition on `svc`");
-        }
+        assert_that!(
+            tokio::time::Instant::now(),
+            lt(deadline),
+            "timed out waiting for a condition on `svc`"
+        );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
@@ -5874,14 +5926,14 @@ async fn restarts_wait_for_the_cleanup() -> eyre::Result<()> {
     let starts = dir.path().join("starts");
     // A run reports Running before its shell has written its line, so wait for the line itself:
     // a restart before it would stop the first run before it records that it ran.
-    wait_for_lines(&starts, 1).await?;
+    wait_for_lines(&starts, 1).await;
 
     accepted(harness.control.restart(Caller::Local, &"svc".into()).await)?;
     wait_until(&harness.reader, "svc", |snapshot| {
         snapshot.run_generation == 2 && snapshot.execution == Execution::Running
     })
     .await?;
-    wait_for_lines(&starts, 2).await?;
+    wait_for_lines(&starts, 2).await;
 
     // The second run found the marker the first run's cleanup left.
     assert_eq!(
@@ -5898,17 +5950,17 @@ async fn restarts_wait_for_the_cleanup() -> eyre::Result<()> {
 }
 
 /// Wait until the file at `path` holds at least `lines` lines.
-async fn wait_for_lines(path: &Path, lines: usize) -> eyre::Result<()> {
+async fn wait_for_lines(path: &Path, lines: usize) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     while fs::read_to_string(path).unwrap_or_default().lines().count() < lines {
-        eyre::ensure!(
-            tokio::time::Instant::now() < deadline,
+        assert_that!(
+            tokio::time::Instant::now(),
+            lt(deadline),
             "{} never reached {lines} lines",
             path.display()
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    Ok(())
 }
 
 /// A process that fails on its own still gets its cleanup, and the run keeps reporting the
@@ -6030,7 +6082,7 @@ async fn cleanups_past_their_timeout_are_killed() -> eyre::Result<()> {
     let stopped = wait_longer_until(&harness.reader, Duration::from_secs(20), |snapshot| {
         snapshot.execution == Execution::Exited
     })
-    .await?;
+    .await;
 
     assert_eq!(
         stopped.last_cleanup,
@@ -7000,6 +7052,8 @@ mod reservations {
                 return Ok(snapshot);
             }
             if tokio::time::Instant::now() >= deadline {
+                // An error, unlike a panic, lets callers stop the session before they fail.
+                // ast-grep-ignore: no-eyre-bail-assertion-in-test-files
                 eyre::bail!("timed out waiting for a condition on `{id}`");
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -7023,8 +7077,9 @@ mod reservations {
             {
                 return Ok(());
             }
-            eyre::ensure!(
-                tokio::time::Instant::now() < deadline,
+            assert_that!(
+                tokio::time::Instant::now(),
+                lt(deadline),
                 "`{resource}` is still held by {owner:?}"
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -7174,18 +7229,18 @@ mod reservations {
         let config_path = root.path().join("own").join("micromux.yaml");
         let yaml = |resource: &str| {
             indoc::formatdoc!(
-                "
-                    version: \"1\"
+                r#"
+                    version: "1"
                     services:
                       db:
-                        command: [\"sh\", \"-c\", \"sleep 60\"]
+                        command: ["sh", "-c", "sleep 60"]
                       app:
-                        command: [\"sh\", \"-c\", \"sleep 60\"]
+                        command: ["sh", "-c", "sleep 60"]
                         resource: {resource}
                         depends_on:
                           - name: db
                             condition: healthy
-                "
+                "#
             )
         };
         fs::write(&config_path, yaml("desk"))?;
@@ -7370,8 +7425,9 @@ mod reservations {
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         while !ready_marker.exists() {
-            eyre::ensure!(
-                tokio::time::Instant::now() < deadline,
+            assert_that!(
+                tokio::time::Instant::now(),
+                lt(deadline),
                 "the service never installed its trap"
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -7394,8 +7450,9 @@ mod reservations {
         // The waiter gets the resource only once the run is gone.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         while store(&other)?.poll("desk")?.state != ReservationState::Granted {
-            eyre::ensure!(
-                tokio::time::Instant::now() < deadline,
+            assert_that!(
+                tokio::time::Instant::now(),
+                lt(deadline),
                 "the resource never passed on"
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -7735,12 +7792,12 @@ mod reservations {
         let config_path = dir.path().join("micromux.yaml");
         let yaml = |resource: &str| {
             indoc::formatdoc!(
-                "
-                    version: \"1\"
+                r#"
+                    version: "1"
                     services:
                       app:
-                        command: [\"sh\", \"-c\", \"sleep 60\"]
-                    {resource}"
+                        command: ["sh", "-c", "sleep 60"]
+                    {resource}"#
             )
         };
         fs::write(&config_path, yaml(""))?;
@@ -7830,13 +7887,13 @@ mod reservations {
         let config_path = root.path().join("micromux.yaml");
         let yaml = |command: &str| {
             indoc::formatdoc!(
-                "
-                    version: \"1\"
+                r#"
+                    version: "1"
                     services:
                       app:
-                        command: [\"sh\", \"-c\", \"{command}\"]
+                        command: ["sh", "-c", "{command}"]
                         resource: desk
-                "
+                "#
             )
         };
         fs::write(&config_path, yaml("sleep 60"))?;
@@ -7935,20 +7992,20 @@ mod reservations {
 
     /// Waits up to [`HANDOVER`] until `log` has the line `line`, which a service of
     /// [`logged_app`] writes once its trap is in place.
-    async fn logged(log: &Path, line: &str) -> eyre::Result<()> {
+    async fn logged(log: &Path, line: &str) {
         let deadline = tokio::time::Instant::now() + HANDOVER;
         while !fs::read_to_string(log)
             .unwrap_or_default()
             .lines()
             .any(|logged| logged == line)
         {
-            eyre::ensure!(
-                tokio::time::Instant::now() < deadline,
+            assert_that!(
+                tokio::time::Instant::now(),
+                lt(deadline),
                 "`{line}` never appeared in the log"
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        Ok(())
     }
 
     /// A session that held the resource hands it over without touching its completed setup job,
@@ -8060,13 +8117,13 @@ mod reservations {
             ))
         };
         let one = session("one")?;
-        logged(&log, "start one").await?;
+        logged(&log, "start one").await;
         let two = session("two")?;
         wait_until(&two.reader, "app", |app| app.desired == Desired::Disabled).await?;
         accepted(two.control.enable(Caller::Local, &"app".into()).await)?;
 
         stop(one).await?;
-        logged(&log, "start two").await?;
+        logged(&log, "start two").await;
         let lines = fs::read_to_string(&log)?;
         assert_eq!(
             lines.lines().collect::<Vec<_>>(),
@@ -8150,16 +8207,16 @@ mod reservations {
 
         // Each release passes the resource to the head of the queue, whose `app` starts with no
         // further command, while the session behind it keeps waiting.
-        logged(&log, "start one").await?;
+        logged(&log, "start one").await;
         release(&one, "desk").await?;
-        logged(&log, "start two").await?;
+        logged(&log, "start two").await;
         let waiting = three
             .reader
             .service("app")
             .map(|app| app.waiting_for_resource);
         assert_eq!(waiting, Some(true));
         release(&two, "desk").await?;
-        logged(&log, "start three").await?;
+        logged(&log, "start three").await;
 
         // Every successor started only after its predecessor's teardown and cleanup ended.
         let lines = fs::read_to_string(&log)?;
@@ -8846,6 +8903,8 @@ mod reservations {
             app.execution == Execution::Running
         })
         .await;
+        // The registry lock goes once the start was observed.
+        // ast-grep-ignore: no-explicit-drop
         drop(registry_lock);
 
         started?;
@@ -8890,17 +8949,18 @@ mod launches {
     }
 
     /// Waits for the pid that a process writes to `path`.
-    async fn pid_in(path: &Path) -> eyre::Result<i32> {
+    async fn pid_in(path: &Path) -> i32 {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         loop {
             if let Some(pid) = fs::read_to_string(path)
                 .ok()
                 .and_then(|pid| pid.trim().parse().ok())
             {
-                return Ok(pid);
+                return pid;
             }
-            eyre::ensure!(
-                tokio::time::Instant::now() < deadline,
+            assert_that!(
+                tokio::time::Instant::now(),
+                lt(deadline),
                 "nothing wrote its pid to {}",
                 path.display()
             );
@@ -8981,7 +9041,7 @@ mod launches {
         let pid = runtime.block_on(async {
             let harness = spawn_harness(services, None);
             // The stuck launch spawned its process already, as during a slow `exec`.
-            let pid = pid_in(&pid_file).await?;
+            let pid = pid_in(&pid_file).await;
 
             for id in ["other", "blip"] {
                 let enabled = timeout(
@@ -9034,10 +9094,13 @@ mod launches {
             assert_eq!(metrics.num_alive_tasks(), 0);
             eyre::Ok(pid)
         })?;
+        // The runtime goes, and the run's task with it.
+        // ast-grep-ignore: no-explicit-drop
         drop(runtime);
 
         // The launch gets through only after its run's task is gone, so its process has no
         // owner left but the reaper.
+        // ast-grep-ignore: no-explicit-drop
         drop(stall);
         assert!(
             wait_reaped(pid),
@@ -9052,7 +9115,7 @@ mod launches {
         id: &str,
         limit: Duration,
         mut predicate: impl FnMut(&ServiceEvent) -> bool,
-    ) -> eyre::Result<ServiceEvent> {
+    ) -> ServiceEvent {
         let deadline = tokio::time::Instant::now() + limit;
         loop {
             if let Some(event) = reader
@@ -9061,10 +9124,11 @@ mod launches {
                 .into_iter()
                 .find(&mut predicate)
             {
-                return Ok(event);
+                return event;
             }
-            eyre::ensure!(
-                tokio::time::Instant::now() < deadline,
+            assert_that!(
+                tokio::time::Instant::now(),
+                lt(deadline),
                 "timed out waiting for an event of `{id}`"
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -9085,7 +9149,7 @@ mod launches {
         let harness = spawn_harness(roster([service]), None);
         // The launch is stuck right after its spawn, so its process runs meanwhile; the pid is
         // read before any retry could write its own.
-        let pid = pid_in(&pid_file).await?;
+        let pid = pid_in(&pid_file).await;
 
         // The deadline fails the launch while it is still stuck; the run and its process stay.
         let spawn_failed = wait_for_event(
@@ -9094,7 +9158,7 @@ mod launches {
             pty::LAUNCH_TIMEOUT + Duration::from_secs(5),
             |event| event.kind == ServiceEventKind::SpawnFailed,
         )
-        .await?;
+        .await;
         let pinned = harness
             .reader
             .service("late")
@@ -9122,11 +9186,12 @@ mod launches {
         );
 
         // The late process is torn down, and the attempt closes and backs off.
+        // ast-grep-ignore: no-explicit-drop
         drop(stall);
         let exited = wait_for_event(&harness.reader, "late", Duration::from_secs(5), |event| {
             event.kind == ServiceEventKind::Exited
         })
-        .await?;
+        .await;
         assert!(
             wait_reaped(pid),
             "the attempt closed while its process was left"
@@ -9142,7 +9207,7 @@ mod launches {
         wait_for_event(&harness.reader, "late", Duration::from_secs(5), |event| {
             event.kind == ServiceEventKind::BackoffScheduled && event.run_generation == 1
         })
-        .await?;
+        .await;
 
         harness.shutdown.cancel();
         harness.handle.await??;
@@ -9161,7 +9226,7 @@ mod launches {
             let made = std::process::Command::new("mkfifo")
                 .arg(&files.log)
                 .status()?;
-            eyre::ensure!(made.success(), "cannot make the log a FIFO");
+            assert_that!(made.success(), eq(true), "cannot make the log a FIFO");
             Ok(Self { files })
         }
 
@@ -9219,7 +9284,7 @@ mod launches {
 
         // The process exits on its own, after which its cleanup waits to open its log, and the
         // scheduler learns of the exit meanwhile.
-        let pid = pid_in(&pid_file).await?;
+        let pid = pid_in(&pid_file).await;
         nix::sys::signal::kill(
             nix::unistd::Pid::from_raw(pid),
             nix::sys::signal::Signal::SIGKILL,
@@ -9243,6 +9308,7 @@ mod launches {
             .is_some_and(|app| app.running.is_some());
 
         // The filesystem recovers, and the dependency's run ends.
+        // ast-grep-ignore: no-explicit-drop
         drop(release);
         let held_up = opener
             .join()
@@ -9296,8 +9362,9 @@ mod launches {
         runtime.start_ready(&services, &mut events_rx).await;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         while events_rx.len() < 2 {
-            eyre::ensure!(
-                tokio::time::Instant::now() < deadline,
+            assert_that!(
+                tokio::time::Instant::now(),
+                lt(deadline),
                 "blip never started and exited"
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -9343,7 +9410,7 @@ mod launches {
         // Disabled while its launch is stuck right after the spawn
         let stall = pty::stalls::stall("stuck", pty::stalls::Stage::Spawned);
         runtime.start_ready(&services, &mut events_rx).await;
-        pid_in(&pid_file).await?;
+        pid_in(&pid_file).await;
         accepted(Ok(runtime.apply_disable(
             &services,
             &Caller::Local,
@@ -9355,6 +9422,8 @@ mod launches {
             .get("app")
             .and_then(|app| app.dependency_failure.clone())
             .map(|failure| (failure.service, failure.reason));
+        // Releasing the stall lets the held-up stage go on.
+        // ast-grep-ignore: no-explicit-drop
         drop(stall);
         handle_until(&mut runtime, &services, &mut events_rx, "stuck", |event| {
             matches!(event, ProcessEvent::Exited { .. })
@@ -9403,6 +9472,8 @@ mod launches {
             .get("stuck")
             .and_then(ServiceRuntime::current_run_id);
         let started_early = app_running(&runtime);
+        // Releasing the stall lets the held-up stage go on.
+        // ast-grep-ignore: no-explicit-drop
         drop(stall);
         handle_until(&mut runtime, &services, &mut events_rx, "stuck", |event| {
             matches!(event, ProcessEvent::Started { .. })
@@ -9434,7 +9505,11 @@ mod launches {
         runtime.start_ready(&services, &mut events_rx).await;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         while events_rx.is_empty() {
-            eyre::ensure!(tokio::time::Instant::now() < deadline, "dep never started");
+            assert_that!(
+                tokio::time::Instant::now(),
+                lt(deadline),
+                "dep never started"
+            );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
 
@@ -9508,7 +9583,7 @@ mod launches {
         let services = roster([service]);
         let (mut runtime, mut events_rx) = scheduler(&services);
         runtime.start_ready(&services, &mut events_rx).await;
-        let pid = pid_in(&pid_file).await?;
+        let pid = pid_in(&pid_file).await;
         let terminate = runtime
             .services
             .get("svc")

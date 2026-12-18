@@ -1007,7 +1007,7 @@ mod tests {
 
     #[test]
     fn unknown_error_codes_degrade_without_deserialize_failure() {
-        let code = serde_json::from_str::<ErrorCode>("\"FutureError\"").unwrap();
+        let code = serde_json::from_str::<ErrorCode>(r#""FutureError""#).unwrap();
 
         assert_eq!(code, ErrorCode::Unknown);
     }

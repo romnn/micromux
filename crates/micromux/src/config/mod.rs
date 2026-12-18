@@ -309,11 +309,9 @@ impl Default for UiConfig {
 
 /// Parsed configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
-// `ui_config` predates the other fields and is public API; renaming it to satisfy the
-// suffix-repeats-the-struct-name heuristic is not worth the churn.
 #[expect(
     clippy::struct_field_names,
-    reason = "the public field name predates this lint and renaming it would churn the config API"
+    reason = "`ui_config` predates this lint and is public API"
 )]
 pub struct Config {
     /// Whether to fetch Git context, or `None` to inherit the user setting (enabled by default).
@@ -642,8 +640,8 @@ pub enum InvalidCommandReason {
 /// Errors that can occur while parsing configuration.
 #[derive(thiserror::Error, Debug)]
 pub enum ConfigError {
-    #[error("invalid command {command}: {reason}")]
     /// A command could not be parsed.
+    #[error("invalid command {command}: {reason}")]
     InvalidCommand {
         /// Raw command string.
         command: String,
@@ -652,19 +650,19 @@ pub enum ConfigError {
         /// Span of the command value.
         span: Span,
     },
-    #[error("invalid duration {duration}")]
     /// A duration value could not be parsed.
+    #[error("invalid duration {duration}")]
     InvalidDuration {
         /// Raw duration string.
         duration: String,
         /// Span of the duration value.
         span: Span,
-        #[source]
         /// Underlying parse error.
+        #[source]
         source: humantime::DurationError,
     },
-    #[error("{message}")]
     /// A required mapping key was missing.
+    #[error("{message}")]
     MissingKey {
         /// Missing key.
         key: String,
@@ -673,8 +671,8 @@ pub enum ConfigError {
         /// Span of the mapping where the key is missing.
         span: Span,
     },
-    #[error("{message}")]
     /// A YAML value had an unexpected type.
+    #[error("{message}")]
     UnexpectedType {
         /// User-facing error message.
         message: String,
@@ -685,25 +683,25 @@ pub enum ConfigError {
         /// Span of the offending value.
         span: Span,
     },
-    #[error("{message}")]
     /// A YAML value was syntactically valid but semantically invalid.
+    #[error("{message}")]
     InvalidValue {
         /// User-facing error message.
         message: String,
         /// Span of the offending value.
         span: Span,
     },
-    #[error("{source}")]
     /// A serde-based deserialization error occurred.
+    #[error("{source}")]
     Serde {
-        #[source]
         /// Underlying serde error.
+        #[source]
         source: yaml_spanned::error::SerdeError,
         /// Span of the offending value.
         span: Span,
     },
-    #[error(transparent)]
     /// A YAML parser error occurred.
+    #[error(transparent)]
     Yaml(#[from] yaml_spanned::Error),
 }
 
@@ -995,17 +993,14 @@ mod tests {
     fn git_metadata_settings_agree_in_project_user_and_schema() -> eyre::Result<()> {
         let validator = compiled_schema()?;
         for enabled in [false, true] {
-            let yaml = format!(
-                indoc! {"
+            let yaml = indoc::formatdoc! {"
                 version: 1
                 git:
                   metadata: {enabled}
                 services:
                   app:
                     command: 'true'
-            "},
-                enabled = enabled
-            );
+            "};
             let mut diagnostics = Vec::new();
             let project = super::from_str(&yaml, Path::new("."), 0usize, None, &mut diagnostics)?;
             let user = super::user::parse_user_config(
@@ -1244,15 +1239,15 @@ mod tests {
 
         let config = |strict: bool, mouse: &str| {
             let yaml = indoc::formatdoc!(
-                "
+                r#"
                     version: 1
                     strict: {strict}
                     ui:
                       mouse: {mouse}
                     services:
                       app:
-                        command: \"true\"
-                "
+                        command: "true"
+                "#
             );
             let mut diagnostics = vec![];
             let parsed = super::from_str(&yaml, Path::new("."), 0usize, None, &mut diagnostics);

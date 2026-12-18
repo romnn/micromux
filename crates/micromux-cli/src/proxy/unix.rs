@@ -233,6 +233,7 @@ mod tests {
     use std::time::Duration;
 
     use color_eyre::eyre;
+    use googletest::prelude::*;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
     /// A config whose only route goes to `port`, which `web` lists, or `frontend` once `moved`.
@@ -260,7 +261,13 @@ mod tests {
         let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", proxy_port)).await?;
         stream
             .write_all(
-                format!("GET / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n").as_bytes(),
+                indoc::formatdoc! {"
+                    GET / HTTP/1.1\r
+                    Host: {host}\r
+                    Connection: close\r
+                    \r
+                "}
+                .as_bytes(),
             )
             .await?;
         let mut response = String::new();
@@ -346,7 +353,7 @@ mod tests {
         registration.report_to(handles.session.clone(), shutdown.clone());
         let host = format!("app.{}", mux.session_identity().session_domain());
         let before = get(proxy_port, &host).await?;
-        eyre::ensure!(before.contains("<strong>web</strong>"), "{before}");
+        assert_that!(before, contains_substring("<strong>web</strong>"));
 
         // Move the route's port from `web` to `frontend`.
         std::fs::write(&config_path, config(route_port, true))?;
@@ -364,8 +371,9 @@ mod tests {
             if after.contains("<strong>frontend</strong>") {
                 break;
             }
-            eyre::ensure!(
-                tokio::time::Instant::now() < deadline,
+            assert_that!(
+                tokio::time::Instant::now(),
+                lt(deadline),
                 "the proxy never named the new owner: {after}"
             );
             tokio::time::sleep(Duration::from_millis(20)).await;

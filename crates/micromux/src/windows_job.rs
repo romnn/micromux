@@ -44,6 +44,7 @@ pub(crate) mod tests {
     use std::time::{Duration, Instant};
 
     use color_eyre::eyre;
+    use googletest::prelude::*;
 
     /// The parent, which starts the descendant once the gate exists, or at once without a gate.
     pub(crate) const PARENT_HELPER: &str = "windows_job::tests::job_tree_parent_helper";
@@ -87,9 +88,11 @@ pub(crate) mod tests {
         let deadline = Instant::now() + HELPER_TIMEOUT;
         if let Some(gate) = std::env::var_os(GATE_ENV).map(PathBuf::from) {
             while !gate.exists() {
-                if Instant::now() >= deadline {
-                    eyre::bail!("timed out waiting for the job-assignment gate");
-                }
+                assert_that!(
+                    Instant::now(),
+                    lt(deadline),
+                    "timed out waiting for the job-assignment gate"
+                );
                 std::thread::sleep(Duration::from_millis(10));
             }
         }
@@ -102,9 +105,11 @@ pub(crate) mod tests {
         if std::env::var_os(LEAVE_ENV).is_some() {
             let ready = required_path(READY_FILE_ENV)?;
             while !ready.exists() {
-                if Instant::now() >= deadline {
-                    eyre::bail!("timed out waiting for the descendant");
-                }
+                assert_that!(
+                    Instant::now(),
+                    lt(deadline),
+                    "timed out waiting for the descendant"
+                );
                 std::thread::sleep(Duration::from_millis(10));
             }
             return Ok(());
@@ -159,17 +164,23 @@ pub(crate) mod tests {
             if let Some(status) = parent.try_wait()? {
                 eyre::bail!("the attached parent exited before its descendant was ready: {status}");
             }
-            if Instant::now() >= deadline {
-                eyre::bail!("the attached parent did not create its descendant");
-            }
+            assert_that!(
+                Instant::now(),
+                lt(deadline),
+                "the attached parent did not create its descendant"
+            );
             std::thread::sleep(Duration::from_millis(10));
         }
         // The exclusive handle follows this exact descendant; a numeric PID can be recycled while
         // teardown is still being polled.
-        if std::fs::remove_file(&held_file).is_ok() {
-            eyre::bail!("the descendant did not retain its exclusive file handle");
-        }
+        assert_that!(
+            std::fs::remove_file(&held_file),
+            err(anything()),
+            "the descendant did not retain its exclusive file handle"
+        );
 
+        // Closing the job terminates its process tree.
+        // ast-grep-ignore: no-explicit-drop
         drop(job);
 
         let deadline = Instant::now() + HELPER_TIMEOUT;
@@ -178,9 +189,11 @@ pub(crate) mod tests {
             if !descendant_exited {
                 descendant_exited = std::fs::remove_file(&held_file).is_ok();
             }
-            if Instant::now() >= deadline {
-                eyre::bail!("dropping the job did not terminate the full process tree");
-            }
+            assert_that!(
+                Instant::now(),
+                lt(deadline),
+                "dropping the job did not terminate the full process tree"
+            );
             std::thread::sleep(Duration::from_millis(10));
         }
         Ok(())

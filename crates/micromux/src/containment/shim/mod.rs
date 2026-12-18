@@ -622,7 +622,7 @@ fn stop(
                 Supervisor::Legacy { .. } => supervisor_exits(args.supervisor),
             })
     {
-        let lock = lock.or_else(|| lock_or_report(cleanup));
+        let _lock = lock.or_else(|| lock_or_report(cleanup));
         let log = open_cleanup_log(
             cleanup,
             Some(&crate::cleanup::header(None, &cleanup.command)),
@@ -634,7 +634,6 @@ fn stop(
             log,
             Placement::SharedGroup,
         );
-        drop(lock);
     }
     ended
 }
@@ -717,7 +716,7 @@ fn run_cleanup_only(args: &CleanupOnlyArgs) -> i32 {
     // Adopt the cleanup's orphans, so a timeout still reaches what it detached.
     become_subreaper();
     // Absorbs the stop signal that stopping the cleanup sends to the shim's own group.
-    let (sender, signals) = mpsc::channel();
+    let (sender, _signals) = mpsc::channel();
     if let Err(err) = watch_signals(sender) {
         diagnose!("micromux shim: cannot watch signals: {err}");
         return EXIT_CANNOT_RUN;
@@ -742,8 +741,6 @@ fn run_cleanup_only(args: &CleanupOnlyArgs) -> i32 {
         open_cleanup_log(&args.cleanup, None),
         Placement::SharedGroup,
     );
-    drop(lock);
-    drop(signals);
     status
 }
 

@@ -4,6 +4,7 @@
 use std::time::Duration;
 
 use color_eyre::eyre;
+use googletest::prelude::*;
 use micromux_proxy::protocol::{Registration, RouteTarget};
 use micromux_proxy::{
     PortPreference, ProxyLauncher, ProxyPaths, Registrar, ServeOptions, ensure_proxy, serve,
@@ -121,10 +122,14 @@ fn answer_once(
         let head = read_head(&mut stream).await?;
         stream
             .write_all(
-                format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                indoc::formatdoc! {"
+                    HTTP/1.1 200 OK\r
+                    Content-Length: {}\r
+                    Connection: close\r
+                    \r
+                    {body}",
                     body.len()
-                )
+                }
                 .as_bytes(),
             )
             .await?;
@@ -138,8 +143,13 @@ async fn get_target(proxy_port: u16, host: &str, target: &str) -> eyre::Result<S
     let mut stream = TcpStream::connect(("127.0.0.1", proxy_port)).await?;
     stream
         .write_all(
-            format!("GET {target} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n")
-                .as_bytes(),
+            indoc::formatdoc! {"
+                GET {target} HTTP/1.1\r
+                Host: {host}\r
+                Connection: close\r
+                \r
+            "}
+            .as_bytes(),
         )
         .await?;
     let mut response = String::new();
@@ -156,9 +166,11 @@ async fn read_head(stream: &mut TcpStream) -> eyre::Result<String> {
     let mut head = Vec::new();
     let mut byte = [0u8; 1];
     while !head.ends_with(b"\r\n\r\n") {
-        if stream.read(&mut byte).await? == 0 {
-            eyre::bail!("connection closed before the head ended");
-        }
+        assert_that!(
+            stream.read(&mut byte).await?,
+            not(eq(0)),
+            "connection closed before the head ended"
+        );
         head.push(byte[0]);
     }
     Ok(String::from_utf8(head)?)
@@ -169,8 +181,13 @@ async fn get(proxy_port: u16, host: &str) -> eyre::Result<String> {
     let mut stream = TcpStream::connect(("127.0.0.1", proxy_port)).await?;
     stream
         .write_all(
-            format!("GET /path?q=1 HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n")
-                .as_bytes(),
+            indoc::formatdoc! {"
+                GET /path?q=1 HTTP/1.1\r
+                Host: {host}\r
+                Connection: close\r
+                \r
+            "}
+            .as_bytes(),
         )
         .await?;
     let mut response = String::new();
@@ -362,6 +379,8 @@ async fn upgrades_tunnel_through_stripped_path_routes() -> eyre::Result<()> {
     tokio::time::timeout(Duration::from_secs(5), client.read_exact(&mut echoed)).await??;
     assert_eq!(&echoed, b"ping");
 
+    // Closing the client ends the tunnel, and the upstream with it.
+    // ast-grep-ignore: no-explicit-drop
     drop(client);
     server.await??;
     proxy.shutdown.cancel();
@@ -474,6 +493,8 @@ async fn an_older_proxy_that_cannot_be_verified_is_kept() -> eyre::Result<()> {
         &shutdown,
     )
     .await?;
+    // The session goes before the old proxy.
+    // ast-grep-ignore: no-explicit-drop
     drop(registrar);
     old.abort();
     received.close();
@@ -589,6 +610,7 @@ async fn the_proxy_lists_its_sessions_and_stops_only_when_idle() -> eyre::Result
     assert!(!proxy.task.is_finished());
 
     // Without a session, the proxy stops right away instead of after its idle timeout.
+    // ast-grep-ignore: no-explicit-drop
     drop(registrar);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while ask(&proxy.paths, &ClientMessage::Hello).await?
@@ -600,8 +622,9 @@ async fn the_proxy_lists_its_sessions_and_stops_only_when_idle() -> eyre::Result
             version: Some(env!("CARGO_PKG_VERSION").to_string()),
         })
     {
-        eyre::ensure!(
-            tokio::time::Instant::now() < deadline,
+        assert_that!(
+            tokio::time::Instant::now(),
+            lt(deadline),
             "the session stayed listed"
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -668,6 +691,8 @@ async fn upgrades_become_tunnels() -> eyre::Result<()> {
     tokio::time::timeout(Duration::from_secs(5), client.read_exact(&mut echoed)).await??;
     assert_eq!(&echoed, b"ping");
 
+    // Closing the client ends the tunnel, and the upstream with it.
+    // ast-grep-ignore: no-explicit-drop
     drop(client);
     let head = server.await??;
     // The upstream was asked for the same upgrade.
@@ -736,7 +761,7 @@ async fn overview_reads_the_current_branch_without_reregistering() -> eyre::Resu
     .await?;
     let first = get(proxy.port, "localhost").await?;
     assert!(
-        first.contains("<span class=\"name\">loop1</span>"),
+        first.contains(r#"<span class="name">loop1</span>"#),
         "{first}"
     );
     assert!(first.contains(">feature/first</code>"), "{first}");
@@ -780,14 +805,18 @@ async fn open_echo_tunnel(
     let mut tunnel = TcpStream::connect(("127.0.0.1", proxy_port)).await?;
     tunnel
         .write_all(
-            format!(
-                "GET /socket HTTP/1.1\r\nHost: {host}\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\n"
-            )
+            indoc::formatdoc! {"
+                GET /socket HTTP/1.1\r
+                Host: {host}\r
+                Connection: Upgrade\r
+                Upgrade: echo\r
+                \r
+            "}
             .as_bytes(),
         )
         .await?;
     let switched = read_head(&mut tunnel).await?;
-    eyre::ensure!(switched.starts_with("HTTP/1.1 101"), "{switched}");
+    assert_that!(switched, starts_with("HTTP/1.1 101"));
     Ok((tunnel, echo))
 }
 
@@ -847,8 +876,9 @@ async fn replaced_routes_take_effect_on_the_live_registration() -> eyre::Result<
         if response.contains("<strong>frontend</strong>") {
             break response;
         }
-        eyre::ensure!(
-            tokio::time::Instant::now() < deadline,
+        assert_that!(
+            tokio::time::Instant::now(),
+            lt(deadline),
             "the route never moved: {response}"
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -878,6 +908,8 @@ async fn replaced_routes_take_effect_on_the_live_registration() -> eyre::Result<
     assert_eq!(&echoed, b"ping");
     assert!(!status.has_changed()?, "the registration reconnected");
 
+    // Closing the tunnel ends the echo.
+    // ast-grep-ignore: no-explicit-drop
     drop(tunnel);
     echo.await??;
     proxy.shutdown.cancel();
@@ -911,6 +943,8 @@ async fn routes_end_with_the_registration_and_the_proxy_exits_when_idle() -> eyr
     tokio::time::sleep(IDLE_TIMEOUT * 2).await;
     assert!(!proxy.task.is_finished());
 
+    // The session goes, and its registration with it.
+    // ast-grep-ignore: no-explicit-drop
     drop(registrar);
     // The proxy notices the closed connection and later exits on its own.
     tokio::time::timeout(IDLE_TIMEOUT * 5, proxy.task).await???;
@@ -1073,6 +1107,7 @@ async fn a_port_closes_once_no_session_uses_it() -> eyre::Result<()> {
     assert!(response.starts_with("HTTP/1.1 502"), "{response}");
 
     // Once its last session is gone, the port closes and the rest keep running.
+    // ast-grep-ignore: no-explicit-drop
     drop(two);
     tokio::time::sleep(IDLE_TIMEOUT * 2).await;
     assert!(TcpStream::connect(("127.0.0.1", other.port)).await.is_err());
@@ -1112,6 +1147,7 @@ async fn the_port_the_proxy_started_on_stays_open() -> eyre::Result<()> {
     .await?;
 
     // Long after the start port's only session is gone, the proxy still answers on it.
+    // ast-grep-ignore: no-explicit-drop
     drop(one);
     tokio::time::sleep(IDLE_TIMEOUT * 2).await;
     let response = get(proxy.port, "app.one.localhost").await?;
@@ -1161,6 +1197,8 @@ async fn a_registration_opens_the_port_it_names() -> eyre::Result<()> {
     let response = get(other.port, "app.two.localhost").await?;
     assert!(response.starts_with("HTTP/1.1 502"), "{response}");
 
+    // The session goes before the proxy shuts down.
+    // ast-grep-ignore: no-explicit-drop
     drop(writer);
     proxy.shutdown.cancel();
     proxy.task.await??;
@@ -1246,7 +1284,7 @@ async fn streaming_responses_are_not_buffered() -> eyre::Result<()> {
     let server = tokio::spawn(async move {
         let (mut stream, _) = upstream.accept().await?;
         let head = read_head(&mut stream).await?;
-        eyre::ensure!(head.starts_with("GET /stream HTTP/1.1\r\n"), "{head}");
+        assert_that!(head, starts_with("GET /stream HTTP/1.1\r\n"));
         stream
             .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n6\r\nfirst\n\r\n")
             .await?;
@@ -1266,7 +1304,7 @@ async fn streaming_responses_are_not_buffered() -> eyre::Result<()> {
     let mut buffer = [0u8; 256];
     while !String::from_utf8_lossy(&received).contains("first") {
         let read = tokio::time::timeout(Duration::from_secs(5), client.read(&mut buffer)).await??;
-        eyre::ensure!(read > 0, "the stream ended before the first event");
+        assert_that!(read, gt(0), "the stream ended before the first event");
         received.extend_from_slice(buffer.get(..read).unwrap_or_default());
     }
     finish_tx
@@ -1339,7 +1377,7 @@ async fn chunked_request_bodies_are_forwarded() -> eyre::Result<()> {
             .contains("transfer-encoding: chunked"),
         "{head}"
     );
-    assert!(body.contains("{\"q\":\"x\"}"), "{body}");
+    assert!(body.contains(r#"{"q":"x"}"#), "{body}");
 
     proxy.shutdown.cancel();
     proxy.task.await??;
@@ -1413,7 +1451,7 @@ async fn a_stopped_proxy_frees_its_port_immediately() -> eyre::Result<()> {
 
     // A listener left on the port makes a proxy fail, so the successor's bind above proves the
     // first proxy left none.
-    let leftover = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))?;
+    let _leftover = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))?;
     let refused = serve(options, CancellationToken::new(), |_| {}).await;
     assert!(
         matches!(
@@ -1424,6 +1462,5 @@ async fn a_stopped_proxy_frees_its_port_immediately() -> eyre::Result<()> {
         ),
         "{refused:?}"
     );
-    drop(leftover);
     Ok(())
 }

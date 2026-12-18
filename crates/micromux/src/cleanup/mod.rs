@@ -796,6 +796,8 @@ impl LogMirror {
     /// until that is done.
     pub(crate) async fn finish(self) {
         let Self { stop, ended } = self;
+        // Closing the stop channel asks the mirror to finish.
+        // ast-grep-ignore: no-explicit-drop
         drop(stop);
         if ended.await.is_err() {
             tracing::debug!("the cleanup log's mirror ended early");
@@ -903,6 +905,7 @@ mod tests {
         );
 
         // Releasing the lock ends the wait without a second report.
+        // ast-grep-ignore: no-explicit-drop
         drop(holder);
         tokio::time::timeout(Duration::from_secs(5), wait).await???;
         assert!(waited_rx.recv().await.is_none());
@@ -925,7 +928,6 @@ mod tests {
         )
         .await?;
         assert_eq!(result, Err(CleanupWaitError::Cancelled));
-        drop(holder);
         Ok(())
     }
 
@@ -957,7 +959,6 @@ mod tests {
         assert_eq!(services, vec!["infra".to_string()]);
         assert!(bound >= fallback, "{bound:?}");
         assert_eq!(logs, directory.path());
-        drop(holder);
         Ok(())
     }
 
@@ -994,6 +995,8 @@ mod tests {
             !wait.is_finished(),
             "the wait ended before the holder's deadline"
         );
+        // Releasing the lock ends the wait.
+        // ast-grep-ignore: no-explicit-drop
         drop(holder);
         tokio::time::timeout(Duration::from_secs(5), wait).await???;
 
@@ -1020,7 +1023,6 @@ mod tests {
             matches!(result, Err(CleanupWaitError::TimedOut { .. })),
             "{result:?}"
         );
-        drop(holder);
         Ok(())
     }
 
@@ -1063,13 +1065,13 @@ mod tests {
                 .flat_map(|line| ["    ", line, "\n"])
                 .collect::<String>();
             let yaml = indoc::formatdoc!(
-                "
+                r#"
                     version: 1
                     services:
                       db:
-                        command: [\"true\"]
+                        command: ["true"]
                         stop_grace_period: 30s
-                    {cleanup}"
+                    {cleanup}"#
             );
             Ok(crate::from_str(
                 &yaml,
@@ -1144,6 +1146,8 @@ mod tests {
         script: &str,
         timeout: Duration,
     ) -> eyre::Result<(DirectExit, Duration)> {
+        use googletest::prelude::*;
+
         let mut command = std::process::Command::new("sh");
         command
             .args(["-c", script])
@@ -1152,7 +1156,7 @@ mod tests {
         let child = OwnedChild::spawn(&mut command)?;
         let deadline = Instant::now() + Duration::from_secs(10);
         while !directory.join("ready").exists() {
-            eyre::ensure!(Instant::now() < deadline, "the cleanup never got ready");
+            assert_that!(Instant::now(), lt(deadline), "the cleanup never got ready");
             std::thread::sleep(Duration::from_millis(10));
         }
         let started = Instant::now();
@@ -1220,6 +1224,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_cleanup_only_shim_of_a_lost_run_is_reaped() -> eyre::Result<()> {
+        use googletest::prelude::*;
+
         let directory = tempfile::tempdir()?;
         // `bash` runs this stand-in for the cleanup-only shim as `__shim` from the cleanup's
         // working directory: it records its pid, waits for the go, and runs the cleanup.
@@ -1272,12 +1278,14 @@ mod tests {
             {
                 break pid;
             }
-            eyre::ensure!(Instant::now() < deadline, "the shim never wrote its pid");
+            assert_that!(Instant::now(), lt(deadline), "the shim never wrote its pid");
             std::thread::sleep(Duration::from_millis(10));
         };
 
         // The run's task goes, and the runtime with it, before the go.
+        // ast-grep-ignore: no-explicit-drop
         drop(prepared);
+        // ast-grep-ignore: no-explicit-drop
         drop(runtime);
         let reaped = || {
             nix::sys::signal::kill(nix::unistd::Pid::from_raw(shim), None)

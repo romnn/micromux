@@ -39,12 +39,12 @@ fn a_second_start_for_a_starting_config_fails_at_once() -> eyre::Result<()> {
     let config_path = directory.path().join("micromux.yaml");
     std::fs::write(
         &config_path,
-        indoc::indoc! {"
+        indoc::indoc! {r#"
             version: 1
             services:
               svc:
-                command: [\"sh\", \"-c\", \"exec sleep 300\"]
-        "},
+                command: ["sh", "-c", "exec sleep 300"]
+        "#},
     )?;
 
     // This test process stands in for a shim of a previous session whose cleanup still runs.
@@ -84,7 +84,7 @@ fn a_second_start_for_a_starting_config_fails_at_once() -> eyre::Result<()> {
         if Instant::now() >= deadline {
             second.kill()?;
             second.wait()?;
-            eyre::bail!("the second start did not fail at once");
+            panic!("the second start did not fail at once");
         }
         std::thread::sleep(Duration::from_millis(20));
     };

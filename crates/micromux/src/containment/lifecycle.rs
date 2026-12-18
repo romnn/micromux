@@ -614,8 +614,7 @@ mod tests {
     /// flag, fails the start.
     #[tokio::test]
     async fn a_shim_without_a_report_fails_the_start() -> eyre::Result<()> {
-        let (mut lifecycle, shim) = channel()?;
-        drop(shim);
+        let (mut lifecycle, _) = channel()?;
 
         let error = lifecycle
             .report()
@@ -665,6 +664,8 @@ mod tests {
         lifecycle.request_stop(false);
         let requested = shim.stop_requested();
         let closed_after_request = shim.supervisor_closed();
+        // The supervisor's end of the channel goes, as with its death.
+        // ast-grep-ignore: no-explicit-drop
         drop(lifecycle);
 
         assert!(!requested_before, "a running launch read as stopped");
@@ -716,9 +717,7 @@ mod tests {
 
         // The descriptors below the lowest free one are all open, so a soft limit there leaves
         // no fd to take, as under `EMFILE`.
-        let probe = std::fs::File::open("/dev/null")?;
-        let lowest_free = probe.as_raw_fd();
-        drop(probe);
+        let lowest_free = std::fs::File::open("/dev/null")?.as_raw_fd();
         let limit = getrlimit(Resource::Nofile);
         setrlimit(
             Resource::Nofile,
@@ -743,6 +742,8 @@ mod tests {
     async fn a_report_queued_before_the_exit_is_read_after_it() -> eyre::Result<()> {
         let (mut lifecycle, shim) = channel()?;
         shim.report_failure(Some(&std::io::Error::from_raw_os_error(nix::libc::ENOENT)));
+        // The shim exits after its report.
+        // ast-grep-ignore: no-explicit-drop
         drop(shim);
 
         let error = lifecycle
@@ -757,8 +758,7 @@ mod tests {
     /// A shim that exited without a report reads as one, after its reap too.
     #[tokio::test]
     async fn no_report_after_the_exit_fails_the_start() -> eyre::Result<()> {
-        let (mut lifecycle, shim) = channel()?;
-        drop(shim);
+        let (mut lifecycle, _) = channel()?;
 
         let error = lifecycle
             .report_after_exit()

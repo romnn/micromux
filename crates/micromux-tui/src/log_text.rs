@@ -5,12 +5,12 @@
 //! scrolling, search and mouse selection work the same in either.
 
 use std::collections::HashMap;
-
+use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use ansi_to_tui::IntoText as _;
 use micromux::LogStreamId;
-use ratatui::style::Style;
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 
 use crate::render::log_view::RenderedLineIndex;
@@ -563,30 +563,92 @@ fn tagged_lines(record: TaggedRecord<'_>) -> (RecordKey, Vec<Line<'static>>) {
 /// The lines of a record of one service, drawn in the style `carry` the record before it left
 /// set, as a terminal would, and the style this record leaves set for the next one.
 ///
-/// The parser starts from the default style and patches each escape sequence it reads onto the
-/// style before, so a record parsed on its own and patched onto `carry` gets the styles it would
-/// get parsed after its predecessors.
+/// The parser leaves what a reset turns off unset rather than setting it to a default, so a
+/// record parsed on its own cannot be patched onto `carry` afterwards: its resets would keep the
+/// carried style.
+/// The record is parsed after an escape sequence that sets `carry` instead, so it gets the styles
+/// it would get parsed after its predecessors.
 /// The style it leaves set is read from a probe character on a line of its own after it, which
 /// also catches escape sequences that change the style without printing anything.
 pub(crate) fn parse_carried(text: &str, carry: Style) -> (Vec<Line<'static>>, Style) {
-    let mut lines = parse_ansi(&indoc::formatdoc!(
-        r"
-        {text}
-        {CARRY_PROBE}"
-    ))
-    .lines;
+    let mut input = String::with_capacity(text.len() + 32);
+    if carry != Style::default() {
+        write_escape_sequence(&mut input, carry);
+    }
+    input.push_str(text);
+    input.push('\n');
+    input.push_str(CARRY_PROBE);
+    let mut lines = parse_ansi(&input).lines;
     // The probe's line is the last, drawn in the style the text left set.
-    let probe = lines
+    let left_set = lines
         .pop()
         .and_then(|line| line.spans.first().map(|span| span.style))
         .unwrap_or_default();
-    let left_set = carry.patch(probe);
-    for line in &mut lines {
-        for span in &mut line.spans {
-            span.style = carry.patch(span.style);
+    (lines, left_set)
+}
+
+/// Writes the escape sequence that sets `style`, as the parser produces it, to `out`.
+///
+/// The parser never removes a modifier, so removed modifiers have no code here.
+fn write_escape_sequence(out: &mut String, style: Style) {
+    const MODIFIER_CODES: [(Modifier, u8); 9] = [
+        (Modifier::BOLD, 1),
+        (Modifier::DIM, 2),
+        (Modifier::ITALIC, 3),
+        (Modifier::UNDERLINED, 4),
+        (Modifier::SLOW_BLINK, 5),
+        (Modifier::RAPID_BLINK, 6),
+        (Modifier::REVERSED, 7),
+        (Modifier::HIDDEN, 8),
+        (Modifier::CROSSED_OUT, 9),
+    ];
+    // The leading reset gives every code after it a separator to follow.
+    out.push_str("\x1b[0");
+    for (modifier, code) in MODIFIER_CODES {
+        if style.add_modifier.contains(modifier) {
+            let _ = write!(out, ";{code}");
         }
     }
-    (lines, left_set)
+    if let Some(color) = style.fg {
+        write_color(out, color, 30);
+    }
+    if let Some(color) = style.bg {
+        write_color(out, color, 40);
+    }
+    out.push('m');
+}
+
+/// Writes the code that sets `color` to `out`, in the foreground for `base` 30 or the background
+/// for `base` 40.
+fn write_color(out: &mut String, color: Color, base: u8) {
+    let named = match color {
+        Color::Black => 0,
+        Color::Red => 1,
+        Color::Green => 2,
+        Color::Yellow => 3,
+        Color::Blue => 4,
+        Color::Magenta => 5,
+        Color::Cyan => 6,
+        Color::Gray => 7,
+        Color::Reset => 9,
+        Color::DarkGray => 60,
+        Color::LightRed => 61,
+        Color::LightGreen => 62,
+        Color::LightYellow => 63,
+        Color::LightBlue => 64,
+        Color::LightMagenta => 65,
+        Color::LightCyan => 66,
+        Color::White => 67,
+        Color::Indexed(index) => {
+            let _ = write!(out, ";{};5;{index}", base + 8);
+            return;
+        }
+        Color::Rgb(red, green, blue) => {
+            let _ = write!(out, ";{};2;{red};{green};{blue}", base + 8);
+            return;
+        }
+    };
+    let _ = write!(out, ";{}", base + named);
 }
 
 /// The character [`parse_carried`] reads the style a record leaves set from.
@@ -626,7 +688,7 @@ mod tests {
             Some(Color::Red)
         );
         // A reset that prints nothing still ends the color for the next record.
-        assert_eq!(left_set.fg, Some(Color::Reset));
+        assert_eq!(left_set.fg, None);
         let (lines, _) = parse_carried("", Style::default());
         assert_eq!(lines, vec![Line::default()]);
     }
@@ -640,6 +702,7 @@ mod tests {
             "still bold red",
             "\x1b[22mred\x1b[0m",
             "plain\x1b[44m",
+            "",
             indoc::indoc! {"
                 on blue
                 second row\x1b[0m"},
@@ -654,6 +717,33 @@ mod tests {
             carry = left_set;
         }
         assert_eq!(lines, super::parse_ansi(&records.join("\n")).lines);
+    }
+
+    /// The escape sequence a record is parsed after sets the style it was made from.
+    #[test]
+    fn the_carried_style_reads_back_as_it_was() {
+        let styles = [
+            Style::new().red().on_light_cyan().bold(),
+            Style::new()
+                .dark_gray()
+                .on_white()
+                .dim()
+                .italic()
+                .underlined(),
+            Style::new()
+                .fg(Color::Indexed(200))
+                .bg(Color::Rgb(1, 2, 3))
+                .slow_blink()
+                .rapid_blink()
+                .reversed()
+                .hidden()
+                .crossed_out(),
+            Style::new(),
+        ];
+        for style in styles {
+            let (_, left_set) = parse_carried("", style);
+            assert_eq!(left_set, style);
+        }
     }
 
     #[test]

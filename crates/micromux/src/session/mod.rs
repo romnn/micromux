@@ -736,13 +736,13 @@ mod tests {
 
     fn session_config(yaml: &str) -> color_eyre::eyre::Result<ConfigFile<usize>> {
         let yaml = indoc::formatdoc!(
-            "
+            r#"
             version: 1
             {yaml}
             services:
               app:
-                command: [\"true\"]
-        "
+                command: ["true"]
+        "#
         );
         let mut config = crate::config::from_str(
             &yaml,
@@ -792,13 +792,13 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let registry = PortRegistry::at(directory.path());
         let mut config = crate::config::from_str(
-            indoc::indoc! {"
+            indoc::indoc! {r#"
                 version: 1
                 services:
                   app:
-                    command: [\"true\"]
+                    command: ["true"]
                     resource: desk
-            "},
+            "#},
             Path::new("/projects/one"),
             0usize,
             None,
@@ -876,9 +876,10 @@ mod tests {
         let registry = PortRegistry::at(directory.path());
         let plain = session_config("allocate_ports: [WEB, API]")?;
         let preferring = session_config("allocate_ports: [{ name: WEB, prefer: 3000 }, API]")?;
-        let established = Session::establish(&plain, &registry)?;
-        let api = established.ports().get("API").copied();
-        drop(established);
+        let api = Session::establish(&plain, &registry)?
+            .ports()
+            .get("API")
+            .copied();
 
         let preview = Session::preview(&preferring, &registry);
 

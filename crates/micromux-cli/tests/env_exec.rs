@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use color_eyre::eyre;
+use googletest::prelude::*;
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
 use similar_asserts::assert_eq;
@@ -122,8 +123,9 @@ impl Session {
         // The control endpoint comes up shortly after the process starts.
         let deadline = Instant::now() + Duration::from_secs(30);
         while !run(session.path(), &["ctl", "ls"])?.status.success() {
-            eyre::ensure!(
-                Instant::now() < deadline,
+            assert_that!(
+                Instant::now(),
+                lt(deadline),
                 "the session never answered `ctl ls`"
             );
             std::thread::sleep(Duration::from_millis(50));
@@ -142,7 +144,7 @@ impl Session {
     /// The session's allocated port, as `micromux env NAME` prints it.
     fn port(&self) -> eyre::Result<String> {
         let output = self.run(&["env", "EXEC_TEST_PORT"])?;
-        eyre::ensure!(output.status.success(), "{}", stderr(&output));
+        assert_that!(output.status.success(), eq(true), "{}", stderr(&output));
         Ok(stdout(&output).trim_end().to_string())
     }
 
@@ -232,7 +234,7 @@ fn env_prints_the_session_and_the_service_environment() -> eyre::Result<()> {
     assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
     assert_eq!(stdout(&output), "");
     assert!(
-        stderr(&output).contains("\"NOT-SHELL\""),
+        stderr(&output).contains(r#""NOT-SHELL""#),
         "{}",
         stderr(&output)
     );
@@ -311,7 +313,13 @@ fn exec_runs_the_command_with_the_session_environment() -> eyre::Result<()> {
     let port = session.port()?;
 
     // The exit status passes through.
-    let output = session.run(&["exec", "--", "sh", "-c", "echo \"$EXEC_TEST_PORT\"; exit 7"])?;
+    let output = session.run(&[
+        "exec",
+        "--",
+        "sh",
+        "-c",
+        r#"echo "$EXEC_TEST_PORT"; exit 7"#,
+    ])?;
     assert_eq!(output.status.code(), Some(7), "{}", stderr(&output));
     assert_eq!(stdout(&output), format!("{port}\n"));
     assert_eq!(stderr(&output), "");
@@ -323,7 +331,7 @@ fn exec_runs_the_command_with_the_session_environment() -> eyre::Result<()> {
         "svc",
         "sh",
         "-c",
-        "printf '%s' \"$FROM_ENV_FILE\"",
+        r#"printf '%s' "$FROM_ENV_FILE""#,
     ])?;
     assert!(output.status.success(), "{}", stderr(&output));
     assert_eq!(stdout(&output), "from env file");
@@ -335,7 +343,7 @@ fn exec_runs_the_command_with_the_session_environment() -> eyre::Result<()> {
             "exec",
             "sh",
             "-c",
-            "printf '%s %s' \"$CALLER_ONLY\" \"$EXEC_TEST_PORT\"",
+            r#"printf '%s %s' "$CALLER_ONLY" "$EXEC_TEST_PORT""#,
         ],
     )
     .env("CALLER_ONLY", "kept")
@@ -345,14 +353,14 @@ fn exec_runs_the_command_with_the_session_environment() -> eyre::Result<()> {
     assert_eq!(stdout(&output), format!("kept {port}"));
 
     // Flags after the command name belong to the command.
-    let output = session.run(&["exec", "sh", "-c", "printf '%s' \"$1\"", "sh", "--service"])?;
+    let output = session.run(&["exec", "sh", "-c", r#"printf '%s' "$1""#, "sh", "--service"])?;
     assert!(output.status.success(), "{}", stderr(&output));
     assert_eq!(stdout(&output), "--service");
 
     // Stdin reaches the command.
     let mut child = micromux(
         session.path(),
-        &["exec", "sh", "-c", "read line; printf '%s' \"$line\""],
+        &["exec", "sh", "-c", r#"read line; printf '%s' "$line""#],
     )
     .stdin(Stdio::piped())
     .stdout(Stdio::piped())
@@ -456,7 +464,7 @@ fn a_changed_service_reports_its_running_environment_with_a_note() -> eyre::Resu
         "--",
         "sh",
         "-c",
-        "printf '%s' \"$INLINE\"",
+        r#"printf '%s' "$INLINE""#,
     ])?;
     assert!(output.status.success(), "{}", stderr(&output));
     assert_eq!(stdout(&output), "it's from env file");
@@ -471,7 +479,7 @@ fn ctl_and_env_agree_on_a_changed_env_file() -> eyre::Result<()> {
     let session = Session::start()?;
     let svc_row = |session: &Session| -> eyre::Result<String> {
         let output = session.run(&["ctl", "ls"])?;
-        eyre::ensure!(output.status.success(), "{}", stderr(&output));
+        assert_that!(output.status.success(), eq(true), "{}", stderr(&output));
         stdout(&output)
             .lines()
             .find(|line| line.contains("id=svc "))
@@ -507,7 +515,7 @@ fn ctl_and_env_agree_on_a_changed_env_file() -> eyre::Result<()> {
             assert!(!row.contains("config=stale"), "{row}");
             break;
         }
-        eyre::ensure!(Instant::now() < deadline, "svc never restarted: {row}");
+        assert_that!(Instant::now(), lt(deadline), "svc never restarted: {row}");
         std::thread::sleep(Duration::from_millis(50));
     }
     let output = session.run(&["env", "--service", "svc", "INLINE"])?;
@@ -699,12 +707,16 @@ fn mode(path: &Path) -> eyre::Result<u32> {
 /// The path `micromux env --file` prints, after checking it printed nothing else.
 fn env_file(session: &Session, args: &[&str]) -> eyre::Result<PathBuf> {
     let output = session.run(&[&["env", "--file"], args].concat())?;
-    eyre::ensure!(output.status.success(), "{}", stderr(&output));
+    assert_that!(output.status.success(), eq(true), "{}", stderr(&output));
     let printed = stdout(&output);
     let path = printed
         .strip_suffix('\n')
         .ok_or_else(|| eyre::eyre!("no newline after the path: {printed:?}"))?;
-    eyre::ensure!(!path.contains('\n'), "more than a path: {printed:?}");
+    assert_that!(
+        path.contains('\n'),
+        eq(false),
+        "more than a path: {printed:?}"
+    );
     Ok(PathBuf::from(path))
 }
 
@@ -729,9 +741,9 @@ fn env_file_writes_a_private_dotenv_file_the_session_owns() -> eyre::Result<()> 
     );
     let contents = std::fs::read_to_string(&path)?;
     for line in [
-        format!("EXEC_TEST_PORT=\"{port}\""),
-        format!("SESSION_URL=\"http://127.0.0.1:{port}/\""),
-        "SHARED=\"from session file\"".to_string(),
+        format!(r#"EXEC_TEST_PORT="{port}""#),
+        format!(r#"SESSION_URL="http://127.0.0.1:{port}/""#),
+        r#"SHARED="from session file""#.to_string(),
     ] {
         assert!(
             contents.lines().any(|written| written == line),
@@ -748,7 +760,7 @@ fn env_file_writes_a_private_dotenv_file_the_session_owns() -> eyre::Result<()> 
     assert_ne!(service_path, path);
     assert_eq!(service_path.parent(), path.parent());
     let contents = std::fs::read_to_string(&service_path)?;
-    for line in ["PLAIN=\"plain value\"", "SHARED=\"from session file\""] {
+    for line in [r#"PLAIN="plain value""#, r#"SHARED="from session file""#] {
         assert!(
             contents.lines().any(|written| written == line),
             "{contents}"
@@ -785,9 +797,9 @@ fn env_file_refuses_an_environment_a_reader_would_misread() -> eyre::Result<()> 
     // A value ending in a backslash, which godotenv cannot read back
     std::fs::write(
         session.path().join("session.env"),
-        indoc::indoc! {"
+        indoc::indoc! {r"
             SHARED=edited
-            TRAILING=secret\\
+            TRAILING=secret\
         "},
     )?;
     let output = session.run(&["env", "--file"])?;
@@ -826,11 +838,11 @@ fn the_session_environment_reads_its_env_file_fresh() -> eyre::Result<()> {
     assert_eq!(env_file(&session, &[])?, path);
     let contents = std::fs::read_to_string(&path)?;
     assert!(
-        contents.lines().any(|line| line == "SHARED=\"edited\""),
+        contents.lines().any(|line| line == r#"SHARED="edited""#),
         "{contents}"
     );
     assert!(!contents.contains("SESSION_URL"), "{contents}");
-    let output = session.run(&["exec", "--", "sh", "-c", "printf '%s' \"$ADDED\""])?;
+    let output = session.run(&["exec", "--", "sh", "-c", r#"printf '%s' "$ADDED""#])?;
     assert!(output.status.success(), "{}", stderr(&output));
     assert_eq!(stdout(&output), "since the session started");
 
@@ -898,7 +910,7 @@ fn if_running_skips_only_without_a_session() -> eyre::Result<()> {
             "--",
             "sh",
             "-c",
-            "printf '%s %s' \"${EXEC_TEST_PORT-unset}\" \"$CALLER\"; exit 7",
+            r#"printf '%s %s' "${EXEC_TEST_PORT-unset}" "$CALLER"; exit 7"#,
         ],
     )
     .env("CALLER", "kept")
@@ -924,7 +936,7 @@ fn if_running_skips_only_without_a_session() -> eyre::Result<()> {
         "--",
         "sh",
         "-c",
-        "printf '%s' \"$EXEC_TEST_PORT\"",
+        r#"printf '%s' "$EXEC_TEST_PORT""#,
     ])?;
     assert!(output.status.success(), "{}", stderr(&output));
     assert_eq!(stdout(&output), port);
@@ -995,13 +1007,13 @@ fn if_running_fails_while_a_session_stops() -> eyre::Result<()> {
     )?;
     std::fs::write(
         directory.path().join("micromux.yaml"),
-        indoc::indoc! {"
+        indoc::indoc! {r#"
             version: 1
             services:
               stubborn:
-                command: [\"sh\", \"./stubborn.sh\"]
+                command: ["sh", "./stubborn.sh"]
                 stop_grace_period: 60s
-        "},
+        "#},
     )?;
     let config =
         micromux_control::CanonicalConfigPath::new(directory.path().join("micromux.yaml"))?;
@@ -1018,14 +1030,16 @@ fn if_running_fails_while_a_session_stops() -> eyre::Result<()> {
     while session.run(&["ctl", "ls"])?.status.success()
         || micromux_control::claim_project_at(&claim_lock).is_err()
     {
-        eyre::ensure!(
-            Instant::now() < deadline,
+        assert_that!(
+            Instant::now(),
+            lt(deadline),
             "the stopping session kept its endpoint or its claim"
         );
         std::thread::sleep(Duration::from_millis(20));
     }
-    eyre::ensure!(
-        session.supervisor.try_wait()?.is_none(),
+    assert_that!(
+        session.supervisor.try_wait()?,
+        none(),
         "the session exited before its service stopped"
     );
 

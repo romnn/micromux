@@ -76,9 +76,10 @@ Manual restarts, enables, and due automatic restarts reload the latest `micromux
 > in argv or output are visible to connected clients.
 
 `micromux mcp` writes its log to a file. With `-v` or `--log`, micromux's own targets get more
-verbose, but the MCP SDK's `rmcp` target stays at `info` at most, so its `debug` records of tool
-results, which can hold `get_session_env` values, never reach the log. An explicit `RUST_LOG`
-replaces this default filter, cap included.
+verbose, but the MCP SDK's `rmcp` target stays at `info` at most, so the log never holds tool result
+payloads, which can carry `get_session_env` values. `rmcp` records requests and responses without
+their payloads at `debug`, and the payloads only at `trace`. An explicit `RUST_LOG` replaces this
+default filter, cap included, so `RUST_LOG=rmcp=trace` writes the payloads to the log.
 
 ## In this section
 

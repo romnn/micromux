@@ -561,6 +561,7 @@ async fn run(params: RunParams) {
     });
     // The run has ended, so the resource's fence may go with the handle on its child: at once
     // once the shim was reaped, or with the reaper's reap of a shim that is still there.
+    // ast-grep-ignore: no-explicit-drop
     drop(child);
 }
 
@@ -675,6 +676,8 @@ async fn stop_health_task(service_id: &ServiceID, probe: &mut Option<Probe>) {
     let Some(Probe { task, cancellation }) = probe.take() else {
         return;
     };
+    // Dropping the cancellation guard stops the probe.
+    // ast-grep-ignore: no-explicit-drop
     drop(cancellation);
     if let Err(err) = task.await {
         tracing::warn!(?err, %service_id, "the healthcheck task failed");
@@ -840,6 +843,7 @@ impl Launch {
         *owner = spawned.owner;
         // The terminal hangs up once the child and what it started are gone, which needs the
         // supervisor's slave closed.
+        // ast-grep-ignore: no-explicit-drop
         drop(slave);
         #[cfg(all(test, unix))]
         stalls::wait(&service.id, stalls::Stage::Spawned);

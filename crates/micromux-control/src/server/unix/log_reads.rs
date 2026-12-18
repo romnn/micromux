@@ -1,6 +1,8 @@
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, mpsc};
+use std::sync::{Arc, LazyLock, mpsc};
 use std::time::Duration;
+
+use parking_lot::Mutex;
 
 use crate::{DiskLogReadHealth, ErrorCode, Response};
 
@@ -248,10 +250,7 @@ impl BlockingLogReadPool {
 
 fn worker(receiver: &Mutex<mpsc::Receiver<Job>>, health: &PoolHealth) {
     loop {
-        let job = match receiver.lock() {
-            Ok(receiver) => receiver.recv(),
-            Err(poisoned) => poisoned.into_inner().recv(),
-        };
+        let job = receiver.lock().recv();
         let Ok(job) = job else {
             return;
         };
@@ -261,6 +260,8 @@ fn worker(receiver: &Mutex<mpsc::Receiver<Job>>, health: &PoolHealth) {
             queue_permit,
             state,
         } = job;
+        // The job left the queue, so its slot is free again before the read.
+        // ast-grep-ignore: no-explicit-drop
         drop(queue_permit);
         if state
             .state
@@ -307,10 +308,7 @@ impl PoolRegistry {
         &self,
         start: impl FnOnce() -> std::io::Result<BlockingLogReadPool>,
     ) -> Result<Arc<BlockingLogReadPool>, String> {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self.state.lock();
         if let Some(pool) = &state.pool {
             return Ok(Arc::clone(pool));
         }
@@ -330,10 +328,7 @@ impl PoolRegistry {
     }
 
     fn health(&self, worker_count: usize, queue_capacity: usize) -> DiskLogReadHealth {
-        let state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = self.state.lock();
         state.pool.as_ref().map_or_else(
             || DiskLogReadHealth {
                 initialized: false,
@@ -382,19 +377,14 @@ mod tests {
             let threads = Arc::clone(&threads);
             let response = pool
                 .run(move || {
-                    threads
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .push(std::thread::current().id());
+                    threads.lock().push(std::thread::current().id());
                     Response::ShuttingDown
                 })
                 .await;
             assert_matches!(response, Response::ShuttingDown);
         }
 
-        let threads = threads
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let threads = threads.lock();
         assert_eq!(threads.len(), 2);
         assert_eq!(threads.first(), threads.get(1));
         Ok(())

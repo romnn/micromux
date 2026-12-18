@@ -223,7 +223,7 @@ pub struct DynamicServiceInfo {
 #[derive(JsonSchema)]
 #[expect(
     dead_code,
-    reason = "schema-only shape used by #[schemars(with = \"Option<DurationSchema>\")]"
+    reason = r#"schema-only shape used by #[schemars(with = "Option<DurationSchema>")]"#
 )]
 struct DurationSchema {
     secs: u64,
@@ -1920,35 +1920,35 @@ mod tests {
     #[test]
     fn wire_enums_accept_unknown_unit_variants() {
         assert_eq!(
-            serde_json::from_str::<Desired>("\"Paused\"").unwrap(),
+            serde_json::from_str::<Desired>(r#""Paused""#).unwrap(),
             Desired::Unknown
         );
         assert_eq!(
-            serde_json::from_str::<Execution>("\"Crashed\"").unwrap(),
+            serde_json::from_str::<Execution>(r#""Crashed""#).unwrap(),
             Execution::Unknown
         );
         assert_eq!(
-            serde_json::from_str::<Health>("\"Starting\"").unwrap(),
+            serde_json::from_str::<Health>(r#""Starting""#).unwrap(),
             Health::Unknown
         );
         assert_eq!(
-            serde_json::from_str::<ChangeKind>("\"Metrics\"").unwrap(),
+            serde_json::from_str::<ChangeKind>(r#""Metrics""#).unwrap(),
             ChangeKind::Unknown
         );
         assert_eq!(
-            serde_json::from_str::<OutputStream>("\"Combined\"").unwrap(),
+            serde_json::from_str::<OutputStream>(r#""Combined""#).unwrap(),
             OutputStream::Unknown
         );
         assert_eq!(
-            serde_json::from_str::<OriginKind>("\"Templated\"").unwrap(),
+            serde_json::from_str::<OriginKind>(r#""Templated""#).unwrap(),
             OriginKind::Unknown
         );
         assert_eq!(
-            serde_json::from_str::<RetiredReason>("\"Preempted\"").unwrap(),
+            serde_json::from_str::<RetiredReason>(r#""Preempted""#).unwrap(),
             RetiredReason::Unknown
         );
         assert_eq!(
-            serde_json::from_str::<ServiceEventKind>("\"Migrated\"").unwrap(),
+            serde_json::from_str::<ServiceEventKind>(r#""Migrated""#).unwrap(),
             ServiceEventKind::Unknown
         );
     }
@@ -2046,8 +2046,8 @@ mod tests {
         assert!(value.pointer("/uptime/nanos").is_some());
 
         let schema = serde_json::to_string(&schemars::schema_for!(ServiceSnapshot))?;
-        assert!(schema.contains("\"secs\""));
-        assert!(schema.contains("\"nanos\""));
+        assert!(schema.contains(r#""secs""#));
+        assert!(schema.contains(r#""nanos""#));
         Ok(())
     }
 
@@ -2986,7 +2986,10 @@ mod tests {
         assert!(reader.run_log(&id, 1, None).is_some());
         assert!(spool.exists());
 
+        // The spool goes with the last handle on the model.
+        // ast-grep-ignore: no-explicit-drop
         drop(writer);
+        // ast-grep-ignore: no-explicit-drop
         drop(reader);
 
         assert!(!spool.exists());
@@ -3101,7 +3104,10 @@ mod tests {
         writer.inner.flush_disk();
 
         assert!(!path.exists());
+        // The spool goes with the last handle on the model.
+        // ast-grep-ignore: no-explicit-drop
         drop(reader);
+        // ast-grep-ignore: no-explicit-drop
         drop(writer);
         assert!(!spool.exists());
         Ok(())

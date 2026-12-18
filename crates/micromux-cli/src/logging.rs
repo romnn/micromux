@@ -45,8 +45,9 @@ fn prune_old_rolling_logs(cache_dir: &Path) {
 
 /// The filter used unless `RUST_LOG` replaces it.
 ///
-/// The MCP SDK records tool results at `debug`, and a `get_session_env` result holds environment
-/// values, so its `rmcp` target never logs below `info` however verbose the level.
+/// The MCP SDK records requests and responses at `debug` and their payloads at `trace`, and a
+/// `get_session_env` result holds environment values, so its `rmcp` target never logs below
+/// `info` however verbose the level.
 fn default_log_directive(level: tracing::metadata::Level) -> String {
     let level_name = |level: tracing::metadata::Level| level.to_string().to_ascii_lowercase();
     ["none".to_string()]

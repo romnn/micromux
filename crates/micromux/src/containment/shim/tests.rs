@@ -1,4 +1,5 @@
 use color_eyre::eyre;
+use googletest::prelude::*;
 use similar_asserts::assert_eq;
 
 use super::super::*;
@@ -52,7 +53,7 @@ fn the_shim_launch_marks_fds_only_with_the_feature() -> eyre::Result<()> {
 
     let output = launch.command().output()?;
 
-    eyre::ensure!(output.status.success(), "{output:?}");
+    assert_that!(output.status.success(), eq(true), "{output:?}");
     let expected = if cfg!(feature = "mark-fds-on-every-spawn") {
         "clean\n"
     } else {
@@ -330,17 +331,18 @@ fn own_process(name: &str) -> eyre::Result<std::process::Command> {
 }
 
 /// Waits up to ten seconds for the pid that a process writes to `path`.
-fn pid_in(path: &Path) -> eyre::Result<i32> {
+fn pid_in(path: &Path) -> i32 {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         if let Some(pid) = std::fs::read_to_string(path)
             .ok()
             .and_then(|pid| pid.trim().parse().ok())
         {
-            return Ok(pid);
+            return pid;
         }
-        eyre::ensure!(
-            Instant::now() < deadline,
+        assert_that!(
+            Instant::now(),
+            lt(deadline),
             "{} was never written",
             path.display()
         );
@@ -390,7 +392,7 @@ fn group_stop_in_a_group_the_shim_leads() -> eyre::Result<()> {
         ])
         .current_dir(directory.path());
     let workload = Workload::spawn(&mut command, Placement::OwnGroup)?;
-    pid_in(&directory.path().join("command.pid"))?;
+    pid_in(&directory.path().join("command.pid"));
 
     let ended = stop_group(workload, Signal::SIGTERM, Duration::from_millis(200), None);
 
@@ -432,10 +434,10 @@ fn stop_a_worker_re_parented_away() -> eyre::Result<()> {
         ])
         .current_dir(directory.path());
     let mut workload = Workload::spawn(&mut command, Placement::OwnGroup)?;
-    let worker = pid_in(&directory.path().join("worker.pid"))?;
+    let worker = pid_in(&directory.path().join("worker.pid"));
     let deadline = Instant::now() + Duration::from_secs(10);
     while !workload.has_exited() {
-        eyre::ensure!(Instant::now() < deadline, "the command never exited");
+        assert_that!(Instant::now(), lt(deadline), "the command never exited");
         std::thread::sleep(Duration::from_millis(10));
     }
     // Linux tells the worker's parent; elsewhere the check is left out.
@@ -468,7 +470,7 @@ fn reaped(pid: u32) -> bool {
 fn exited(pid: u32) -> eyre::Result<()> {
     let deadline = Instant::now() + Duration::from_secs(10);
     while !crate::child_process::has_exited(pid)? {
-        eyre::ensure!(Instant::now() < deadline, "{pid} never exited");
+        assert_that!(Instant::now(), lt(deadline), "{pid} never exited");
         std::thread::sleep(Duration::from_millis(10));
     }
     Ok(())
@@ -500,7 +502,7 @@ fn reap_the_children_beside_a_command() -> eyre::Result<()> {
         .args(["-c", "echo $$ > command.pid; exec sleep 60"])
         .current_dir(directory.path());
     let workload = Workload::spawn(&mut command, Placement::OwnGroup)?;
-    let command_pid = u32::try_from(pid_in(&directory.path().join("command.pid"))?)?;
+    let command_pid = u32::try_from(pid_in(&directory.path().join("command.pid")))?;
     // Other children of this process, which stand for orphans the shim adopted: one exits while
     // the command runs, the other after the command exited, which hides it from the waits on
     // Linux until the command's reap.
@@ -560,7 +562,7 @@ fn stop_a_finished_command_in_the_shims_group() -> eyre::Result<()> {
         return Ok(());
     }
     rustix::process::setpgid(None, None)?;
-    let (sender, signals) = mpsc::channel();
+    let (sender, _signals) = mpsc::channel();
     watch_signals(sender)?;
     let mut workload = Workload::spawn(
         &mut std::process::Command::new("true"),
@@ -568,12 +570,11 @@ fn stop_a_finished_command_in_the_shims_group() -> eyre::Result<()> {
     )?;
     let deadline = Instant::now() + Duration::from_secs(10);
     while !workload.has_exited() {
-        eyre::ensure!(Instant::now() < deadline, "the command never exited");
+        assert_that!(Instant::now(), lt(deadline), "the command never exited");
         std::thread::sleep(Duration::from_millis(10));
     }
 
     let ended = stop_group(workload, Signal::SIGTERM, Duration::ZERO, None);
-    drop(signals);
 
     assert!(matches!(ended, Some(Ended::Exited(0))), "{ended:?}");
     Ok(())
@@ -591,7 +592,7 @@ fn a_stop_without_a_process_table_reaches_a_command_that_left_the_shims_group() 
     let status = own_process("stop_a_command_in_a_session_of_its_own")?
         .current_dir(directory.path())
         .status()?;
-    let command = pid_in(&directory.path().join("command.pid"))?;
+    let command = pid_in(&directory.path().join("command.pid"));
     let command_gone = gone(command);
     if !command_gone {
         let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(command), Signal::SIGKILL);
@@ -614,7 +615,7 @@ fn stop_a_command_in_a_session_of_its_own() -> eyre::Result<()> {
         return Ok(());
     }
     rustix::process::setpgid(None, None)?;
-    let (sender, signals) = mpsc::channel();
+    let (sender, _signals) = mpsc::channel();
     watch_signals(sender)?;
     let mut command = std::process::Command::new("perl");
     command.args([
@@ -628,11 +629,10 @@ fn stop_a_command_in_a_session_of_its_own() -> eyre::Result<()> {
         "#},
     ]);
     let workload = Workload::spawn(&mut command, Placement::SharedGroup)?;
-    pid_in(Path::new("command.pid"))?;
+    pid_in(Path::new("command.pid"));
 
     // The kill of the group this process leads ends it.
     stop_group(workload, Signal::SIGTERM, Duration::from_millis(200), None);
-    drop(signals);
     Ok(())
 }
 
@@ -689,7 +689,7 @@ fn stop_watched_command(
         .args(["-c", WATCHED_COMMAND])
         .current_dir(directory.path());
     let workload = Workload::spawn(&mut command, Placement::OwnGroup)?;
-    let member = pid_in(&directory.path().join("member.pid"))?;
+    let member = pid_in(&directory.path().join("member.pid"));
 
     let ended = stop(workload);
     let member_gone = gone(member);
@@ -750,7 +750,7 @@ fn stop_a_group_whose_member_stops_slowly() -> eyre::Result<()> {
         ])
         .current_dir(directory.path());
     let workload = Workload::spawn(&mut command, Placement::OwnGroup)?;
-    let member = pid_in(&directory.path().join("member.pid"))?;
+    let member = pid_in(&directory.path().join("member.pid"));
 
     let ended = stop_group(workload, Signal::SIGTERM, Duration::from_secs(1), None);
     let member_gone = gone(member);
@@ -814,9 +814,9 @@ fn watch_a_command_exit_on_its_own() -> eyre::Result<()> {
         ])
         .current_dir(directory.path());
     let mut workload = Workload::spawn(&mut command, Placement::SharedGroup)?;
-    let command_pid = u32::try_from(pid_in(&directory.path().join("command.pid"))?)?;
-    let member = pid_in(&directory.path().join("member.pid"))?;
-    let daemon = pid_in(&directory.path().join("daemon.pid"))?;
+    let command_pid = u32::try_from(pid_in(&directory.path().join("command.pid")))?;
+    let member = pid_in(&directory.path().join("member.pid"));
+    let daemon = pid_in(&directory.path().join("daemon.pid"));
     // This process's parent stands for the supervisor, which stays alive.
     let parent = rustix::process::getppid().ok_or_else(|| eyre::eyre!("no parent"))?;
     let args = ShimArgs {
@@ -898,7 +898,7 @@ fn stop_beside_a_process_in_a_descendants_group() -> eyre::Result<()> {
         ])
         .current_dir(directory.path());
     let workload = Workload::spawn(&mut command, Placement::OwnGroup)?;
-    let descendant = pid_in(&directory.path().join("descendant.pid"))?;
+    let descendant = pid_in(&directory.path().join("descendant.pid"));
     // The outsider joins the descendant's group, and its parent exits at once, which re-parents
     // it away from this process's tree.
     let mut parent = std::process::Command::new("sh")
@@ -914,7 +914,7 @@ fn stop_beside_a_process_in_a_descendants_group() -> eyre::Result<()> {
         .stderr(Stdio::null())
         .spawn()?;
     parent.wait()?;
-    let outsider = pid_in(&directory.path().join("outsider.pid"))?;
+    let outsider = pid_in(&directory.path().join("outsider.pid"));
 
     let ended = clean_up(Signal::SIGTERM, Duration::from_millis(200), None, workload);
     // A zombie counts as gone.

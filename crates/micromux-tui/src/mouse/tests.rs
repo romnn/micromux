@@ -201,7 +201,7 @@ async fn service_clicks_follow_the_list_when_it_scrolls() -> eyre::Result<()> {
     let mut services = String::new();
     for index in 0..40 {
         writeln!(services, "  svc{index:02}:")?;
-        writeln!(services, "    command: [\"sleep\", \"30\"]")?;
+        writeln!(services, r#"    command: ["sleep", "30"]"#)?;
     }
     let mut app = app(&indoc::formatdoc!(
         r"
@@ -716,7 +716,7 @@ async fn a_second_click_in_a_scrolled_list_picks_the_same_service() -> eyre::Res
     let mut services = String::new();
     for index in 0..40 {
         writeln!(services, "  svc{index:02}:")?;
-        writeln!(services, "    command: [\"sleep\", \"30\"]")?;
+        writeln!(services, r#"    command: ["sleep", "30"]"#)?;
     }
     let mut app = app(&indoc::formatdoc!(
         r"
@@ -821,7 +821,7 @@ async fn a_taller_pane_scrolls_the_services_list_back_up() -> eyre::Result<()> {
     let mut services = String::new();
     for index in 0..40 {
         writeln!(services, "  svc{index:02}:")?;
-        writeln!(services, "    command: [\"sleep\", \"30\"]")?;
+        writeln!(services, r#"    command: ["sleep", "30"]"#)?;
     }
     let mut app = app(&indoc::formatdoc!(
         r"
@@ -1107,7 +1107,7 @@ async fn one_notch_is_one_step_however_many_events_the_terminal_sends() -> eyre:
     let mut services = String::new();
     for index in 0..20 {
         writeln!(services, "  svc{index:02}:")?;
-        writeln!(services, "    command: [\"sleep\", \"30\"]")?;
+        writeln!(services, r#"    command: ["sleep", "30"]"#)?;
     }
     let mut app = app(&indoc::formatdoc!(
         r"
@@ -2134,7 +2134,7 @@ fn shared_app(count: usize) -> eyre::Result<App> {
     let mut services = String::new();
     for index in 0..count {
         writeln!(services, "  svc{index:02}:")?;
-        writeln!(services, "    command: [\"sleep\", \"30\"]")?;
+        writeln!(services, r#"    command: ["sleep", "30"]"#)?;
     }
     let mut app = app(&indoc::formatdoc!(
         r"
