@@ -111,9 +111,7 @@ fn force_kill_reaps_descendants_that_left_the_process_group() -> eyre::Result<()
     if escapees.is_empty() {
         let _ = child.kill();
         let _ = child.wait();
-        // The guard kills the shell before the test fails, which an assertion cannot do.
-        // ast-grep-ignore: no-eyre-bail-assertion-in-test-files
-        eyre::bail!("expected the escaped sleep to appear under the shell");
+        panic!("expected the escaped sleep to appear under the shell");
     }
 
     // The premise of the test is that `killpg` alone cannot reach these; if the
@@ -721,9 +719,7 @@ fn pty_input_write_times_out_when_the_slave_queue_is_full() -> eyre::Result<()> 
         if Instant::now() >= ready_deadline {
             let _ = child.kill();
             let _ = child.wait();
-            // The guard kills the reader before the test fails, which an assertion cannot do.
-            // ast-grep-ignore: no-eyre-bail-assertion-in-test-files
-            eyre::bail!("stalled raw-mode reader did not become ready");
+            panic!("stalled raw-mode reader did not become ready");
         }
         thread::sleep(Duration::from_millis(10));
     }
@@ -795,9 +791,7 @@ fn active_pty_input_retains_its_global_budget_without_blocking_enqueue() -> eyre
         if Instant::now() >= ready_deadline {
             let _ = child.kill();
             let _ = child.wait();
-            // The guard kills the reader before the test fails, which an assertion cannot do.
-            // ast-grep-ignore: no-eyre-bail-assertion-in-test-files
-            eyre::bail!("stalled raw-mode reader did not become ready");
+            panic!("stalled raw-mode reader did not become ready");
         }
         thread::sleep(Duration::from_millis(10));
     }

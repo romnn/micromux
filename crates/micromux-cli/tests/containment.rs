@@ -677,9 +677,7 @@ fn shim_reports_real_time_signal_deaths() -> eyre::Result<()> {
         }
         if Instant::now() >= deadline {
             let _ = shim.kill();
-            // The guard kills the shim before the test fails, which an assertion cannot do.
-            // ast-grep-ignore: no-eyre-bail-assertion-in-test-files
-            eyre::bail!("the shim kept running after its command died");
+            panic!("the shim kept running after its command died");
         }
         std::thread::sleep(Duration::from_millis(20));
     };
@@ -1376,9 +1374,7 @@ fn cleanup_only_shim_kills_a_cleanup_past_its_timeout() -> eyre::Result<()> {
         if Instant::now() >= deadline {
             let _ = kill(Pid::from_raw(-i32::try_from(shim.id())?), Signal::SIGKILL);
             let _ = shim.wait();
-            // The guard kills the shim before the test fails, which an assertion cannot do.
-            // ast-grep-ignore: no-eyre-bail-assertion-in-test-files
-            eyre::bail!("the cleanup-only shim outlived its cleanup's timeout");
+            panic!("the cleanup-only shim outlived its cleanup's timeout");
         }
         std::thread::sleep(Duration::from_millis(20));
     };
