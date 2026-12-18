@@ -240,14 +240,14 @@ async fn until(
 }
 
 /// Waits for the pid that a process writes to `path`.
-async fn pid_in(path: &Path) -> eyre::Result<i32> {
+async fn pid_in(path: &Path) -> i32 {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
         if let Some(pid) = std::fs::read_to_string(path)
             .ok()
             .and_then(|pid| pid.trim().parse().ok())
         {
-            return Ok(pid);
+            return pid;
         }
         assert_that!(
             tokio::time::Instant::now(),
@@ -331,7 +331,7 @@ async fn a_failed_report_after_a_stop_runs_no_cleanup() -> eyre::Result<()> {
     let fixture = Fixture::new()?;
     fixture.hold()?;
     let mut run = run(fixture.service("failed", "sleep 60", "failed")?, true);
-    let shim = pid_in(&fixture.path("shim-pid")).await?;
+    let shim = pid_in(&fixture.path("shim-pid")).await;
 
     run.terminate.cancel();
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -363,7 +363,7 @@ async fn a_started_report_after_a_stop_runs_the_cleanup_once() -> eyre::Result<(
     let fixture = Fixture::new()?;
     fixture.hold()?;
     let mut run = run(fixture.service("started", "sleep 60", "started")?, true);
-    let shim = pid_in(&fixture.path("shim-pid")).await?;
+    let shim = pid_in(&fixture.path("shim-pid")).await;
 
     run.terminate.cancel();
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -397,7 +397,7 @@ async fn a_shim_that_exits_without_a_report_runs_no_cleanup() -> eyre::Result<()
     let mut service = fixture.service("silent", "sleep 60", "none")?;
     service.spec.cleanup = None;
     let mut run = run(service, true);
-    let shim = pid_in(&fixture.path("shim-pid")).await?;
+    let shim = pid_in(&fixture.path("shim-pid")).await;
 
     run.terminate.cancel();
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -458,7 +458,7 @@ async fn start_read_after_the_reap(late: bool) -> eyre::Result<(Vec<ProcessEvent
         true,
         deadline.into(),
     );
-    let shim = pid_in(&fixture.path("shim-pid")).await?;
+    let shim = pid_in(&fixture.path("shim-pid")).await;
 
     // The runtime's one thread stays here until the launch handed its result over, so the
     // runtime polls the run's task before it looks for readiness: the task sees the shim's exit
@@ -528,7 +528,7 @@ async fn a_launch_taken_past_its_deadline_reports_no_start() -> eyre::Result<()>
         false,
         deadline.into(),
     );
-    pid_in(&pid_file).await?;
+    pid_in(&pid_file).await;
 
     // The runtime's one thread stays here past the deadline, until the launch handed its result
     // over, so the run's task finds both ready at once.
@@ -558,7 +558,7 @@ async fn a_launch_taken_past_its_deadline_reports_no_start() -> eyre::Result<()>
 async fn a_shim_that_stays_after_its_failure_is_left_to_exit() -> eyre::Result<()> {
     let fixture = Fixture::new()?;
     let mut run = run(fixture.service("stays", "sleep 60", "failed-stay")?, true);
-    let shim = pid_in(&fixture.path("shim-pid")).await?;
+    let shim = pid_in(&fixture.path("shim-pid")).await;
 
     // The failure stops the run; a supervisor that killed the shim would have done so by now,
     // past the grace period and a margin of five seconds.
@@ -614,8 +614,8 @@ async fn a_lost_direct_run_kills_what_its_stop_retained() -> eyre::Result<()> {
     // The stop's grace outlasts the loss of the process, which ignores the stop.
     service.spec.stop_grace_period = Duration::from_secs(60);
     let mut run = run(service, false);
-    let helper = pid_in(&fixture.path("helper-pid")).await?;
-    let parent = pid_in(&fixture.path("parent-pid")).await?;
+    let helper = pid_in(&fixture.path("helper-pid")).await;
+    let parent = pid_in(&fixture.path("parent-pid")).await;
 
     // The stop retains the helper, which ignores it, while its parent dies of it.
     run.terminate.cancel();
@@ -665,9 +665,9 @@ fn lose_run(loss: Loss, contained: bool, during_launch: bool) -> eyre::Result<(F
     let pid = runtime.block_on(async {
         let mut run = run(service, contained);
         let pid = if contained {
-            pid_in(&fixture.path("shim-pid")).await?
+            pid_in(&fixture.path("shim-pid")).await
         } else {
-            pid_in(&pid_file).await?
+            pid_in(&pid_file).await
         };
         if !during_launch {
             let event = tokio::time::timeout(Duration::from_secs(10), run.events_rx.recv())
@@ -864,7 +864,7 @@ async fn released_before_the_probe_ended(
     run: &Run,
     id: &str,
     stall: stalls::Stall,
-) -> eyre::Result<bool> {
+) -> bool {
     let released = || {
         fixture
             .read("shim-log")
@@ -899,7 +899,7 @@ async fn released_before_the_probe_ended(
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    Ok(released_early)
+    released_early
 }
 
 /// The run waits for its probe to end, however long the probe's teardown takes, so the cleanup
@@ -967,7 +967,7 @@ async fn a_stop_before_the_start_closes_the_channel() -> eyre::Result<()> {
     let fixture = Fixture::owning()?;
     fixture.hold()?;
     let mut run = run(fixture.service("early", "sleep 60", "")?, true);
-    let shim = pid_in(&fixture.path("shim-pid")).await?;
+    let shim = pid_in(&fixture.path("shim-pid")).await;
 
     // The stop comes before the shim's start report.
     run.terminate.cancel();
@@ -1006,12 +1006,12 @@ async fn a_stop_after_the_start_is_a_request_and_the_cleanup_follows_the_probe()
     service.spec.healthcheck = Some(probe_until_stopped());
     let stall = stalls::stall("stopped", Stage::ProbeStopped);
     let mut run = run(service, true);
-    let shim = pid_in(&fixture.path("shim-pid")).await?;
+    let shim = pid_in(&fixture.path("shim-pid")).await;
     let started = until(&mut run, is_started).await?;
-    pid_in(&fixture.path("probe-pid")).await?;
+    pid_in(&fixture.path("probe-pid")).await;
 
     run.terminate.cancel();
-    let released_early = released_before_the_probe_ended(&fixture, &run, "stopped", stall).await?;
+    let released_early = released_before_the_probe_ended(&fixture, &run, "stopped", stall).await;
     let (events, end) = until_end(&mut run).await?;
 
     assert!(started.is_empty(), "{started:?}");
@@ -1051,15 +1051,15 @@ async fn a_service_that_ends_on_its_own_is_cleaned_up_after_its_probe() -> eyre:
         .insert("SHIM_ENDS_ON_ITS_OWN".to_string(), "1".to_string());
     let stall = stalls::stall("ending", Stage::ProbeStopped);
     let mut run = run(service, true);
-    let shim = pid_in(&fixture.path("shim-pid")).await?;
+    let shim = pid_in(&fixture.path("shim-pid")).await;
     until(&mut run, is_started).await?;
-    pid_in(&fixture.path("probe-pid")).await?;
+    pid_in(&fixture.path("probe-pid")).await;
 
     // The service ends while its probe runs, and the cleanup holds.
     fixture.touch("hold-cleanup")?;
     fixture.touch("end")?;
     let before = until(&mut run, is_cleanup_started).await?;
-    let released_early = released_before_the_probe_ended(&fixture, &run, "ending", stall).await?;
+    let released_early = released_before_the_probe_ended(&fixture, &run, "ending", stall).await;
     let cleaning = fixture.read("shim-log");
     std::fs::remove_file(fixture.path("hold-cleanup"))?;
     let (after, end) = until_end(&mut run).await?;
@@ -1143,9 +1143,9 @@ async fn a_lost_run_ends_its_probe_and_leaves_the_cleanup_to_its_owner() -> eyre
     let mut service = fixture.service("lost-owner", "sleep 60", "")?;
     service.spec.healthcheck = Some(probe_until_stopped());
     let mut run = run(service, true);
-    let shim = pid_in(&fixture.path("shim-pid")).await?;
+    let shim = pid_in(&fixture.path("shim-pid")).await;
     until(&mut run, is_started).await?;
-    let probe = pid_in(&fixture.path("probe-pid")).await?;
+    let probe = pid_in(&fixture.path("probe-pid")).await;
 
     run.task.abort();
     let aborted = (&mut run.task).await;
@@ -1182,7 +1182,7 @@ async fn a_lost_run_closes_its_channel_while_its_launch_is_stuck() -> eyre::Resu
     let id = "stuck-launch";
     let stall = stalls::stall(id, Stage::Spawned);
     let mut run = run(fixture.service(id, "sleep 60", "started")?, true);
-    let shim = pid_in(&fixture.path("shim-pid")).await?;
+    let shim = pid_in(&fixture.path("shim-pid")).await;
 
     run.task.abort();
     let aborted = (&mut run.task).await;
@@ -1263,8 +1263,8 @@ async fn the_leader_stays_unreaped_until_its_group_was_swept() -> eyre::Result<(
     service.spec.stop_grace_period = Duration::from_secs(2);
     let mut run = run(service, false);
     until(&mut run, is_started).await?;
-    let leader = pid_in(&fixture.path("leader-pid")).await?;
-    let escapee = pid_in(&fixture.path("escapee-pid")).await?;
+    let leader = pid_in(&fixture.path("leader-pid")).await;
+    let escapee = pid_in(&fixture.path("escapee-pid")).await;
 
     run.terminate.cancel();
     until_exited(leader).await?;
@@ -1306,8 +1306,8 @@ fn a_direct_teardown_outlives_its_task_and_runtime() -> eyre::Result<()> {
     let pids = runtime.block_on(async {
         let mut run = run(service, false);
         until(&mut run, is_started).await?;
-        let leader = pid_in(&fixture.path("leader-pid")).await?;
-        let escapee = pid_in(&fixture.path("escapee-pid")).await?;
+        let leader = pid_in(&fixture.path("leader-pid")).await;
+        let escapee = pid_in(&fixture.path("escapee-pid")).await;
         run.terminate.cancel();
         until_exited(leader).await?;
         // The drain abandons the run as its deadline passes: it aborts the task and joins it.
@@ -1416,7 +1416,7 @@ fn an_abandoned_run_leaves_a_stalled_cleanup_log_to_its_shim() -> eyre::Result<(
         .build()?;
     let shim = runtime.block_on(async {
         let mut run = run(service, true);
-        let shim = pid_in(&fixture.path("shim-pid")).await?;
+        let shim = pid_in(&fixture.path("shim-pid")).await;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         while !fixture.read("shim-log").contains("stalled-log") {
             assert_that!(
@@ -1482,8 +1482,8 @@ async fn a_lost_launch_kills_what_its_exited_leader_left_in_its_group() -> eyre:
     service.spec.cleanup = None;
     let stall = stalls::stall(id, Stage::Spawned);
     let mut run = run(service, false);
-    let leader = pid_in(&fixture.path("leader-pid")).await?;
-    let worker = pid_in(&fixture.path("worker-pid")).await?;
+    let leader = pid_in(&fixture.path("leader-pid")).await;
+    let worker = pid_in(&fixture.path("worker-pid")).await;
     until_exited(leader).await?;
 
     run.task.abort();
@@ -1525,8 +1525,8 @@ async fn a_leader_that_exits_on_its_own_has_only_its_group_killed() -> eyre::Res
     service.spec.cleanup = None;
     let mut run = run(service, false);
     let (events, end) = until_end(&mut run).await?;
-    let member = pid_in(&fixture.path("member-pid")).await?;
-    let outsider = pid_in(&fixture.path("outsider-pid")).await?;
+    let member = pid_in(&fixture.path("member-pid")).await;
+    let outsider = pid_in(&fixture.path("outsider-pid")).await;
     let member_gone = reaped(member);
     // A zombie counts as gone, as one the kill reached would be until it is reaped.
     let outsider_alive = crate::process_tree::stamp(u32::try_from(outsider)?).is_some();
@@ -1564,7 +1564,7 @@ async fn a_slow_stop_reaches_the_service_before_the_hangup() -> eyre::Result<()>
     let grace = service.spec.stop_grace_period;
     let mut run = run(service, false);
     until(&mut run, is_started).await?;
-    pid_in(&fixture.path("leader-pid")).await?;
+    pid_in(&fixture.path("leader-pid")).await;
 
     // The owner is held up before its stop signal, past the grace period and the hangup's delay.
     let stall = stalls::stall(id, Stage::Stop);
