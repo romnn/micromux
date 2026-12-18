@@ -179,7 +179,7 @@ With `--if-running`, a project no session runs for is not an error: `micromux en
 Every other failure still fails: a session that is starting, stopping, or runs without a control plane, a control plane that does not answer, a session too old for the command, an unknown service. micromux decides by two locks: the config's owner lock, which a session takes before anything else and releases as it starts stopping, and its port-registry lock, which it holds until its services have stopped. It asks about the second while it keeps a new session from claiming the config, so a session that cannot answer is never mistaken for none, not even while its services drain after `ctl stop` or a new session takes over. `--if-running` asks about the project's session, so it does not combine with `--session`.
 
 > [!WARNING]
-> Values can be secrets from env files. They reach stdout or the command only when you run one of these commands, and micromux never logs them, unless you replace its log filter with a `RUST_LOG` that turns on debug logging for the MCP library (`rmcp`), which records tool results. The control socket is reachable by your user only.
+> Values can be secrets from env files. They reach stdout or the command only when you run one of these commands, and micromux never logs them, unless you replace its log filter with a `RUST_LOG` that turns on trace logging for the MCP library (`rmcp`), which records tool result payloads. The control socket is reachable by your user only.
 
 Agents read the same environment with the MCP `get_session_env` tool. It returns only the variable names unless the agent asks for `names`, since env files can hold secrets.
 
