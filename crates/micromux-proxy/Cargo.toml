@@ -50,10 +50,12 @@ parking_lot.workspace = true
 semver.workspace = true
 
 [dev-dependencies]
-googletest.workspace = true
 color-eyre.workspace = true
 similar-asserts.workspace = true
 tempfile.workspace = true
 # Paused clocks for tests of the idle timeout.
 tokio = { workspace = true, features = ["test-util"] }
 test-ports.workspace = true
+
+[target.'cfg(unix)'.dev-dependencies]
+googletest.workspace = true
