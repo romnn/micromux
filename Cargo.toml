@@ -105,7 +105,7 @@ tokio-util = "0"
 futures = "0"
 
 # shared platform / process / terminal deps (features added per crate)
-nix = "0.31.3"
+nix = "0.32.0"
 rustix = "1"
 portable-pty = "0.9"
 directories = "6"

@@ -45,7 +45,7 @@ chrono = { workspace = true, features = ["clock"] }
 
 # tui
 ratatui = { version = "=0.30.2", features = ["unstable-rendered-line-info"] }
-ansi-to-tui = "8"
+ansi-to-tui = "9.0.0"
 strip-ansi-escapes.workspace = true
 # Search matches end on whole graphemes, which ratatui draws as one cell run.
 unicode-segmentation = "1"
