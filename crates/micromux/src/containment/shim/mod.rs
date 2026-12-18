@@ -622,7 +622,6 @@ fn stop(
                 Supervisor::Legacy { .. } => supervisor_exits(args.supervisor),
             })
     {
-        // The cleanup lock is held only while the cleanup runs.
         let _lock = lock.or_else(|| lock_or_report(cleanup));
         let log = open_cleanup_log(
             cleanup,
