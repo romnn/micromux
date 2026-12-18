@@ -54,7 +54,7 @@ fn quote(arg: &str, command_word: bool) -> String {
     // Double quotes keep a single quote readable, but they expand `$` and backquotes, treat a
     // backslash as an escape, and an interactive bash expands `!`.
     if !arg.contains(['"', '$', '`', '\\', '!']) {
-        return format!("\"{arg}\"");
+        return format!(r#""{arg}""#);
     }
     format!("'{}'", arg.replace('\'', r"'\''"))
 }
@@ -75,7 +75,7 @@ mod tests {
         "$HOME",
         r"C:\path\to",
         r"back\\slash",
-        "it's a \"mix\" of $both `and` \\",
+        r#"it's a "mix" of $both `and` \"#,
         "it's $HOME",
         "it's!",
         "*.rs",
@@ -156,7 +156,7 @@ mod tests {
         fn sh_split(line: &str) -> Vec<String> {
             let output = std::process::Command::new("sh")
                 .arg("-c")
-                .arg(format!("printf '%s\\0' {line}"))
+                .arg(format!(r"printf '%s\0' {line}"))
                 .output()
                 .expect("run sh");
             assert!(output.status.success(), "sh rejected {line:?}: {output:?}");

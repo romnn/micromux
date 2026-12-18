@@ -278,6 +278,7 @@ struct ProcessRecord {
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {
     use color_eyre::eyre::{self, OptionExt as _};
+    use googletest::prelude::*;
     use similar_asserts::assert_eq;
 
     use super::{descendants, expand_survivors, is_alive, stamp};
@@ -393,12 +394,14 @@ mod tests {
         let _ = child.kill();
         let _ = child.wait();
 
-        eyre::ensure!(
-            found.len() >= 2,
-            "expected the two escaped sleeps under the shell, found {found:?}"
+        assert_that!(
+            found,
+            len(ge(2)),
+            "expected the two escaped sleeps under the shell"
         );
-        eyre::ensure!(
-            escaped_the_group >= 2,
+        assert_that!(
+            escaped_the_group,
+            ge(2),
             "expected both sleeps to report a group other than the shell's, found {found:?}"
         );
         Ok(())
@@ -449,18 +452,21 @@ mod tests {
         let after_death = expand_survivors(&[root_stamp], None);
 
         let escaped = escaped.ok_or_eyre("the sleep never left the shell's process group")?;
-        eyre::ensure!(
-            from_seed.contains(&root_stamp) && from_seed.contains(&escaped),
-            "expected the live seed plus its escaped sleep {escaped:?}, found {from_seed:?}"
+        assert_that!(
+            from_seed,
+            contains_each![eq(&root_stamp), eq(&escaped)],
+            "expected the live seed plus its escaped sleep"
         );
-        eyre::ensure!(
-            from_group.contains(&root_stamp) && from_group.contains(&escaped),
-            "expected the group-only probe to recover the shell and, through it, the \
-             sleep {escaped:?} that escaped to another group, found {from_group:?}"
+        assert_that!(
+            from_group,
+            contains_each![eq(&root_stamp), eq(&escaped)],
+            "expected the group-only probe to recover the shell and, through it, the sleep that \
+             escaped to another group"
         );
-        eyre::ensure!(
-            after_death.is_empty(),
-            "a dead seed without a group must expand to nothing, found {after_death:?}"
+        assert_that!(
+            after_death,
+            is_empty(),
+            "a dead seed without a group must expand to nothing"
         );
         Ok(())
     }

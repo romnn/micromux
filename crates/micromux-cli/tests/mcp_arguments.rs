@@ -62,6 +62,8 @@ fn an_unknown_tool_argument_fails_the_call() -> eyre::Result<()> {
             break Some(message["result"].clone());
         }
     };
+    // Closing stdin ends the server's input.
+    // ast-grep-ignore: no-explicit-drop
     drop(stdin);
     child.kill()?;
     child.wait()?;

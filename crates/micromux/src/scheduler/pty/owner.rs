@@ -140,6 +140,8 @@ impl Finish {
             let outcome = cleanup.run(|header_len| report(Report::LogReady { header_len }));
             report(Report::CleanupEnded(outcome));
         }
+        // The fence goes once the cleanup ended, and before the owner's end.
+        // ast-grep-ignore: no-explicit-drop
         drop(fence);
     }
 }

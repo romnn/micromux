@@ -296,6 +296,7 @@ impl Owner {
             }
         };
         // Closing the job terminates what the process left behind, before the cleanup starts.
+        // ast-grep-ignore: no-explicit-drop
         drop(job);
         finish.run(exit_code, task);
     }
@@ -406,6 +407,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use color_eyre::eyre::{self, OptionExt as _};
+    use googletest::prelude::*;
     use similar_asserts::assert_eq;
 
     use super::{ChildEvent, Finish, Owner, Report, RunChild, StopPolicy, attach_job};
@@ -574,7 +576,7 @@ mod tests {
         std::fs::write(&gate, b"go")?;
         let deadline = Instant::now() + HELPER_TIMEOUT;
         while !ready.exists() {
-            eyre::ensure!(Instant::now() < deadline, "the descendant did not start");
+            assert_that!(Instant::now(), lt(deadline), "the descendant did not start");
             std::thread::sleep(Duration::from_millis(10));
         }
         // The process waits for a gate that never opens.

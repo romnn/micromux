@@ -478,12 +478,12 @@ mod tests {
         config_path: &CanonicalConfigPath,
         working_dir: &Path,
     ) -> eyre::Result<Running> {
-        let yaml = indoc::indoc! {"
+        let yaml = indoc::indoc! {r#"
             version: 1
             services:
               svc:
-                command: [\"sh\", \"-c\", \"sleep 60\"]
-        "};
+                command: ["sh", "-c", "sleep 60"]
+        "#};
         let mut diagnostics = vec![];
         let config = micromux::from_str(yaml, working_dir, 0usize, None, &mut diagnostics)
             .map_err(|err| eyre::eyre!("parse: {err}"))?;
@@ -568,12 +568,12 @@ mod tests {
         let project_dir = temp_dir("current-project")?;
         std::fs::write(
             project_dir.path().join("micromux.yaml"),
-            indoc::indoc! {"
+            indoc::indoc! {r#"
                 version: 1
                 services:
                   svc:
-                    command: [\"sh\", \"-c\", \"sleep 60\"]
-            "},
+                    command: ["sh", "-c", "sleep 60"]
+            "#},
         )?;
         let config_path = CanonicalConfigPath::new(project_dir.path().join("micromux.yaml"))?;
         let session = boot(second_runtime.path(), "live", &config_path)?;
@@ -619,12 +619,12 @@ mod tests {
         let project_dir = temp_dir("current-scan-fallback-project")?;
         std::fs::write(
             project_dir.path().join("micromux.yaml"),
-            indoc::indoc! {"
+            indoc::indoc! {r#"
                 version: 1
                 services:
                   svc:
-                    command: [\"sh\", \"-c\", \"sleep 60\"]
-            "},
+                    command: ["sh", "-c", "sleep 60"]
+            "#},
         )?;
         let config_path = CanonicalConfigPath::new(project_dir.path().join("micromux.yaml"))?;
 
@@ -673,21 +673,21 @@ mod tests {
         std::fs::create_dir(project_dir.path().join("tools"))?;
         std::fs::write(
             project_dir.path().join("micromux.yaml"),
-            indoc::indoc! {"
+            indoc::indoc! {r#"
                 version: 1
                 services:
                   stale:
-                    command: [\"sh\", \"-c\", \"sleep 60\"]
-            "},
+                    command: ["sh", "-c", "sleep 60"]
+            "#},
         )?;
         std::fs::write(
             project_dir.path().join("tools/micromux.yaml"),
-            indoc::indoc! {"
+            indoc::indoc! {r#"
                 version: 1
                 services:
                   live:
-                    command: [\"sh\", \"-c\", \"sleep 60\"]
-            "},
+                    command: ["sh", "-c", "sleep 60"]
+            "#},
         )?;
         let live_config = CanonicalConfigPath::new(project_dir.path().join("tools/micromux.yaml"))?;
 
@@ -728,21 +728,21 @@ mod tests {
         std::fs::create_dir(project_dir.path().join("tools"))?;
         std::fs::write(
             project_dir.path().join("micromux.yaml"),
-            indoc::indoc! {"
+            indoc::indoc! {r#"
                 version: 1
                 services:
                   stale:
-                    command: [\"sh\", \"-c\", \"sleep 60\"]
-            "},
+                    command: ["sh", "-c", "sleep 60"]
+            "#},
         )?;
         std::fs::write(
             project_dir.path().join("tools/micromux.yaml"),
-            indoc::indoc! {"
+            indoc::indoc! {r#"
                 version: 1
                 services:
                   live:
-                    command: [\"sh\", \"-c\", \"sleep 60\"]
-            "},
+                    command: ["sh", "-c", "sleep 60"]
+            "#},
         )?;
         let current_config = CanonicalConfigPath::new(project_dir.path().join("micromux.yaml"))?;
         let live_config = CanonicalConfigPath::new(project_dir.path().join("tools/micromux.yaml"))?;
@@ -814,21 +814,21 @@ mod tests {
         std::fs::create_dir(project_dir.path().join("tools"))?;
         std::fs::write(
             project_dir.path().join("micromux.yaml"),
-            indoc::indoc! {"
+            indoc::indoc! {r#"
                 version: 1
                 services:
                   stale:
-                    command: [\"sh\", \"-c\", \"sleep 60\"]
-            "},
+                    command: ["sh", "-c", "sleep 60"]
+            "#},
         )?;
         std::fs::write(
             project_dir.path().join("tools/micromux.yaml"),
-            indoc::indoc! {"
+            indoc::indoc! {r#"
                 version: 1
                 services:
                   live:
-                    command: [\"sh\", \"-c\", \"sleep 60\"]
-            "},
+                    command: ["sh", "-c", "sleep 60"]
+            "#},
         )?;
         let current_config = CanonicalConfigPath::new(project_dir.path().join("micromux.yaml"))?;
         let live_config = CanonicalConfigPath::new(project_dir.path().join("tools/micromux.yaml"))?;
@@ -900,21 +900,21 @@ mod tests {
         std::fs::create_dir(project_dir.path().join("tools"))?;
         std::fs::write(
             project_dir.path().join("micromux.yaml"),
-            indoc::indoc! {"
+            indoc::indoc! {r#"
                 version: 1
                 services:
                   stale:
-                    command: [\"sh\", \"-c\", \"sleep 60\"]
-            "},
+                    command: ["sh", "-c", "sleep 60"]
+            "#},
         )?;
         std::fs::write(
             project_dir.path().join("tools/micromux.yaml"),
-            indoc::indoc! {"
+            indoc::indoc! {r#"
                 version: 1
                 services:
                   live:
-                    command: [\"sh\", \"-c\", \"sleep 60\"]
-            "},
+                    command: ["sh", "-c", "sleep 60"]
+            "#},
         )?;
         let current_config = CanonicalConfigPath::new(project_dir.path().join("micromux.yaml"))?;
         let live_config = CanonicalConfigPath::new(project_dir.path().join("tools/micromux.yaml"))?;
@@ -971,12 +971,12 @@ mod tests {
         let project_dir = temp_dir("current-ambiguous-project")?;
         std::fs::write(
             project_dir.path().join("micromux.yaml"),
-            indoc::indoc! {"
+            indoc::indoc! {r#"
                 version: 1
                 services:
                   svc:
-                    command: [\"sh\", \"-c\", \"sleep 60\"]
-            "},
+                    command: ["sh", "-c", "sleep 60"]
+            "#},
         )?;
         let config_path = CanonicalConfigPath::new(project_dir.path().join("micromux.yaml"))?;
         let first = boot(first_runtime.path(), "first", &config_path)?;
@@ -1016,12 +1016,12 @@ mod tests {
         let project_dir = temp_dir("current-aliased-project")?;
         std::fs::write(
             project_dir.path().join("micromux.yaml"),
-            indoc::indoc! {"
+            indoc::indoc! {r#"
                 version: 1
                 services:
                   svc:
-                    command: [\"sh\", \"-c\", \"sleep 60\"]
-            "},
+                    command: ["sh", "-c", "sleep 60"]
+            "#},
         )?;
         let config_path = CanonicalConfigPath::new(project_dir.path().join("micromux.yaml"))?;
         let session = boot(runtime_dir.path(), "live", &config_path)?;

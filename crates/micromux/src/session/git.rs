@@ -261,6 +261,8 @@ impl<P: GitProvider> GitCache<P> {
                 pending: true,
             },
         );
+        // The cache's lock goes before the refresh task takes it.
+        // ast-grep-ignore: no-explicit-drop
         drop(entries);
         let cache = Arc::clone(self);
         tokio::spawn(

@@ -1,4 +1,5 @@
 use color_eyre::eyre;
+use googletest::prelude::*;
 use similar_asserts::assert_eq;
 
 use super::super::*;
@@ -52,7 +53,7 @@ fn the_shim_launch_marks_fds_only_with_the_feature() -> eyre::Result<()> {
 
     let output = launch.command().output()?;
 
-    eyre::ensure!(output.status.success(), "{output:?}");
+    assert_that!(output.status.success(), eq(true), "{output:?}");
     let expected = if cfg!(feature = "mark-fds-on-every-spawn") {
         "clean\n"
     } else {
@@ -339,8 +340,9 @@ fn pid_in(path: &Path) -> eyre::Result<i32> {
         {
             return Ok(pid);
         }
-        eyre::ensure!(
-            Instant::now() < deadline,
+        assert_that!(
+            Instant::now(),
+            lt(deadline),
             "{} was never written",
             path.display()
         );
@@ -435,7 +437,7 @@ fn stop_a_worker_re_parented_away() -> eyre::Result<()> {
     let worker = pid_in(&directory.path().join("worker.pid"))?;
     let deadline = Instant::now() + Duration::from_secs(10);
     while !workload.has_exited() {
-        eyre::ensure!(Instant::now() < deadline, "the command never exited");
+        assert_that!(Instant::now(), lt(deadline), "the command never exited");
         std::thread::sleep(Duration::from_millis(10));
     }
     // Linux tells the worker's parent; elsewhere the check is left out.
@@ -468,7 +470,7 @@ fn reaped(pid: u32) -> bool {
 fn exited(pid: u32) -> eyre::Result<()> {
     let deadline = Instant::now() + Duration::from_secs(10);
     while !crate::child_process::has_exited(pid)? {
-        eyre::ensure!(Instant::now() < deadline, "{pid} never exited");
+        assert_that!(Instant::now(), lt(deadline), "{pid} never exited");
         std::thread::sleep(Duration::from_millis(10));
     }
     Ok(())
@@ -560,7 +562,7 @@ fn stop_a_finished_command_in_the_shims_group() -> eyre::Result<()> {
         return Ok(());
     }
     rustix::process::setpgid(None, None)?;
-    let (sender, signals) = mpsc::channel();
+    let (sender, _signals) = mpsc::channel();
     watch_signals(sender)?;
     let mut workload = Workload::spawn(
         &mut std::process::Command::new("true"),
@@ -568,12 +570,11 @@ fn stop_a_finished_command_in_the_shims_group() -> eyre::Result<()> {
     )?;
     let deadline = Instant::now() + Duration::from_secs(10);
     while !workload.has_exited() {
-        eyre::ensure!(Instant::now() < deadline, "the command never exited");
+        assert_that!(Instant::now(), lt(deadline), "the command never exited");
         std::thread::sleep(Duration::from_millis(10));
     }
 
     let ended = stop_group(workload, Signal::SIGTERM, Duration::ZERO, None);
-    drop(signals);
 
     assert!(matches!(ended, Some(Ended::Exited(0))), "{ended:?}");
     Ok(())
@@ -614,7 +615,7 @@ fn stop_a_command_in_a_session_of_its_own() -> eyre::Result<()> {
         return Ok(());
     }
     rustix::process::setpgid(None, None)?;
-    let (sender, signals) = mpsc::channel();
+    let (sender, _signals) = mpsc::channel();
     watch_signals(sender)?;
     let mut command = std::process::Command::new("perl");
     command.args([
@@ -632,7 +633,6 @@ fn stop_a_command_in_a_session_of_its_own() -> eyre::Result<()> {
 
     // The kill of the group this process leads ends it.
     stop_group(workload, Signal::SIGTERM, Duration::from_millis(200), None);
-    drop(signals);
     Ok(())
 }
 

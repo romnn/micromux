@@ -326,6 +326,8 @@ impl PortRegistry {
             instance: Some(instance_token.clone()),
         };
         write_record(&directory, &record_path, &record).map_err(io(&record_path))?;
+        // The record is written, so the next session may read it.
+        // ast-grep-ignore: no-explicit-drop
         drop(registry_lock);
         Ok((
             ports,
@@ -730,8 +732,7 @@ mod tests {
             },
         ];
 
-        let (ports, lease) = registry.acquire(config, "one", &requests, &[], &range)?;
-        drop(lease);
+        let (ports, _) = registry.acquire(config, "one", &requests, &[], &range)?;
         let (again, _lease) = registry.acquire(config, "one", &requests, &[], &range)?;
 
         assert_eq!(ports.get("WEB"), Some(&3000));
@@ -767,7 +768,9 @@ mod tests {
 
         // With both stopped, the worktree keeps its fallback: the main checkout's record still
         // claims the preferred port.
+        // ast-grep-ignore: no-explicit-drop
         drop(worktree_lease);
+        // ast-grep-ignore: no-explicit-drop
         drop(main_lease);
         let (again, _worktree_lease) =
             registry.acquire(worktree, "worktree", &requests, &[], &range)?;
@@ -789,8 +792,7 @@ mod tests {
         let worktree = &config_file(directory.path(), "worktree")?;
         let range = 40000..=40999;
         let requests = [preferring("WEB", 3000)];
-        let (main_ports, main_lease) = registry.acquire(main, "main", &requests, &[], &range)?;
-        drop(main_lease);
+        let (main_ports, _) = registry.acquire(main, "main", &requests, &[], &range)?;
 
         // The stopped main checkout's record claims the preferred port.
         let (fallback, worktree_lease) =
@@ -801,13 +803,15 @@ mod tests {
         );
         let (main_again, main_lease) = registry.acquire(main, "main", &requests, &[], &range)?;
         assert_eq!(main_again, main_ports);
+        // Both sessions stop.
+        // ast-grep-ignore: no-explicit-drop
         drop(main_lease);
+        // ast-grep-ignore: no-explicit-drop
         drop(worktree_lease);
 
         // Once the main checkout drops the preference, its record gives up the port, and the
         // worktree's next start moves to it.
-        let (_, main_lease) = registry.acquire(main, "main", &names(&["WEB"]), &[], &range)?;
-        drop(main_lease);
+        registry.acquire(main, "main", &names(&["WEB"]), &[], &range)?;
         let (moved, _worktree_lease) =
             registry.acquire(worktree, "worktree", &requests, &[], &range)?;
         assert_eq!(moved.get("WEB"), Some(&3000));
@@ -883,14 +887,12 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let registry = PortRegistry::at(directory.path());
         let config = Path::new("/projects/preferred-sticky/micromux.yaml");
-        let probe = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0))?;
-        let preferred = probe.local_addr()?.port();
-        drop(probe);
+        let preferred = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0))?
+            .local_addr()?
+            .port();
         let requests = [preferring("WEB", preferred)];
 
-        let (ports, lease) =
-            registry.acquire(config, "one", &requests, &[], &DEFAULT_PORT_RANGE)?;
-        drop(lease);
+        let (ports, _) = registry.acquire(config, "one", &requests, &[], &DEFAULT_PORT_RANGE)?;
         assert_eq!(ports.get("WEB"), Some(&preferred));
 
         let _foreign = TcpListener::bind((Ipv4Addr::LOCALHOST, preferred))?;
@@ -916,23 +918,19 @@ mod tests {
         let range = 40000..=40999;
 
         // Another session holds the newly preferred port, so the sticky one stays.
-        let (sticky, lease) = registry.acquire(config, "one", &names(&["WEB"]), &[], &range)?;
-        drop(lease);
+        let (sticky, _) = registry.acquire(config, "one", &names(&["WEB"]), &[], &range)?;
         let (_, other_lease) =
             registry.acquire(other, "two", &[preferring("WEB", 3000)], &[], &range)?;
-        let (kept, lease) =
-            registry.acquire(config, "one", &[preferring("WEB", 3000)], &[], &range)?;
-        drop(lease);
+        let (kept, _) = registry.acquire(config, "one", &[preferring("WEB", 3000)], &[], &range)?;
         assert_eq!(kept, sticky);
 
         // Once the other session drops the preference, its record gives up the port, and the
         // next start moves to it.
+        // ast-grep-ignore: no-explicit-drop
         drop(other_lease);
-        let (_, other_lease) = registry.acquire(other, "two", &names(&["WEB"]), &[], &range)?;
-        drop(other_lease);
-        let (moved, lease) =
+        registry.acquire(other, "two", &names(&["WEB"]), &[], &range)?;
+        let (moved, _) =
             registry.acquire(config, "one", &[preferring("WEB", 3000)], &[], &range)?;
-        drop(lease);
         assert_eq!(moved.get("WEB"), Some(&3000));
 
         // Without the preference, a port outside the range is replaced by one inside it.
@@ -960,7 +958,7 @@ mod tests {
         assert_ne!(ports.get("A"), ports.get("B"));
 
         // A concurrent session avoids every port the live one holds.
-        let (other, other_lease) =
+        let (other, _other_lease) =
             registry.acquire(second, "two", &names(&["A", "B"]), &[], &DEFAULT_PORT_RANGE)?;
         assert!(
             other
@@ -969,11 +967,11 @@ mod tests {
         );
 
         // Restarting the first session reproduces its assignment.
+        // ast-grep-ignore: no-explicit-drop
         drop(lease);
         let (again, _lease) =
             registry.acquire(first, "one", &names(&["A", "B"]), &[], &DEFAULT_PORT_RANGE)?;
         assert_eq!(again, ports);
-        drop(other_lease);
         Ok(())
     }
 
@@ -985,12 +983,10 @@ mod tests {
         let registry = PortRegistry::ignoring_host_listeners(directory.path());
         let config = Path::new("/projects/one/micromux.yaml");
 
-        let (before, lease) =
+        let (before, _) =
             registry.acquire(config, "one", &names(&["A"]), &[], &DEFAULT_PORT_RANGE)?;
-        drop(lease);
         let range = 40000..=40999;
-        let (after, lease) = registry.acquire(config, "one", &names(&["A"]), &[], &range)?;
-        drop(lease);
+        let (after, _) = registry.acquire(config, "one", &names(&["A"]), &[], &range)?;
         let (again, _lease) = registry.acquire(config, "one", &names(&["A"]), &[], &range)?;
 
         assert!(before.values().all(|port| !range.contains(port)));
@@ -1006,9 +1002,8 @@ mod tests {
         let registry = PortRegistry::ignoring_host_listeners(directory.path());
         let config = Path::new("/projects/one/micromux.yaml");
 
-        let (before, lease) =
+        let (before, _) =
             registry.acquire(config, "one", &names(&["A", "B"]), &[], &DEFAULT_PORT_RANGE)?;
-        drop(lease);
         let (a, b) = (before["A"], before["B"]);
         // A two-port range of B and a neighbor other than A, so A's new port competes with B's.
         let range = [
@@ -1085,6 +1080,8 @@ mod tests {
         );
         assert!(matches!(result, Err(SessionError::NameInUse { .. })));
 
+        // The first session stops.
+        // ast-grep-ignore: no-explicit-drop
         drop(lease);
         registry.acquire(
             Path::new("/b/app/micromux.yaml"),
@@ -1103,9 +1100,8 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let registry = PortRegistry::at(directory.path());
         let config = Path::new("/projects/ipv4-busy/micromux.yaml");
-        let (ports, lease) =
+        let (ports, _) =
             registry.acquire(config, "one", &names(&["A"]), &[], &DEFAULT_PORT_RANGE)?;
-        drop(lease);
         let port = *ports.get("A").ok_or_else(|| eyre::eyre!("no port"))?;
 
         let _foreign = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
@@ -1124,9 +1120,8 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let registry = PortRegistry::at(directory.path());
         let config = Path::new("/projects/ipv6-busy/micromux.yaml");
-        let (ports, lease) =
+        let (ports, _) =
             registry.acquire(config, "one", &names(&["A"]), &[], &DEFAULT_PORT_RANGE)?;
-        drop(lease);
         let port = *ports.get("A").ok_or_else(|| eyre::eyre!("no port"))?;
 
         let Ok(_foreign) = TcpListener::bind((Ipv6Addr::UNSPECIFIED, port)) else {
@@ -1152,9 +1147,7 @@ mod tests {
         std::fs::create_dir_all(&project)?;
         let config = project.join("micromux.yaml");
         std::fs::write(&config, "")?;
-        let (_ports, lease) =
-            registry.acquire(&config, "gone", &names(&["A"]), &[], &DEFAULT_PORT_RANGE)?;
-        drop(lease);
+        registry.acquire(&config, "gone", &names(&["A"]), &[], &DEFAULT_PORT_RANGE)?;
         let record = directory
             .path()
             .join("registry")
@@ -1191,6 +1184,7 @@ mod tests {
         assert!(!registry.is_live(other)?);
 
         // Stopped
+        // ast-grep-ignore: no-explicit-drop
         drop(lease);
         assert!(!registry.is_live(config)?);
         Ok(())
@@ -1208,9 +1202,7 @@ mod tests {
         std::fs::create_dir_all(&project)?;
         let config = project.join("micromux.yaml");
         std::fs::write(&config, "")?;
-        let (_ports, lease) =
-            registry.acquire(&config, "locked", &names(&["A"]), &[], &DEFAULT_PORT_RANGE)?;
-        drop(lease);
+        registry.acquire(&config, "locked", &names(&["A"]), &[], &DEFAULT_PORT_RANGE)?;
         let record = directory
             .path()
             .join("registry")
@@ -1242,9 +1234,8 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let registry = PortRegistry::ignoring_host_listeners(directory.path());
         let config = Path::new("/projects/one/micromux.yaml");
-        let (ports, lease) =
+        let (ports, _) =
             registry.acquire(config, "one", &names(&["A"]), &[], &DEFAULT_PORT_RANGE)?;
-        drop(lease);
         let port = *ports.get("A").ok_or_else(|| eyre::eyre!("no port"))?;
 
         let result = registry.acquire(config, "one", &names(&["A"]), &[port], &DEFAULT_PORT_RANGE);
@@ -1346,6 +1337,8 @@ mod tests {
         let held = lock_registry(&directory.path().join(REGISTRY_LOCK), Duration::ZERO)?;
         let release = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(200));
+            // The holder releases the lock after the pause.
+            // ast-grep-ignore: no-explicit-drop
             drop(held);
         });
 
@@ -1371,9 +1364,10 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let lock_path = directory.path().join(REGISTRY_LOCK);
 
-        let held = lock_registry(&lock_path, Duration::ZERO)?;
-        let while_held = std::fs::read_to_string(&lock_path);
-        drop(held);
+        let while_held = {
+            let _held = lock_registry(&lock_path, Duration::ZERO)?;
+            std::fs::read_to_string(&lock_path)
+        };
 
         // Windows locks are mandatory, so the holder's pid is only readable elsewhere.
         if cfg!(unix) {

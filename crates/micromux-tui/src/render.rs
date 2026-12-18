@@ -322,7 +322,7 @@ mod tests {
         // The quoted script spans two rows, and each row keeps its quotes.
         assert_eq!(
             command_rows(&command_line),
-            vec!["sh -c \"set -e".to_string(), "echo 'ok'\"".to_string()]
+            vec![r#"sh -c "set -e"#.to_string(), r#"echo 'ok'""#.to_string()]
         );
 
         // A tab, which ratatui would drop, stays visible as its control picture.
@@ -395,7 +395,7 @@ mod tests {
         // border as a picture rather than being dropped or turned into a `\n` escape that a
         // pasted line would pass to the script.
         let detail = service_detail(&snapshot, 1_000);
-        assert_eq!(detail.left.content, " $ sh -c \"echo 'a'␊echo b\" ");
+        assert_eq!(detail.left.content, r#" $ sh -c "echo 'a'␊echo b" "#);
     }
 
     /// A retired dynamic service says why it retired and drops its dead lease, and a run whose

@@ -125,6 +125,7 @@ mod tests {
     use std::os::fd::IntoRawFd as _;
 
     use color_eyre::eyre::{self, OptionExt as _};
+    use googletest::prelude::*;
     use nix::libc;
     use similar_asserts::assert_eq;
 
@@ -182,7 +183,12 @@ mod tests {
         }
 
         // Parent: 1 is a failed close, 2 a leaked fd still open, 3 a closed stdio fd.
-        eyre::ensure!(pid > 0, "fork failed: {}", std::io::Error::last_os_error());
+        assert_that!(
+            pid,
+            gt(0),
+            "fork failed: {}",
+            std::io::Error::last_os_error()
+        );
         let pid = rustix::process::Pid::from_raw(pid).ok_or_eyre("the child has no pid")?;
         let (_, status) =
             rustix::process::waitpid(Some(pid), rustix::process::WaitOptions::empty())?

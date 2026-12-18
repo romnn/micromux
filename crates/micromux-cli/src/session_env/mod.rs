@@ -252,6 +252,8 @@ async fn not_running_or(
     // stopping session that exits meanwhile cannot hand over unseen to one that is starting.
     if let Some(unclaimed) = micromux_control::hold_unclaimed_project(&config_path)? {
         let live = micromux::PortRegistry::user().is_live(&config_path)?;
+        // The hold is needed only until the registry answered.
+        // ast-grep-ignore: no-explicit-drop
         drop(unclaimed);
         if !live {
             return Ok(None);
@@ -438,7 +440,7 @@ mod tests {
         );
         assert_eq!(shell_quote("$HOME"), "'$HOME'");
         assert_eq!(shell_quote("~/dir"), "'~/dir'");
-        assert_eq!(shell_quote("a\"b"), "'a\"b'");
+        assert_eq!(shell_quote(r#"a"b"#), r#"'a"b'"#);
     }
 
     /// Every quoted value reads back unchanged through a real shell.
@@ -455,7 +457,7 @@ mod tests {
                 line
                 break"},
             "$(echo x)",
-            "\\",
+            r"\",
         ] {
             let script = format!("printf %s {}", shell_quote(value));
             let output = std::process::Command::new("sh")
@@ -538,11 +540,11 @@ mod tests {
         assert_eq!(
             env(&variables, &names(&["B"]), EnvFormat::Json)?,
             rendered(
-                indoc::indoc! {"
+                indoc::indoc! {r#"
                 {
-                  \"B\": \"2\"
+                  "B": "2"
                 }
-            "},
+            "#},
                 &[]
             )
         );

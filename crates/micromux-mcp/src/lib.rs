@@ -1514,6 +1514,8 @@ impl McpServer {
             })?;
         tokio::spawn(async move {
             tokio::time::sleep(SESSION_START_WINDOW).await;
+            // The task holds the start's slot in the budget for the window.
+            // ast-grep-ignore: no-explicit-drop
             drop(budget);
         });
         self.start_for_target_unchecked(target).await
@@ -2990,7 +2992,7 @@ impl McpServer {
         if args.service == "*" {
             if args.after_seq.is_some() {
                 return Err(ErrorData::invalid_params(
-                    "after_seq is service-scoped; use the per-service after map with service=\"*\"",
+                    r#"after_seq is service-scoped; use the per-service after map with service="*""#,
                     None,
                 ));
             }
@@ -3051,7 +3053,7 @@ impl McpServer {
         }
         if args.after.is_some() {
             return Err(ErrorData::invalid_params(
-                "after is only valid with service=\"*\"; use after_seq for one service",
+                r#"after is only valid with service="*"; use after_seq for one service"#,
                 None,
             ));
         }

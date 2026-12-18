@@ -6,6 +6,7 @@ use std::process::{Output, Stdio};
 use std::time::{Duration, Instant};
 
 use color_eyre::eyre;
+use googletest::prelude::*;
 use similar_asserts::assert_eq;
 use std::os::unix::process::CommandExt as _;
 
@@ -63,8 +64,9 @@ impl Session {
         // The control endpoint comes up shortly after the process starts.
         let deadline = Instant::now() + Duration::from_secs(30);
         while !ctl(session.directory.path(), &["ls"])?.status.success() {
-            eyre::ensure!(
-                Instant::now() < deadline,
+            assert_that!(
+                Instant::now(),
+                lt(deadline),
                 "the session never answered `ctl ls`"
             );
             std::thread::sleep(Duration::from_millis(50));

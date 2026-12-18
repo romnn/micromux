@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use color_eyre::eyre;
+use googletest::prelude::*;
 use micromux::CancellationToken;
 use micromux_control::{
     Client, ControlEndpoint, ControlServer, EndpointProbeResult, ErrorCode, Request, Response,
@@ -45,12 +46,12 @@ struct Session {
 
 fn build_session(dir: &Path, command: &str) -> eyre::Result<Session> {
     let yaml = indoc::formatdoc!(
-        "
+        r#"
             version: 1
             services:
               svc:
-                command: [\"sh\", \"-c\", \"{command}\"]
-        "
+                command: ["sh", "-c", "{command}"]
+        "#
     );
     build_session_yaml(dir, &yaml)
 }
@@ -277,13 +278,13 @@ async fn only_the_session_environment_carries_the_session_env_file() -> eyre::Re
     std::fs::write(dir.path().join("session.env"), "SESSION_SECRET=s3cr3t\n")?;
     let session = build_session_yaml(
         dir.path(),
-        indoc::indoc! {"
+        indoc::indoc! {r#"
             version: 1
             env_file: session.env
             services:
               svc:
-                command: [\"sh\", \"-c\", \"sleep 60\"]
-        "},
+                command: ["sh", "-c", "sleep 60"]
+        "#},
     )?;
     let mut client = Client::connect(&session.endpoint).await?;
 
@@ -422,9 +423,11 @@ where
                 return Ok(response);
             }
         }
-        if tokio::time::Instant::now() >= deadline {
-            eyre::bail!("timed out waiting for a matching response");
-        }
+        assert_that!(
+            tokio::time::Instant::now(),
+            lt(deadline),
+            "timed out waiting for a matching response"
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
@@ -462,9 +465,11 @@ async fn send_until_logged(
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        if tokio::time::Instant::now() >= deadline {
-            eyre::bail!("the service never logged {expected:?}");
-        }
+        assert_that!(
+            tokio::time::Instant::now(),
+            lt(deadline),
+            "the service never logged {expected:?}"
+        );
     }
 }
 
@@ -560,9 +565,11 @@ async fn input_for_an_exited_service_is_refused() -> eyre::Result<()> {
         .service("svc")
         .is_some_and(|snapshot| snapshot.execution.has_exited())
     {
-        if tokio::time::Instant::now() >= deadline {
-            eyre::bail!("the service never exited");
-        }
+        assert_that!(
+            tokio::time::Instant::now(),
+            lt(deadline),
+            "the service never exited"
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
@@ -1148,8 +1155,9 @@ async fn renew_preserves_revision_and_guards_stale_replacements_over_the_socket(
             params: dynamic_params("debug", &["sh", "-c", "sleep 60"]),
         })
         .await?;
-    eyre::ensure!(
-        matches!(created, Response::DynamicService(_)),
+    std::assert_matches!(
+        created,
+        Response::DynamicService(_),
         "expected dynamic-service receipt, got {created:?}"
     );
 
@@ -1207,8 +1215,9 @@ async fn service_events_page_and_bound_over_the_socket() -> eyre::Result<()> {
             params: dynamic_params("debug", &["sh", "-c", "sleep 60"]),
         })
         .await?;
-    eyre::ensure!(
-        matches!(created, Response::DynamicService(_)),
+    std::assert_matches!(
+        created,
+        Response::DynamicService(_),
         "expected dynamic-service receipt, got {created:?}"
     );
 
@@ -1348,6 +1357,7 @@ async fn concurrent_same_config_startup_binds_exactly_once() -> eyre::Result<()>
     assert!(second.is_none(), "second bind runs with control disabled");
 
     // Releasing the first (process exit) lets a successor reclaim.
+    // ast-grep-ignore: no-explicit-drop
     drop(first);
     let third = bind(&endpoint)?;
     assert!(third.is_some(), "successor reclaims after release");
@@ -1384,6 +1394,8 @@ async fn endpoint_owner_lock_probe_is_read_only() -> eyre::Result<()> {
     let guard = bind(&endpoint)?.ok_or_else(|| eyre::eyre!("bind failed"))?;
     assert!(endpoint_owner_lock_held(&endpoint)?);
 
+    // Unbinding releases the owner lock.
+    // ast-grep-ignore: no-explicit-drop
     drop(guard);
     assert!(!endpoint_owner_lock_held(&endpoint)?);
     Ok(())
@@ -1421,7 +1433,11 @@ async fn endpoint_startup_waits_for_an_overlapping_owner_probe() -> eyre::Result
     // A probe that holds its shared lock for a while, as a probe descheduled on a loaded machine
     // does, still never reads as an owner.
     let release = std::thread::spawn(move || {
+        // This closure runs on a thread of its own, outside the runtime.
+        // ast-grep-ignore: no-thread-sleep-in-async
         std::thread::sleep(std::time::Duration::from_millis(200));
+        // The probe's shared lock goes after the pause.
+        // ast-grep-ignore: no-explicit-drop
         drop(lock_file);
     });
 
@@ -1483,11 +1499,7 @@ async fn one_unreachable_endpoint_does_not_de_list_healthy_sessions() -> eyre::R
 
     let closed_path = dir.path().join(format!("{:016x}.sock", 2));
     let listener = tokio::net::UnixListener::bind(&closed_path)?;
-    tokio::spawn(async move {
-        while let Ok((stream, _)) = listener.accept().await {
-            drop(stream);
-        }
-    });
+    tokio::spawn(async move { while listener.accept().await.is_ok() {} });
 
     // A live socket not named like a session's, as the shared proxy's when the runtime directory
     // doubles as the coordination directory, is never probed at all.
@@ -1551,9 +1563,11 @@ async fn shutdown_request_stops_the_session_and_removes_the_endpoint() -> eyre::
         if Client::connect(&session.endpoint).await.is_err() {
             break;
         }
-        if tokio::time::Instant::now() >= deadline {
-            eyre::bail!("endpoint still answering after shutdown");
-        }
+        assert_that!(
+            tokio::time::Instant::now(),
+            lt(deadline),
+            "endpoint still answering after shutdown"
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     Ok(())
@@ -1569,13 +1583,13 @@ async fn shutdown_request_stops_the_session_and_removes_the_endpoint() -> eyre::
 #[tokio::test]
 async fn a_reservation_wait_confirms_a_grant_without_extending_it() -> eyre::Result<()> {
     let dir = unique_dir("reservation-wait")?;
-    let yaml = indoc::indoc! {"
+    let yaml = indoc::indoc! {r#"
         version: 1
         services:
           svc:
-            command: [\"sh\", \"-c\", \"sleep 60\"]
+            command: ["sh", "-c", "sleep 60"]
             resource: desk
-    "};
+    "#};
     let session = build_session_yaml(dir.path(), yaml)?;
     request_until(&session.endpoint, Request::ListServices, |response| {
         matches!(response, Response::Services(services)
@@ -1606,8 +1620,9 @@ async fn a_reservation_wait_confirms_a_grant_without_extending_it() -> eyre::Res
         tokio::time::Instant::now() + Duration::from_secs(10),
     )
     .await?;
-    eyre::ensure!(
-        matches!(&waited, micromux_control::wait::ReservationWait::Granted(_)),
+    std::assert_matches!(
+        &waited,
+        micromux_control::wait::ReservationWait::Granted(_),
         "{waited:?}"
     );
     let status = client
@@ -1617,11 +1632,8 @@ async fn a_reservation_wait_confirms_a_grant_without_extending_it() -> eyre::Res
         .await?;
     assert_eq!(renew_by(&status), Some(due));
     let services = client.request(Request::ListServices).await?;
-    eyre::ensure!(
-        matches!(&services, Response::Services(services)
-            if services.first().is_some_and(|s| matches!(s.execution, micromux::Execution::Running))),
-        "{services:?}"
-    );
+    std::assert_matches!(&services, Response::Services(services)
+            if services.first().is_some_and(|s| matches!(s.execution, micromux::Execution::Running)), "{services:?}");
 
     session.shutdown.cancel();
     Ok(())
@@ -1634,13 +1646,13 @@ async fn a_reservation_wait_confirms_a_grant_without_extending_it() -> eyre::Res
 #[tokio::test]
 async fn only_the_own_project_controls_tagged_services_over_the_socket() -> eyre::Result<()> {
     let dir = unique_dir("identify")?;
-    let yaml = indoc::indoc! {"
+    let yaml = indoc::indoc! {r#"
         version: 1
         services:
           svc:
-            command: [\"sh\", \"-c\", \"sleep 60\"]
+            command: ["sh", "-c", "sleep 60"]
             resource: desk
-    "};
+    "#};
     let session = build_session_yaml(dir.path(), yaml)?;
     request_until(&session.endpoint, Request::ListServices, |response| {
         matches!(response, Response::Services(services)
@@ -1675,7 +1687,7 @@ async fn only_the_own_project_controls_tagged_services_over_the_socket() -> eyre
         Request::Shutdown,
     ] {
         let response = client.request(request).await?;
-        eyre::ensure!(refused(&response), "{response:?}");
+        assert_that!(refused(&response), eq(true), "{response:?}");
     }
 
     // Naming another project changes nothing.
@@ -1684,9 +1696,9 @@ async fn only_the_own_project_controls_tagged_services_over_the_socket() -> eyre
             project: "0123456789abcdef".to_string(),
         })
         .await?;
-    eyre::ensure!(matches!(other, Response::Identified), "{other:?}");
+    std::assert_matches!(other, Response::Identified, "{other:?}");
     let response = client.request(restart()).await?;
-    eyre::ensure!(refused(&response), "{response:?}");
+    assert_that!(refused(&response), eq(true), "{response:?}");
 
     // An edit of the tagged service on disk is applied only for the own project.
     std::fs::write(
@@ -1695,34 +1707,25 @@ async fn only_the_own_project_controls_tagged_services_over_the_socket() -> eyre
     )?;
     let reconcile = Request::ReconcileConfig { dry_run: false };
     let response = client.request(reconcile.clone()).await?;
-    eyre::ensure!(refused(&response), "{response:?}");
+    assert_that!(refused(&response), eq(true), "{response:?}");
 
     // A client working in the session's project may, and sees the grant it renewed.
     let mut client = micromux_control::connect_identified(&session.endpoint, dir.path())
         .await?
         .client;
     let response = client.request(reconcile).await?;
-    eyre::ensure!(
-        matches!(&response, Response::Reconcile(receipt)
-            if receipt.actions.iter().any(|action| action.service == "svc")),
-        "{response:?}"
-    );
+    std::assert_matches!(&response, Response::Reconcile(receipt)
+            if receipt.actions.iter().any(|action| action.service == "svc"), "{response:?}");
     let response = client.request(restart()).await?;
-    eyre::ensure!(
-        matches!(response, Response::Accepted { .. }),
-        "{response:?}"
-    );
+    std::assert_matches!(response, Response::Accepted { .. }, "{response:?}");
     let response = client
         .request(Request::RenewReservation {
             resource: "desk".to_string(),
             claim: None,
         })
         .await?;
-    eyre::ensure!(
-        matches!(&response, Response::Reservation(reply)
-            if reply.state == micromux::ReservationState::Granted),
-        "{response:?}"
-    );
+    std::assert_matches!(&response, Response::Reservation(reply)
+            if reply.state == micromux::ReservationState::Granted, "{response:?}");
     let reservations = client
         .describe()
         .await?

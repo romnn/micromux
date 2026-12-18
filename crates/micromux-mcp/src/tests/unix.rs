@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use googletest::prelude::*;
 use micromux::{DynamicServiceParams, HealthcheckSpec, Lease, PartialServiceSpec, SpecField};
 use rmcp::handler::server::wrapper::{Json, Parameters};
 use similar_asserts::assert_eq;
@@ -473,9 +474,11 @@ async fn get_health_history_returns_attempts_oldest_first() -> eyre::Result<()> 
         if result.attempts.len() >= 2 {
             break result;
         }
-        if tokio::time::Instant::now() >= deadline {
-            eyre::bail!("healthcheck history did not accumulate two attempts");
-        }
+        assert_that!(
+            tokio::time::Instant::now(),
+            lt(deadline),
+            "healthcheck history did not accumulate two attempts"
+        );
         tokio::time::sleep(Duration::from_millis(25)).await;
     };
 
@@ -595,17 +598,17 @@ async fn wait_for_reservation_reports_a_released_grant_as_it_is() -> eyre::Resul
     let project = tempfile::tempdir()?;
     // `viewer` needs the same resource but does not run, which a grant once listed as a
     // service to start.
-    let yaml = indoc::indoc! {"
+    let yaml = indoc::indoc! {r#"
         version: 1
         services:
           app:
-            command: [\"sh\", \"-c\", \"sleep 60\"]
+            command: ["sh", "-c", "sleep 60"]
             resource: desk
           viewer:
-            command: [\"sh\", \"-c\", \"sleep 60\"]
+            command: ["sh", "-c", "sleep 60"]
             resource: desk
             disabled: true
-    "};
+    "#};
     let (session, _) = boot_mcp_session_with_yaml(project.path(), "mcp-reservation-test", yaml)?;
     let mut server = session.server();
     server.cwd = project.path().to_path_buf();
@@ -622,8 +625,9 @@ async fn wait_for_reservation_reports_a_released_grant_as_it_is() -> eyre::Resul
         if released.reply.state == micromux::ReservationState::Granted {
             break released;
         }
-        eyre::ensure!(
-            tokio::time::Instant::now() < deadline,
+        assert_that!(
+            tokio::time::Instant::now(),
+            lt(deadline),
             "the session never held the resource: {:?}",
             released.reply
         );
@@ -1178,9 +1182,11 @@ async fn dynamic_service_lifecycle_crosses_the_mcp_tool_layer() -> eyre::Result<
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while !dynamic_log_visible(&server, &selector).await? {
-        if tokio::time::Instant::now() >= deadline {
-            eyre::bail!("dynamic service log did not become visible");
-        }
+        assert_that!(
+            tokio::time::Instant::now(),
+            lt(deadline),
+            "dynamic service log did not become visible"
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
@@ -1278,6 +1284,7 @@ mod start {
     use std::time::Duration;
 
     use color_eyre::eyre;
+    use googletest::prelude::*;
     use similar_asserts::assert_eq;
 
     use crate::tools::sessions::{START_READY_TIMEOUT, SpawnedServe};

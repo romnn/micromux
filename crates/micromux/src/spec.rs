@@ -432,7 +432,7 @@ impl<'de> Deserialize<'de> for Lease {
                 .map(Self::After)
                 .map_err(|err| {
                     serde::de::Error::custom(format!(
-                        "expected a duration like \"30m\" or the literal \"none\": {err}"
+                        r#"expected a duration like "30m" or the literal "none": {err}"#
                     ))
                 })
         }

@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use color_eyre::eyre::{self, OptionExt as _};
+use googletest::prelude::*;
 use micromux::CancellationToken;
 use micromux_control::{ControlEndpoint, ControlServer, SessionIdentity, bind};
 use micromux_tui::RemoteSource;
@@ -114,9 +115,11 @@ async fn wait_for_running(source: &RemoteSource) -> eyre::Result<u64> {
         {
             return Ok(snapshot.run_generation);
         }
-        if Instant::now() >= deadline {
-            eyre::bail!("remote source did not observe a running service");
-        }
+        assert_that!(
+            Instant::now(),
+            lt(deadline),
+            "remote source did not observe a running service"
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
@@ -138,9 +141,11 @@ async fn remote_source_observes_logs_and_restart_generation() -> eyre::Result<()
         {
             break line.line;
         }
-        if Instant::now() >= deadline {
-            eyre::bail!("remote source did not observe the service log");
-        }
+        assert_that!(
+            Instant::now(),
+            lt(deadline),
+            "remote source did not observe the service log"
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     };
 
@@ -163,9 +168,11 @@ async fn remote_source_observes_logs_and_restart_generation() -> eyre::Result<()
             assert!(!lines.iter().any(|line| line.line == initial_line));
             break;
         }
-        if Instant::now() >= deadline {
-            eyre::bail!("remote source did not observe the restart generation");
-        }
+        assert_that!(
+            Instant::now(),
+            lt(deadline),
+            "remote source did not observe the restart generation"
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
@@ -200,9 +207,11 @@ async fn remote_terminal_types_into_and_resizes_the_service() -> eyre::Result<()
         if echoed && resized {
             break;
         }
-        if Instant::now() >= deadline {
-            eyre::bail!("the service did not report the forwarded input and size");
-        }
+        assert_that!(
+            Instant::now(),
+            lt(deadline),
+            "the service did not report the forwarded input and size"
+        );
     }
 
     source.cancel();
@@ -221,9 +230,11 @@ async fn wait_for_logs<T>(
         if let Some(found) = source.logs_since("svc", 0).as_ref().and_then(&check) {
             return Ok(found);
         }
-        if Instant::now() >= deadline {
-            eyre::bail!("the mirror did not show the expected logs");
-        }
+        assert_that!(
+            Instant::now(),
+            lt(deadline),
+            "the mirror did not show the expected logs"
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
@@ -304,6 +315,8 @@ async fn detach_after_resolution_leaves_the_session_running() -> eyre::Result<()
     wait_for_running(&source).await?;
 
     source.cancel();
+    // The source goes, and its connection with it.
+    // ast-grep-ignore: no-explicit-drop
     drop(source);
     tokio::time::sleep(Duration::from_millis(50)).await;
 

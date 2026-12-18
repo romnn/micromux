@@ -81,16 +81,16 @@ pub(crate) fn not_found(
     } else {
         let _ = write!(
             body,
-            "<h1>No route serves <code>{}{}</code></h1><p class=\"muted\">{summary}</p>",
+            r#"<h1>No route serves <code>{}{}</code></h1><p class="muted">{summary}</p>"#,
             escape(host),
             escape(path)
         );
     }
     body.push_str(
-        "<button id=\"theme\" type=\"button\" hidden title=\"Switch the theme\"></button></header>",
+        r#"<button id="theme" type="button" hidden title="Switch the theme"></button></header>"#,
     );
     if sessions.is_empty() {
-        body.push_str("<p class=\"muted\">No session is registered with the proxy right now.</p>");
+        body.push_str(r#"<p class="muted">No session is registered with the proxy right now.</p>"#);
     } else {
         body.push_str(
             "<input id=\"filter\" type=\"search\" hidden autocomplete=\"off\" spellcheck=\"false\" \
@@ -121,27 +121,31 @@ fn session_block(body: &mut String, session: &ListedSession, open: bool, proxy_v
     let open = if open { " open" } else { "" };
     let _ = write!(
         body,
-        "<details{open}><summary><span class=\"name\">{}</span>",
+        r#"<details{open}><summary><span class="name">{}</span>"#,
         escape(&session.name)
     );
     if let Some(git) = &session.git {
-        let _ = write!(body, "<code class=\"muted\">{}</code>", escape(&git.branch));
+        let _ = write!(
+            body,
+            r#"<code class="muted">{}</code>"#,
+            escape(&git.branch)
+        );
         if let Some(pull_request) = &git.pull_request {
             let number = pull_request.number;
             if safe_https(&pull_request.url) {
                 let _ = write!(
                     body,
-                    "<a class=\"pill\" href=\"{}\">PR #{number}</a>",
+                    r#"<a class="pill" href="{}">PR #{number}</a>"#,
                     escape(&pull_request.url)
                 );
             } else {
-                let _ = write!(body, "<span class=\"pill\">PR #{number}</span>");
+                let _ = write!(body, r#"<span class="pill">PR #{number}</span>"#);
             }
         }
     }
     match &session.version {
         Some(version) if version == proxy_version => {
-            let _ = write!(body, "<span class=\"pill\">v{}</span>", escape(version));
+            let _ = write!(body, r#"<span class="pill">v{}</span>"#, escape(version));
         }
         Some(version) => {
             let relation = match compare(version, proxy_version) {
@@ -151,11 +155,11 @@ fn session_block(body: &mut String, session: &ListedSession, open: bool, proxy_v
             };
             let _ = write!(
                 body,
-                "<span class=\"pill warn\">v{}{relation}</span>",
+                r#"<span class="pill warn">v{}{relation}</span>"#,
                 escape(version)
             );
         }
-        None => body.push_str("<span class=\"pill warn\">version unknown</span>"),
+        None => body.push_str(r#"<span class="pill warn">version unknown</span>"#),
     }
     let _ = write!(
         body,
@@ -201,7 +205,7 @@ fn session_block(body: &mut String, session: &ListedSession, open: bool, proxy_v
         );
         let _ = write!(
             body,
-            "<span class=\"own\">{}</span></a></td>",
+            r#"<span class="own">{}</span></a></td>"#,
             breakable(path)
         );
         let service = route
@@ -211,7 +215,7 @@ fn session_block(body: &mut String, session: &ListedSession, open: bool, proxy_v
             .unwrap_or_default();
         let _ = write!(
             body,
-            "<td class=\"target\">{service}<span class=\"muted\">:{}</span></td></tr>",
+            r#"<td class="target">{service}<span class="muted">:{}</span></td></tr>"#,
             route.port
         );
     }
@@ -510,7 +514,7 @@ mod tests {
     fn a_session_lists_its_context_and_sorted_routes() {
         let mut listed = session("loop1", Some("0.5.1"));
         listed.git = Some(GitOverview {
-            branch: "feature/<script>&\"".to_string(),
+            branch: r#"feature/<script>&""#.to_string(),
             pull_request: Some(PullRequest {
                 number: 77,
                 url: "https://github.com/owner/repo/pull/77".to_string(),
@@ -525,17 +529,17 @@ mod tests {
         ];
         let page = not_found("localhost", "/", &[listed], &PROXY);
 
-        assert!(page.contains("<code class=\"muted\">feature/&lt;script&gt;&amp;&quot;</code>"));
+        assert!(page.contains(r#"<code class="muted">feature/&lt;script&gt;&amp;&quot;</code>"#));
         assert!(page.contains(
-            "<a class=\"pill\" href=\"https://github.com/owner/repo/pull/77\">PR #77</a>"
+            r#"<a class="pill" href="https://github.com/owner/repo/pull/77">PR #77</a>"#
         ));
         assert!(page.contains("v0.5.1 · older than proxy"));
         assert!(page.contains("4 routes · 2m ago"));
-        assert!(page.contains("web <span class=\"muted\">:20003</span>"));
+        assert!(page.contains(r#"web <span class="muted">:20003</span>"#));
 
         // The catch-all first, then `app` with its paths, then `api.app` under it
         let hrefs = page
-            .split("<tr><td><a href=\"")
+            .split(r#"<tr><td><a href=""#)
             .skip(1)
             .filter_map(|row| row.split('"').next())
             .collect::<Vec<_>>();
@@ -563,10 +567,10 @@ mod tests {
             ],
             &PROXY,
         );
-        assert!(page.contains("<span class=\"pill\">v0.5.2</span>"));
+        assert!(page.contains(r#"<span class="pill">v0.5.2</span>"#));
         assert!(page.contains("v0.6.0 · newer than proxy"));
         assert!(page.contains("vdev · differs from proxy"));
-        assert!(page.contains("<span class=\"pill warn\">version unknown</span>"));
+        assert!(page.contains(r#"<span class="pill warn">version unknown</span>"#));
     }
 
     /// A pull request URL that is not plain `https` stays unlinked.
@@ -577,7 +581,7 @@ mod tests {
             "http://example.com/1",
             "https:///x",
             "https://?x",
-            "https://a\" b",
+            r#"https://a" b"#,
         ] {
             assert!(!safe_https(url), "{url}");
         }
@@ -592,7 +596,7 @@ mod tests {
             }),
         });
         let page = not_found("localhost", "/", &[listed], &PROXY);
-        assert!(page.contains("<span class=\"pill\">PR #5</span>"));
+        assert!(page.contains(r#"<span class="pill">PR #5</span>"#));
         assert!(!page.contains("javascript:"));
     }
 
@@ -611,7 +615,7 @@ mod tests {
         assert!(page.contains("No route serves <code>typo.loop2.localhost/</code>"));
         let first = page.find("<details").unwrap_or_default();
         assert!(
-            page[first..].starts_with("<details open><summary><span class=\"name\">loop2</span>")
+            page[first..].starts_with(r#"<details open><summary><span class="name">loop2</span>"#)
         );
         assert_eq!(page.matches("<details open>").count(), 1);
 

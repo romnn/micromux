@@ -127,45 +127,48 @@ mod tests {
     use similar_asserts::assert_eq;
     use std::path::PathBuf;
 
-    /// Windows has no XDG directories; its user config is in the roaming application data.
-    #[cfg(not(windows))]
-    #[test]
-    fn the_user_config_lives_under_the_xdg_config_home() {
-        use super::xdg_user_config_path;
-
-        let home = Some(PathBuf::from("/home/me"));
-
-        // `$XDG_CONFIG_HOME` decides when it is an absolute path.
-        assert_eq!(
-            xdg_user_config_path(Some("/xdg".into()), home.clone()),
-            Some(PathBuf::from("/xdg/micromux/config.yaml"))
-        );
-
-        // Unset, empty or relative, it falls back to `~/.config`, on macOS as on Linux.
-        for xdg in [None, Some("".into()), Some("relative/config".into())] {
-            assert_eq!(
-                xdg_user_config_path(xdg, home.clone()),
-                Some(PathBuf::from("/home/me/.config/micromux/config.yaml"))
-            );
+    cfg_select! {
+        // Windows has no XDG directories; its user config is in the roaming application data.
+        windows => {
+            #[test]
+            fn the_user_config_lives_in_the_roaming_application_data() {
+                let Some(path) = super::user_config_path() else {
+                    return;
+                };
+                let appdata = std::env::var_os("APPDATA").map(PathBuf::from);
+                assert!(
+                    appdata.is_some_and(|appdata| path.starts_with(appdata)),
+                    "{}",
+                    path.display()
+                );
+                assert!(path.ends_with("config.yaml"), "{}", path.display());
+            }
         }
+        _ => {
+            #[test]
+            fn the_user_config_lives_under_the_xdg_config_home() {
+                use super::xdg_user_config_path;
 
-        // Without a home directory there is nowhere to look.
-        assert_eq!(xdg_user_config_path(None, None), None);
-    }
+                let home = Some(PathBuf::from("/home/me"));
 
-    #[cfg(windows)]
-    #[test]
-    fn the_user_config_lives_in_the_roaming_application_data() {
-        let Some(path) = super::user_config_path() else {
-            return;
-        };
-        let appdata = std::env::var_os("APPDATA").map(PathBuf::from);
-        assert!(
-            appdata.is_some_and(|appdata| path.starts_with(appdata)),
-            "{}",
-            path.display()
-        );
-        assert!(path.ends_with("config.yaml"), "{}", path.display());
+                // `$XDG_CONFIG_HOME` decides when it is an absolute path.
+                assert_eq!(
+                    xdg_user_config_path(Some("/xdg".into()), home.clone()),
+                    Some(PathBuf::from("/xdg/micromux/config.yaml"))
+                );
+
+                // Unset, empty or relative, it falls back to `~/.config`, on macOS as on Linux.
+                for xdg in [None, Some("".into()), Some("relative/config".into())] {
+                    assert_eq!(
+                        xdg_user_config_path(xdg, home.clone()),
+                        Some(PathBuf::from("/home/me/.config/micromux/config.yaml"))
+                    );
+                }
+
+                // Without a home directory there is nowhere to look.
+                assert_eq!(xdg_user_config_path(None, None), None);
+            }
+        }
     }
 
     #[test]

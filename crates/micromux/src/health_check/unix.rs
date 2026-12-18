@@ -84,6 +84,8 @@ impl ContainedProbe {
             mut shim,
             lifecycle,
         } = self;
+        // Closing the channel is the shim's cue to stop the probe.
+        // ast-grep-ignore: no-explicit-drop
         drop(lifecycle);
         if let Err(err) = shim.wait().await {
             tracing::debug!(?err, "cannot wait for the probe's containment shim");

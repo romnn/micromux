@@ -1,4 +1,5 @@
 use color_eyre::eyre;
+use googletest::prelude::*;
 use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers};
@@ -267,9 +268,11 @@ fn mirror(app: &mut App, id: &str, events: Vec<ServiceEvent>) -> eyre::Result<()
 fn record(app: &mut App, id: &str, events: Vec<ServiceEvent>) -> eyre::Result<()> {
     remote(app)?.record_events(id, events);
     while let Ok(change) = app.changes.try_recv() {
-        if app.apply_change(&change) {
-            eyre::bail!("an events change asked for a roster resync");
-        }
+        assert_that!(
+            app.apply_change(&change),
+            eq(false),
+            "an events change asked for a roster resync"
+        );
     }
     Ok(())
 }

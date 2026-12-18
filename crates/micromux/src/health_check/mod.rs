@@ -35,6 +35,7 @@ cfg_select! {
 
 use owner::DirectProbe;
 
+/// The resolved health verdict for a service.
 #[derive(
     Debug,
     Clone,
@@ -49,7 +50,6 @@ use owner::DirectProbe;
     serde::Deserialize,
     schemars::JsonSchema,
 )]
-/// The resolved health verdict for a service.
 pub enum Health {
     /// The service's healthcheck is currently passing.
     Healthy,
@@ -69,6 +69,7 @@ mod tests {
     use crate::model::SessionModelReader;
     use crate::test_util::{initial_model_entry, unique_tmp_dir};
     use color_eyre::eyre;
+    use googletest::prelude::*;
     use similar_asserts::assert_eq;
     use std::path::PathBuf;
 
@@ -161,10 +162,13 @@ mod tests {
                     {
                         return Ok(line.trim().parse()?);
                     }
-                    eyre::ensure!(
-                        std::time::Instant::now() < deadline,
+                    assert_that!(
+                        std::time::Instant::now(),
+                        lt(deadline),
                         "the probe never recorded its pid"
                     );
+                    // This closure runs on a blocking thread, outside the runtime.
+                    // ast-grep-ignore: no-thread-sleep-in-async
                     std::thread::sleep(std::time::Duration::from_millis(10));
                 }
             })
@@ -576,7 +580,7 @@ mod tests {
             }
         });
         let pid_path = dir.join(pid);
-        let recorded = runtime.block_on(async {
+        runtime.block_on(async {
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
             loop {
                 if let Ok(pid) = std::fs::read_to_string(&pid_path)
@@ -584,16 +588,15 @@ mod tests {
                 {
                     return Ok(pid);
                 }
-                eyre::ensure!(
-                    tokio::time::Instant::now() < deadline,
+                assert_that!(
+                    tokio::time::Instant::now(),
+                    lt(deadline),
                     "nothing wrote its pid to {}",
                     pid_path.display()
                 );
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
-        });
-        drop(runtime);
-        recorded
+        })
     }
 
     /// A direct probe that is cancelled is killed at once, with no grace period, so one that
@@ -702,7 +705,10 @@ mod tests {
         assert!(wait_reaped(shim), "the lost probe's shim was not reaped");
         assert_eq!(
             std::fs::read_to_string(dir.0.join("channel"))?,
-            "reported\nclosed\n"
+            indoc::indoc! {"
+                reported
+                closed
+            "}
         );
         Ok(())
     }

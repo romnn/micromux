@@ -530,8 +530,7 @@ async fn run_remote(
 /// Input typed while disconnected never got queued, because the capability refused it.
 fn resume_input(terminal: &mut TerminalForwarding) -> bool {
     let mut discarded = false;
-    while let Ok(input) = terminal.input.try_recv() {
-        drop(input);
+    while terminal.input.try_recv().is_ok() {
         discarded = true;
     }
     terminal.set_accepting(true);
@@ -1234,6 +1233,8 @@ async fn forward_input<C: RequestConnection>(
             paste: input.kind() == PtyInputKind::Paste,
         })
         .await?;
+    // The input holds its budget until the session answered.
+    // ast-grep-ignore: no-explicit-drop
     drop(input);
     settle_terminal_response(store, changes, response);
     Ok(())
@@ -1370,6 +1371,14 @@ fn record_notice(
     );
 }
 
+/// The kinds of change that each service has of its own, as opposed to the session-wide roster.
+const PER_SERVICE_CHANGES: [ChangeKind; 4] = [
+    ChangeKind::Status,
+    ChangeKind::Logs,
+    ChangeKind::Health,
+    ChangeKind::Events,
+];
+
 fn publish_full_refresh(changes: &broadcast::Sender<SessionChange>, service_ids: &[ServiceID]) {
     publish(
         changes,
@@ -1379,12 +1388,7 @@ fn publish_full_refresh(changes: &broadcast::Sender<SessionChange>, service_ids:
         },
     );
     for service_id in service_ids {
-        for kind in [
-            ChangeKind::Status,
-            ChangeKind::Logs,
-            ChangeKind::Health,
-            ChangeKind::Events,
-        ] {
+        for kind in PER_SERVICE_CHANGES {
             publish(
                 changes,
                 SessionChange {

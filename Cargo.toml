@@ -112,5 +112,6 @@ directories = "6"
 strip-ansi-escapes = "0.2"
 
 # testing
+googletest = "0.14"
 similar-asserts = "2.0.0"
 tempfile = "3"

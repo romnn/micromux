@@ -1084,6 +1084,29 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1033caf0b349c518623b5396bfb2cf0bddf44f0306d543a250e5743297aafd10"
 
 [[package]]
+name = "googletest"
+version = "0.14.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "07de445a934242060307c2570b9f2dc4788b02ff3637de2f42268756a3eaad4c"
+dependencies = [
+ "googletest_macro",
+ "num-traits",
+ "regex",
+ "rustversion",
+]
+
+[[package]]
+name = "googletest_macro"
+version = "0.14.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "088fcbe402e99d60ed6611e1b5105ab556b8a984a6a420977850d806c2aba882"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "hashbrown"
 version = "0.15.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1552,6 +1575,7 @@ dependencies = [
  "filedescriptor",
  "fs2",
  "futures",
+ "googletest",
  "humantime",
  "indexmap",
  "indoc",
@@ -1591,6 +1615,7 @@ dependencies = [
  "codespan-reporting",
  "color-eyre",
  "futures",
+ "googletest",
  "humantime",
  "indoc",
  "micromux",
@@ -1623,9 +1648,11 @@ dependencies = [
  "directories",
  "fs2",
  "futures",
+ "googletest",
  "indoc",
  "micromux",
  "nix 0.31.3",
+ "parking_lot",
  "schemars",
  "serde",
  "serde_json",
@@ -1644,6 +1671,7 @@ dependencies = [
  "chrono",
  "color-eyre",
  "fs2",
+ "googletest",
  "indoc",
  "micromux",
  "micromux-control",
@@ -1669,6 +1697,7 @@ dependencies = [
  "bytes",
  "color-eyre",
  "futures",
+ "googletest",
  "http-body-util",
  "hyper",
  "hyper-util",
@@ -1676,6 +1705,7 @@ dependencies = [
  "micromux",
  "micromux-control",
  "nix 0.31.3",
+ "parking_lot",
  "semver",
  "serde",
  "serde_json",
@@ -1699,6 +1729,7 @@ dependencies = [
  "color-eyre",
  "crossterm",
  "futures",
+ "googletest",
  "indexmap",
  "indoc",
  "itertools 0.15.0",

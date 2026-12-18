@@ -1040,10 +1040,10 @@ mod tests {
         fs::create_dir_all(&dir)?;
         fs::write(
             dir.join(".env"),
-            indoc::indoc! {"
+            indoc::indoc! {r#"
                 SPICEDB_PORT=50051
-                DEMO_API_SPICEDB_ENDPOINT=\"http://0.0.0.0:${SPICEDB_PORT}\"
-            "},
+                DEMO_API_SPICEDB_ENDPOINT="http://0.0.0.0:${SPICEDB_PORT}"
+            "#},
         )?;
 
         let mut cfg = service_config("svc", ("sh", &["-c", "true"]));
@@ -1463,6 +1463,7 @@ mod tests {
     }
 }
 
+/// How a service should be restarted after it exits.
 #[derive(
     Debug,
     Default,
@@ -1476,7 +1477,6 @@ mod tests {
     serde::Deserialize,
     schemars::JsonSchema,
 )]
-/// How a service should be restarted after it exits.
 pub enum RestartPolicy {
     /// Always restart the service when it exits.
     Always,

@@ -852,13 +852,13 @@ mod tests {
 
     #[test]
     fn disabled_config_seeds_disabled_model_state() -> eyre::Result<()> {
-        let raw = r#"
+        let raw = indoc::indoc! {r#"
             version: 1
             services:
               worker:
                 command: ["sh", "-c", "sleep 60"]
                 disabled: true
-        "#;
+        "#};
         let mut diagnostics = Vec::new();
         let config = from_str(raw, Path::new("."), 0usize, None, &mut diagnostics)?;
         let mux = Arc::new(Micromux::new(&config)?);

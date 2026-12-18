@@ -48,6 +48,8 @@ pub fn release_at_shutdown(claim: Option<ProjectClaim>, shutdown: CancellationTo
     if let Some(claim) = claim {
         tokio::spawn(async move {
             shutdown.cancelled().await;
+            // The task owns the claim until the shutdown, then releases it.
+            // ast-grep-ignore: no-explicit-drop
             drop(claim);
         });
     }
@@ -153,6 +155,7 @@ pub async fn resolve_config_path(
 #[cfg(all(test, unix))]
 mod tests {
     use color_eyre::eyre;
+    use googletest::prelude::*;
 
     /// A session's claim on its config lasts until the session starts stopping, so a session
     /// started meanwhile can claim the config and wait for the stopping one's cleanups.
@@ -169,19 +172,18 @@ mod tests {
             shutdown.clone(),
         );
         tokio::task::yield_now().await;
-        eyre::ensure!(
-            matches!(
-                micromux_control::claim_project_at(&lock),
-                Err(micromux_control::ClaimError::Held { .. })
-            ),
+        std::assert_matches!(
+            micromux_control::claim_project_at(&lock),
+            Err(micromux_control::ClaimError::Held { .. }),
             "the claim was released while the session ran"
         );
 
         shutdown.cancel();
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
         while micromux_control::claim_project_at(&lock).is_err() {
-            eyre::ensure!(
-                tokio::time::Instant::now() < deadline,
+            assert_that!(
+                tokio::time::Instant::now(),
+                lt(deadline),
                 "the claim outlived the shutdown"
             );
             tokio::task::yield_now().await;

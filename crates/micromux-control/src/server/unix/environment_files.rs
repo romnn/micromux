@@ -7,7 +7,8 @@
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::{PoisonError, RwLock};
+
+use parking_lot::RwLock;
 
 /// The private directory a session writes its environment files to, and whether it still may.
 ///
@@ -52,7 +53,7 @@ impl EnvironmentFiles {
     ///
     /// Returns an error when the files are closed, or the file cannot be written.
     pub(super) fn write(&self, service: Option<&str>, text: &str) -> std::io::Result<PathBuf> {
-        let open = self.open.read().unwrap_or_else(PoisonError::into_inner);
+        let open = self.open.read();
         if !*open {
             return Err(std::io::Error::other("the session is stopping"));
         }
@@ -76,7 +77,7 @@ impl EnvironmentFiles {
     ///
     /// Returns an error when the directory cannot be removed.
     pub(super) fn close(&self) -> std::io::Result<()> {
-        let mut open = self.open.write().unwrap_or_else(PoisonError::into_inner);
+        let mut open = self.open.write();
         *open = false;
         remove(&self.directory)
     }
@@ -98,7 +99,6 @@ fn remove(directory: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::PermissionsExt as _;
-    use std::sync::PoisonError;
     use std::time::Duration;
 
     use color_eyre::eyre;
@@ -165,12 +165,14 @@ mod tests {
 
         std::thread::scope(|scope| -> eyre::Result<()> {
             // Hold the lock a write holds, as a write that is under way does.
-            let writing = files.open.read().unwrap_or_else(PoisonError::into_inner);
+            let writing = files.open.read();
             let closing = scope.spawn(|| files.close());
             // A close that did not wait would remove the directory now, and the late file below
             // would have nowhere to go.
             std::thread::sleep(Duration::from_millis(100));
             std::fs::write(directory.join(".late.tmp"), "SECRET=\"1\"\n")?;
+            // The write ends after the late file, which lets the close go on.
+            // ast-grep-ignore: no-explicit-drop
             drop(writing);
             closing
                 .join()

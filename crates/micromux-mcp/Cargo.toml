@@ -50,6 +50,7 @@ nix = { workspace = true, features = ["signal"] }
 rustix = { workspace = true, features = ["process"] }
 
 [dev-dependencies]
+googletest.workspace = true
 similar-asserts.workspace = true
 # Paused clocks for tests of the session start deadline.
 tokio = { workspace = true, features = ["test-util"] }

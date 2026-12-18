@@ -429,6 +429,7 @@ pub(super) fn spawn_child(
     {
         // The shim got its own copy of its end of the channel, so the launch's copy goes, and the
         // shim's exit reads as an end of file.
+        // ast-grep-ignore: no-explicit-drop
         drop(start);
         return Ok(super::SpawnedChild {
             child: RunChild::contained(child, registrations, fence),
@@ -466,9 +467,7 @@ impl MasterCloser {
         reason = "the Windows closer hands the master to its thread; one signature keeps the \
                   caller portable"
     )]
-    pub(super) fn close(&self, master: Box<dyn portable_pty::MasterPty + Send>) {
-        drop(master);
-    }
+    pub(super) fn close(&self, _master: Box<dyn portable_pty::MasterPty + Send>) {}
 }
 
 #[cfg(test)]

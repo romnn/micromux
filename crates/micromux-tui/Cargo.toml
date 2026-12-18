@@ -62,6 +62,7 @@ futures.workspace = true
 nix = { workspace = true, features = ["signal", "term"] }
 
 [dev-dependencies]
+googletest.workspace = true
 color-eyre.workspace = true
 codespan-reporting.workspace = true
 similar-asserts.workspace = true

@@ -729,12 +729,12 @@ mod tests {
         working_dir: &Path,
         config_path: &CanonicalConfigPath,
     ) -> eyre::Result<Running> {
-        let yaml = indoc::indoc! {"
+        let yaml = indoc::indoc! {r#"
             version: 1
             services:
               svc:
-                command: [\"sh\", \"-c\", \"sleep 60\"]
-        "};
+                command: ["sh", "-c", "sleep 60"]
+        "#};
         let mut diagnostics = Vec::new();
         let config = micromux::from_str(yaml, working_dir, 0usize, None, &mut diagnostics)
             .map_err(|error| eyre::eyre!("parse: {error}"))?;
@@ -915,12 +915,12 @@ mod tests {
         let config_path = project.path().join("micromux.yaml");
         std::fs::write(
             &config_path,
-            indoc::indoc! {"
+            indoc::indoc! {r#"
                 version: 1
                 services:
                   svc:
-                    command: [\"sh\", \"-c\", \"sleep 60\"]
-            "},
+                    command: ["sh", "-c", "sleep 60"]
+            "#},
         )?;
         let config_path = CanonicalConfigPath::new(config_path)?;
         let running = boot(runtime_dir.path(), project.path(), &config_path)?;
@@ -960,12 +960,12 @@ mod tests {
         let config_path = project.join("micromux.yaml");
         std::fs::write(
             &config_path,
-            indoc::indoc! {"
+            indoc::indoc! {r#"
                 version: 1
                 services:
                   svc:
-                    command: [\"sh\", \"-c\", \"sleep 60\"]
-            "},
+                    command: ["sh", "-c", "sleep 60"]
+            "#},
         )?;
         // Mirror production startup: the endpoint is derived from the canonical config path.
         let canonical = CanonicalConfigPath::new(&config_path)?;

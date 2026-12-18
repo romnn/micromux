@@ -911,7 +911,7 @@ mod tests {
             76,
             concat!(
                 r#"{"level":"INFO","fields":{"message":"setup ok"}}"#,
-                " Error: relation \"app.credit_submission_file_classifications\" does not exist",
+                r#" Error: relation "app.credit_submission_file_classifications" does not exist"#,
             ),
         )];
         let regex = Regex::new("credit_submission_file_classifications").unwrap();
@@ -1137,7 +1137,15 @@ mod tests {
 
     #[test]
     fn strips_trailing_cr_from_crlf_lines() {
-        let records = vec![record(1, "first\r\nsecond\r"), record(2, "lone\r")];
+        let records = vec![
+            record(
+                1,
+                indoc::indoc! {"
+                    first\r
+                    second\r"},
+            ),
+            record(2, "lone\r"),
+        ];
         let out = shape(&records, &Shape::default());
         assert_eq!(lines(&out), vec!["first second", "lone"]);
     }
@@ -1244,7 +1252,7 @@ mod tests {
 
         assert!(out[0].line.contains("spans=[array:2]"));
         assert!(out[0].line.contains("attrs={object:1}"));
-        assert!(out[0].line.contains("bad\\u001b[31m=1"));
+        assert!(out[0].line.contains(r"bad\u001b[31m=1"));
         assert!(out[0].fields.get("spans").is_some_and(Value::is_array));
         assert!(out[0].fields.get("attrs").is_some_and(Value::is_object));
     }

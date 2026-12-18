@@ -125,6 +125,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use color_eyre::eyre;
+    use googletest::prelude::*;
 
     use crate::windows_job::tests::{
         HELD_FILE_ENV, HELPER_TIMEOUT, LEAVE_ENV, PARENT_HELPER, READY_FILE_ENV, helper_command,
@@ -167,12 +168,12 @@ mod tests {
         let mut parent = super::OwnedChild::start(parent, job)?;
         let deadline = Instant::now() + HELPER_TIMEOUT;
         while !ready.exists() {
-            eyre::ensure!(Instant::now() < deadline, "the descendant did not start");
+            assert_that!(Instant::now(), lt(deadline), "the descendant did not start");
             std::thread::sleep(Duration::from_millis(10));
         }
         let deadline = Instant::now() + HELPER_TIMEOUT;
         while !parent.has_exited()? {
-            eyre::ensure!(Instant::now() < deadline, "the parent did not exit");
+            assert_that!(Instant::now(), lt(deadline), "the parent did not exit");
             std::thread::sleep(Duration::from_millis(10));
         }
         let held_by_descendant = std::fs::remove_file(&held).is_err();

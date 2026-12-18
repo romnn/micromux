@@ -303,14 +303,14 @@ mod tests {
     fn escaped_text_stays_on_one_tui_row() {
         let out = format_line(r#"{"level":"info","message":"hello\nworld"}"#, true);
 
-        assert!(out.contains("hello\\nworld"));
+        assert!(out.contains(r"hello\nworld"));
     }
 
     #[test]
     fn escaped_terminal_controls_do_not_become_ansi() {
         let out = format_line(r#"{"level":"info","message":"bad\u001b[31m"}"#, true);
 
-        assert!(out.contains("bad\\u001b[31m"));
+        assert!(out.contains(r"bad\u001b[31m"));
         assert!(!out.contains("bad\x1b[31m"));
     }
 
@@ -321,7 +321,7 @@ mod tests {
             true,
         );
 
-        assert!(out.contains("bad\\u001b[31m"));
+        assert!(out.contains(r"bad\u001b[31m"));
         assert!(!out.contains("bad\x1b[31m"));
     }
 

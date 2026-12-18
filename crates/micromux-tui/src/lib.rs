@@ -1641,6 +1641,7 @@ mod tests {
     use codespan_reporting::diagnostic::Diagnostic;
     use color_eyre::eyre;
     use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers};
+    use googletest::prelude::*;
     use indoc::indoc;
     use micromux::{Command, TerminalSize};
     use ratatui::widgets::Widget as _;
@@ -1779,12 +1780,12 @@ mod tests {
     async fn ctrl_c_only_says_that_q_quits() -> eyre::Result<()> {
         let mut diagnostics = Vec::new();
         let parsed = micromux::from_str(
-            indoc::indoc! {"
+            indoc::indoc! {r#"
                 version: 1
                 services:
                   svc:
-                    command: [\"sleep\", \"30\"]
-            "},
+                    command: ["sleep", "30"]
+            "#},
             Path::new("."),
             0usize,
             None,
@@ -3208,7 +3209,7 @@ mod tests {
                 "Restart     on failure",
                 "i or Esc closes",
             ] {
-                assert!(service.contains(expected), "{expected}\n{service}");
+                assert_that!(service, contains_substring(expected));
             }
 
             press(&mut app, KeyCode::Char('u'));
@@ -3229,7 +3230,7 @@ mod tests {
                 ),
                 &format!("Ports       :{port}  WEB_PORT"),
             ] {
-                assert!(session.contains(expected), "{expected}\n{session}");
+                assert_that!(session, contains_substring(expected));
             }
 
             // The popup swallows other keys, its own key closes it, and Esc closes the other one.
@@ -3506,12 +3507,12 @@ mod tests {
     #[tokio::test]
     async fn pty_input_waits_in_the_global_budget_when_the_scheduler_queue_is_full()
     -> eyre::Result<()> {
-        let yaml = indoc::indoc! {"
+        let yaml = indoc::indoc! {r#"
             version: 1
             services:
               svc:
-                command: [\"true\"]
-        "};
+                command: ["true"]
+        "#};
         let mut diagnostics: Vec<Diagnostic<usize>> = Vec::new();
         let parsed = micromux::from_str(yaml, Path::new("."), 0, None, &mut diagnostics)
             .map_err(|err| eyre::eyre!(err.to_string()))?;
@@ -3551,12 +3552,12 @@ mod tests {
     #[tokio::test]
     async fn bracketed_paste_is_inert_in_command_mode_and_atomic_in_input_mode() -> eyre::Result<()>
     {
-        let yaml = indoc::indoc! {"
+        let yaml = indoc::indoc! {r#"
             version: 1
             services:
               svc:
-                command: [\"true\"]
-        "};
+                command: ["true"]
+        "#};
         let mut diagnostics: Vec<Diagnostic<usize>> = Vec::new();
         let parsed = micromux::from_str(yaml, Path::new("."), 0, None, &mut diagnostics)
             .map_err(|err| eyre::eyre!(err.to_string()))?;
@@ -3590,12 +3591,12 @@ mod tests {
 
     #[tokio::test]
     async fn bracketed_paste_stays_atomic_when_the_scheduler_queue_is_full() -> eyre::Result<()> {
-        let yaml = indoc::indoc! {"
+        let yaml = indoc::indoc! {r#"
             version: 1
             services:
               svc:
-                command: [\"true\"]
-        "};
+                command: ["true"]
+        "#};
         let mut diagnostics: Vec<Diagnostic<usize>> = Vec::new();
         let parsed = micromux::from_str(yaml, Path::new("."), 0, None, &mut diagnostics)
             .map_err(|err| eyre::eyre!(err.to_string()))?;
@@ -3638,13 +3639,13 @@ mod tests {
     /// A refused lifecycle command of the local TUI shows its message in the header.
     #[tokio::test]
     async fn a_refused_local_command_shows_why_in_the_header() -> eyre::Result<()> {
-        let yaml = indoc::indoc! {"
+        let yaml = indoc::indoc! {r#"
             version: 1
             services:
               svc:
-                command: [\"sh\", \"-c\", \"sleep 60\"]
+                command: ["sh", "-c", "sleep 60"]
                 disabled: true
-        "};
+        "#};
         let mut diagnostics = Vec::new();
         let parsed = micromux::from_str(yaml, Path::new("."), 0usize, None, &mut diagnostics)?;
         let cache = tempfile::tempdir()?;
@@ -3690,12 +3691,12 @@ mod tests {
 
     #[tokio::test]
     async fn oversized_paste_is_discarded_with_an_operator_notice() -> eyre::Result<()> {
-        let yaml = indoc::indoc! {"
+        let yaml = indoc::indoc! {r#"
             version: 1
             services:
               svc:
-                command: [\"true\"]
-        "};
+                command: ["true"]
+        "#};
         let mut diagnostics = Vec::new();
         let parsed = micromux::from_str(yaml, Path::new("."), 0usize, None, &mut diagnostics)?;
         let cache = tempfile::tempdir()?;
@@ -3827,12 +3828,12 @@ mod tests {
 
     #[tokio::test]
     async fn session_warning_outranks_terminal_notices() -> eyre::Result<()> {
-        let yaml = indoc::indoc! {"
+        let yaml = indoc::indoc! {r#"
             version: 1
             services:
               svc:
-                command: [\"true\"]
-        "};
+                command: ["true"]
+        "#};
         let mut diagnostics = Vec::new();
         let parsed = micromux::from_str(yaml, Path::new("."), 0usize, None, &mut diagnostics)?;
         let cache = tempfile::tempdir()?;
@@ -3869,12 +3870,12 @@ mod tests {
     /// for it at 120 columns, whatever the holder's name.
     #[tokio::test]
     async fn a_resource_refusal_fits_the_header() -> eyre::Result<()> {
-        let yaml = indoc::indoc! {"
+        let yaml = indoc::indoc! {r#"
             version: 1
             services:
               svc:
-                command: [\"true\"]
-        "};
+                command: ["true"]
+        "#};
         let mut diagnostics = Vec::new();
         let parsed = micromux::from_str(yaml, Path::new("."), 0usize, None, &mut diagnostics)?;
         let cache = tempfile::tempdir()?;

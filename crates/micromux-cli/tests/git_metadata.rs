@@ -8,6 +8,7 @@ use std::process::{Child, Stdio};
 use std::time::Duration;
 
 use color_eyre::eyre;
+use googletest::prelude::*;
 use indoc::indoc;
 use similar_asserts::assert_eq;
 
@@ -78,12 +79,14 @@ async fn connect(
         if let Ok(client) = micromux_control::Client::connect(&endpoint).await {
             return Ok(client);
         }
-        eyre::ensure!(
-            process.child.try_wait()?.is_none(),
+        assert_that!(
+            process.child.try_wait()?,
+            none(),
             "supervisor exited before becoming ready"
         );
-        eyre::ensure!(
-            tokio::time::Instant::now() < deadline,
+        assert_that!(
+            tokio::time::Instant::now(),
+            lt(deadline),
             "supervisor did not become ready"
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -133,8 +136,9 @@ async fn project_metadata_policy_overrides_the_user_default() -> eyre::Result<()
             if enabled {
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
                 while git.as_ref().and_then(|git| git.pull_request).is_none() {
-                    eyre::ensure!(
-                        tokio::time::Instant::now() < deadline,
+                    assert_that!(
+                        tokio::time::Instant::now(),
+                        lt(deadline),
                         "PR metadata did not arrive: user={user:?}, project={project:?}"
                     );
                     tokio::time::sleep(Duration::from_millis(20)).await;

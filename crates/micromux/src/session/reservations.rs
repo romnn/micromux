@@ -1390,16 +1390,19 @@ mod tests {
             two.poll("desk")?.state,
             ReservationState::Waiting { position: 1 }
         );
+        // ast-grep-ignore: no-explicit-drop
         drop(fence);
         assert_eq!(two.poll("desk")?.state, ReservationState::Granted);
 
         // The first session queues again after a restart of its own.
+        // ast-grep-ignore: no-explicit-drop
         drop(one_lease);
         let (_one_lease, one) = session("/projects/one/micromux.yaml", "one")?;
         one.reserve("desk", Request::default())?;
 
         // A restart of the second session's config replaces the holding instance: its token no
         // longer matches the grant, which passes to the first session.
+        // ast-grep-ignore: no-explicit-drop
         drop(two_lease);
         let (_restarted_lease, restarted) = session("/projects/two/micromux.yaml", "two")?;
         assert_eq!(one.poll("desk")?.state, ReservationState::Granted);

@@ -2,10 +2,11 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures::{SinkExt as _, StreamExt as _};
+use parking_lot::{Mutex, MutexGuard};
 use tokio::net::{UnixListener, UnixStream};
 use tokio_util::codec::{Framed, LinesCodec};
 use tokio_util::sync::CancellationToken;
@@ -137,6 +138,8 @@ pub async fn serve(
     if let Err(err) = registration_acceptor.await {
         tracing::warn!(%err, "the registration acceptor failed");
     }
+    // The lock goes only after the ports, so a successor finds them free.
+    // ast-grep-ignore: no-explicit-drop
     drop(lock);
     Ok(())
 }
@@ -305,7 +308,7 @@ impl Shared {
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+        self.state.lock()
     }
 
     /// Starts accepting connections on `bound`'s listeners and records them in `ports`.
