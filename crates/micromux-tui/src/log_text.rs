@@ -5,7 +5,7 @@
 //! scrolling, search and mouse selection work the same in either.
 
 use std::collections::HashMap;
-
+use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use ansi_to_tui::IntoText as _;
@@ -571,13 +571,14 @@ fn tagged_lines(record: TaggedRecord<'_>) -> (RecordKey, Vec<Line<'static>>) {
 /// The style it leaves set is read from a probe character on a line of its own after it, which
 /// also catches escape sequences that change the style without printing anything.
 pub(crate) fn parse_carried(text: &str, carry: Style) -> (Vec<Line<'static>>, Style) {
-    let mut lines = parse_ansi(&indoc::formatdoc!(
-        r"
-        {}{text}
-        {CARRY_PROBE}",
-        escape_sequence(carry)
-    ))
-    .lines;
+    let mut input = String::with_capacity(text.len() + 32);
+    if carry != Style::default() {
+        write_escape_sequence(&mut input, carry);
+    }
+    input.push_str(text);
+    input.push('\n');
+    input.push_str(CARRY_PROBE);
+    let mut lines = parse_ansi(&input).lines;
     // The probe's line is the last, drawn in the style the text left set.
     let left_set = lines
         .pop()
@@ -586,11 +587,10 @@ pub(crate) fn parse_carried(text: &str, carry: Style) -> (Vec<Line<'static>>, St
     (lines, left_set)
 }
 
-/// The escape sequence that sets `style`, as the parser produces it, on a terminal in its default
-/// style.
+/// Writes the escape sequence that sets `style`, as the parser produces it, to `out`.
 ///
 /// The parser never removes a modifier, so removed modifiers have no code here.
-fn escape_sequence(style: Style) -> String {
+fn write_escape_sequence(out: &mut String, style: Style) {
     const MODIFIER_CODES: [(Modifier, u8); 9] = [
         (Modifier::BOLD, 1),
         (Modifier::DIM, 2),
@@ -602,40 +602,53 @@ fn escape_sequence(style: Style) -> String {
         (Modifier::HIDDEN, 8),
         (Modifier::CROSSED_OUT, 9),
     ];
-    let modifiers = MODIFIER_CODES
-        .into_iter()
-        .filter(|(modifier, _)| style.add_modifier.contains(*modifier))
-        .map(|(_, code)| code.to_string());
-    let foreground = style.fg.map(|color| color_code(color, 30));
-    let background = style.bg.map(|color| color_code(color, 40));
-    let codes: Vec<String> = modifiers.chain(foreground).chain(background).collect();
-    format!("\x1b[{}m", codes.join(";"))
+    // The leading reset gives every code after it a separator to follow.
+    out.push_str("\x1b[0");
+    for (modifier, code) in MODIFIER_CODES {
+        if style.add_modifier.contains(modifier) {
+            let _ = write!(out, ";{code}");
+        }
+    }
+    if let Some(color) = style.fg {
+        write_color(out, color, 30);
+    }
+    if let Some(color) = style.bg {
+        write_color(out, color, 40);
+    }
+    out.push('m');
 }
 
-/// The code that sets `color` in the foreground for `base` 30 or the background for `base` 40.
-fn color_code(color: Color, base: u8) -> String {
-    let named = |offset: u8| (base + offset).to_string();
-    match color {
-        Color::Black => named(0),
-        Color::Red => named(1),
-        Color::Green => named(2),
-        Color::Yellow => named(3),
-        Color::Blue => named(4),
-        Color::Magenta => named(5),
-        Color::Cyan => named(6),
-        Color::Gray => named(7),
-        Color::Reset => named(9),
-        Color::DarkGray => named(60),
-        Color::LightRed => named(61),
-        Color::LightGreen => named(62),
-        Color::LightYellow => named(63),
-        Color::LightBlue => named(64),
-        Color::LightMagenta => named(65),
-        Color::LightCyan => named(66),
-        Color::White => named(67),
-        Color::Indexed(index) => format!("{};5;{index}", base + 8),
-        Color::Rgb(red, green, blue) => format!("{};2;{red};{green};{blue}", base + 8),
-    }
+/// Writes the code that sets `color` to `out`, in the foreground for `base` 30 or the background
+/// for `base` 40.
+fn write_color(out: &mut String, color: Color, base: u8) {
+    let named = match color {
+        Color::Black => 0,
+        Color::Red => 1,
+        Color::Green => 2,
+        Color::Yellow => 3,
+        Color::Blue => 4,
+        Color::Magenta => 5,
+        Color::Cyan => 6,
+        Color::Gray => 7,
+        Color::Reset => 9,
+        Color::DarkGray => 60,
+        Color::LightRed => 61,
+        Color::LightGreen => 62,
+        Color::LightYellow => 63,
+        Color::LightBlue => 64,
+        Color::LightMagenta => 65,
+        Color::LightCyan => 66,
+        Color::White => 67,
+        Color::Indexed(index) => {
+            let _ = write!(out, ";{};5;{index}", base + 8);
+            return;
+        }
+        Color::Rgb(red, green, blue) => {
+            let _ = write!(out, ";{};2;{red};{green};{blue}", base + 8);
+            return;
+        }
+    };
+    let _ = write!(out, ";{}", base + named);
 }
 
 /// The character [`parse_carried`] reads the style a record leaves set from.
