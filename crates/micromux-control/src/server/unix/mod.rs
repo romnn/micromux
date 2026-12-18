@@ -387,12 +387,11 @@ pub(crate) fn prune_dead_socket(socket_path: &Path) -> std::io::Result<bool> {
         Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => return Ok(false),
         Err(err) => return Err(err),
     }
-    let removed = match std::fs::remove_file(socket_path) {
+    match std::fs::remove_file(socket_path) {
         Ok(()) => Ok(true),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(err) => Err(err),
-    };
-    removed
+    }
 }
 
 /// Whether an owner holds the lock at `lock_path`, which a missing file never is.
