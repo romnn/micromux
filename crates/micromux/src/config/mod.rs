@@ -1042,7 +1042,7 @@ mod tests {
     use similar_asserts::assert_eq;
     use std::path::Path;
 
-    use super::{FoundConfig, find_config_file_up_to};
+    use super::find_config_file_up_to;
 
     /// The nearest config above the start wins, and the home directory is the last one searched.
     #[tokio::test]
@@ -1113,7 +1113,7 @@ mod tests {
 
         assert_eq!(
             found,
-            Some(FoundConfig {
+            Some(super::FoundConfig {
                 directory: project,
                 path: shared
             })
