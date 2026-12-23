@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v0.5.4
+
 - **`micromux`, `serve`, `ctl`, `env` and `exec` now find the project's config from its
   subdirectories too.** They walk up to the home directory, as the MCP server and `attach` do.
 - **On Unix, a config found above the current directory is refused when it belongs to another
