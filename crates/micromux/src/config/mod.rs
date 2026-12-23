@@ -3,7 +3,7 @@
 //! This module provides:
 //!
 //! - [`from_str`]: parse a YAML configuration into a typed [`ConfigFile`].
-//! - [`find_config_file`]: locate a config file in a directory.
+//! - [`find_config_file`]: locate the config file of the project a directory belongs to.
 //! - A set of configuration types (e.g. [`Service`], [`HealthCheck`]) and diagnostics-friendly
 //!   errors ([`ConfigError`]).
 
@@ -129,44 +129,106 @@ pub fn parse_duration(
         .transpose()
 }
 
-/// Candidate configuration file names, in lookup order.
-pub fn config_file_names() -> impl Iterator<Item = &'static str> {
-    [
-        "micromux.yaml",
-        ".micromux.yaml",
-        "micromux.yml",
-        ".micromux.yml",
-    ]
-    .into_iter()
+/// The names a configuration file may have, in lookup order.
+const CONFIG_FILE_NAMES: [&str; 4] = [
+    "micromux.yaml",
+    ".micromux.yaml",
+    "micromux.yml",
+    ".micromux.yml",
+];
+
+/// A configuration file found by [`find_config_file`].
+#[derive(Debug, PartialEq, Eq)]
+pub struct FoundConfig {
+    /// The project directory the file was found in.
+    pub directory: PathBuf,
+    /// The canonical path of the file, which lies outside `directory` when the file is a symlink.
+    pub path: PathBuf,
 }
 
-/// Find a configuration file in the given directory.
+/// Find the configuration file of the project that `dir` belongs to.
 ///
-/// The search checks [`config_file_names`] concurrently and returns the first file that exists.
+/// The search starts in `dir` and walks up to the first directory that holds a configuration
+/// file.
+/// It ends after the home directory, or at the root for a `dir` outside it.
 ///
 /// # Errors
 ///
-/// Returns an error if a file exists but cannot be canonicalized for reasons other than
-/// `NotFound`.
-pub async fn find_config_file(dir: &Path) -> std::io::Result<Option<PathBuf>> {
-    use futures::{StreamExt, TryStreamExt};
-    let mut found = futures::stream::iter(config_file_names().map(|path| dir.join(path)))
-        .map(|path| async move {
-            match tokio::fs::canonicalize(&path).await {
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                Err(err) => Err(err),
-                Ok(path) => Ok(Some(path)),
-            }
-        })
-        .buffered(8)
-        .into_stream();
+/// Returns an error if `dir` does not exist, or if the first configuration file cannot be used:
+/// its path does not resolve, or, on Unix, it lies above `dir` and belongs to another user than the
+/// one running micromux.
+pub async fn find_config_file(dir: &Path) -> std::io::Result<Option<FoundConfig>> {
+    let home = match directories::BaseDirs::new() {
+        Some(dirs) => tokio::fs::canonicalize(dirs.home_dir()).await.ok(),
+        None => None,
+    };
+    find_config_file_up_to(dir, home.as_deref()).await
+}
 
-    while let Some(path) = found.try_next().await? {
-        if let Some(path) = path {
-            return Ok(Some(path));
+async fn find_config_file_up_to(
+    dir: &Path,
+    home: Option<&Path>,
+) -> std::io::Result<Option<FoundConfig>> {
+    // A relative path has no ancestors to walk, and a symlinked one would miss `home`.
+    let dir = canonicalize(dir).await?;
+    for directory in dir.ancestors() {
+        for name in CONFIG_FILE_NAMES {
+            let candidate = directory.join(name);
+            // The candidate itself is checked, not what it links to, so a dangling symlink is an
+            // error instead of giving way to the config of another project further up.
+            let metadata = match tokio::fs::symlink_metadata(&candidate).await {
+                Ok(metadata) => metadata,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(path_error(&candidate, &err)),
+            };
+            // A session runs the commands in its config, so one that another user left in a shared
+            // directory such as `/tmp` must not run for a project below it.
+            // Like the check above, this is about the candidate itself: whoever owns a symlink
+            // chose what it links to.
+            if directory != dir && !owned_by_current_user(&metadata) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "{} belongs to another user; pass it with --config to use it",
+                        candidate.display()
+                    ),
+                ));
+            }
+            return Ok(Some(FoundConfig {
+                directory: directory.to_path_buf(),
+                path: canonicalize(&candidate).await?,
+            }));
+        }
+        if home == Some(directory) {
+            break;
         }
     }
     Ok(None)
+}
+
+/// Whether the user running micromux owns a file, which holds for every file on a platform without
+/// user ids.
+fn owned_by_current_user(metadata: &std::fs::Metadata) -> bool {
+    cfg_select! {
+        unix => {
+            std::os::unix::fs::MetadataExt::uid(metadata) == nix::unistd::geteuid().as_raw()
+        }
+        _ => {
+            let _ = metadata;
+            true
+        }
+    }
+}
+
+async fn canonicalize(path: &Path) -> std::io::Result<PathBuf> {
+    tokio::fs::canonicalize(path)
+        .await
+        .map_err(|err| path_error(path, &err))
+}
+
+/// Names the path in an I/O error, which carries none.
+fn path_error(path: &Path, err: &std::io::Error) -> std::io::Error {
+    std::io::Error::new(err.kind(), format!("{}: {err}", path.display()))
 }
 
 /// Configuration file format version.
@@ -979,6 +1041,85 @@ mod tests {
     use jsonschema::{Draft, Validator};
     use similar_asserts::assert_eq;
     use std::path::Path;
+
+    use super::find_config_file_up_to;
+
+    /// The nearest config above the start wins, and the home directory is the last one searched.
+    #[tokio::test]
+    async fn the_config_search_walks_up_to_the_home_directory() -> eyre::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = std::fs::canonicalize(directory.path())?;
+        let home = root.join("home");
+        let project = home.join("project");
+        let subdirectory = project.join("crates/api");
+        std::fs::create_dir_all(&subdirectory)?;
+        let search = async |home: &Path| {
+            let found = find_config_file_up_to(&subdirectory, Some(home)).await?;
+            Ok::<_, std::io::Error>(found.map(|found| found.path))
+        };
+
+        // A config above the home directory is out of reach from inside it.
+        let outside = root.join("micromux.yaml");
+        std::fs::write(&outside, "")?;
+        assert_eq!(search(&home).await?, None);
+
+        // A start outside the home directory searches further up.
+        assert_eq!(search(Path::new("/elsewhere")).await?, Some(outside));
+
+        // The home directory itself is searched.
+        let in_home = home.join("micromux.yaml");
+        std::fs::write(&in_home, "")?;
+        assert_eq!(search(&home).await?, Some(in_home));
+
+        // The nearest config wins, whichever of the names it has.
+        let nearest = project.join(".micromux.yml");
+        std::fs::write(&nearest, "")?;
+        assert_eq!(search(&home).await?, Some(nearest));
+        Ok(())
+    }
+
+    /// A dangling config symlink is an error that names it, so the config of a project above never
+    /// runs instead.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_config_search_reports_a_dangling_symlink() -> eyre::Result<()> {
+        let root = tempfile::tempdir()?;
+        let project = root.path().join("project");
+        std::fs::create_dir(&project)?;
+        std::fs::write(root.path().join("micromux.yaml"), "")?;
+        std::os::unix::fs::symlink("missing.yaml", project.join("micromux.yaml"))?;
+
+        let Err(err) = find_config_file_up_to(&project, None).await else {
+            eyre::bail!("the search passed over the dangling symlink");
+        };
+
+        assert!(err.to_string().contains("project/micromux.yaml"), "{err}");
+        Ok(())
+    }
+
+    /// A config reached through a symlink keeps the project directory it was found in.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_symlinked_config_belongs_to_the_directory_of_the_link() -> eyre::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = std::fs::canonicalize(directory.path())?;
+        let project = root.join("project");
+        std::fs::create_dir(&project)?;
+        let shared = root.join("shared.yaml");
+        std::fs::write(&shared, "")?;
+        std::os::unix::fs::symlink(&shared, project.join("micromux.yaml"))?;
+
+        let found = find_config_file_up_to(&project, None).await?;
+
+        assert_eq!(
+            found,
+            Some(super::FoundConfig {
+                directory: project,
+                path: shared
+            })
+        );
+        Ok(())
+    }
 
     fn compiled_schema() -> eyre::Result<Validator> {
         let schema: serde_json::Value =

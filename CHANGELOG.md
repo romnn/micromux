@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **`micromux`, `serve`, `ctl`, `env` and `exec` now find the project's config from its
+  subdirectories too.** They walk up to the home directory, as the MCP server and `attach` do.
+- **On Unix, a config found above the current directory is refused when it belongs to another
+  user**, such as one someone else left in `/tmp`. Pass it with `--config` to use it.
+
 ## v0.5.3
 
 - **A contained service without a `cleanup` whose `command` moved into a session of its own,

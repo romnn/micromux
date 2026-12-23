@@ -186,7 +186,7 @@ pub struct Registration {
     pub session_domain: String,
     /// Canonical config path, which identifies the session across reconnects.
     pub config_path: String,
-    /// Directory the session was launched in; older sessions omit it.
+    /// Directory the session works in, where its Git context is read; older sessions omit it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub working_dir: Option<String>,
     /// Process id of the session.

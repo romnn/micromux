@@ -117,7 +117,8 @@ impl Client {
     /// `-c`, whichever session the connection reaches.
     /// The session lets only a client of its own project control its services that need a
     /// resource.
-    /// Nothing is named when no config is found; the session then treats the client as unknown.
+    /// Nothing is named when no config is found or the search fails; the session then treats the
+    /// client as unknown.
     ///
     /// # Errors
     ///
@@ -125,7 +126,13 @@ impl Client {
     /// or [`ControlError::Unexpected`] when the session refuses the project.
     pub async fn describe_identified(&mut self, cwd: &Path) -> Result<SessionInfo, ControlError> {
         let session = self.describe().await?;
-        if let Some(config_path) = crate::select::config_for_target(cwd).await {
+        let config_path = crate::select::config_for_target(cwd)
+            .await
+            .unwrap_or_else(|err| {
+                tracing::warn!(%err, "cannot find this client's project");
+                None
+            });
+        if let Some(config_path) = config_path {
             let project = crate::endpoint::endpoint_hash(&config_path);
             match self.request(Request::Identify { project }).await? {
                 Response::Identified => {}

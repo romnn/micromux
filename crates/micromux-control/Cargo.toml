@@ -42,7 +42,6 @@ thiserror.workspace = true
 tracing.workspace = true
 
 # runtime dir + ownership lock
-directories.workspace = true
 fs2 = "0.4"
 tempfile.workspace = true
 

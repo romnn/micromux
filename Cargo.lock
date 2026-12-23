@@ -1669,7 +1669,6 @@ version = "0.5.3"
 dependencies = [
  "base64 0.23.1",
  "color-eyre",
- "directories",
  "fs2",
  "futures",
  "googletest",

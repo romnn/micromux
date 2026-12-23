@@ -594,13 +594,12 @@ pub(crate) struct ProjectSession {
     pub(crate) info: SessionInfo,
 }
 
-/// Connects to the session for the config found at or above the current directory, or for
-/// `config_path`.
+/// Connects to the session for `config_path`.
 ///
 /// Only that config's endpoints are probed, so a session for any other config never answers,
 /// not even one whose config lives under the current directory.
 pub(crate) async fn connect_project(
-    config_path: Option<&Path>,
+    config_path: &micromux_control::CanonicalConfigPath,
 ) -> Result<ProjectSession, crate::Error> {
     if !micromux_control::transport_supported() {
         return Err(crate::Error::Message(
@@ -609,18 +608,17 @@ pub(crate) async fn connect_project(
     }
 
     let working_dir = std::env::current_dir()?;
-    let config_path = crate::control::resolve_config_path(config_path, &working_dir).await?;
     let dir_statuses = runtime_dir_statuses();
     let runtime_dirs = usable_runtime_dirs(&dir_statuses);
     if runtime_dirs.is_empty() {
         return Err(crate::Error::Message(no_session_message(
             &dir_statuses,
             &[],
-            &config_path,
+            config_path,
             &working_dir,
         )));
     }
-    connect_project_session(&dir_statuses, &runtime_dirs, &working_dir, &config_path).await
+    connect_project_session(&dir_statuses, &runtime_dirs, &working_dir, config_path).await
 }
 
 async fn connect_project_session(
@@ -699,11 +697,14 @@ pub async fn run(action: CtlAction, config_path: Option<&Path>) -> Result<(), cr
         return report_reservation_wait(resource, *timeout, outcome);
     }
 
+    let config_path = crate::control::resolve_config(config_path)
+        .await?
+        .config_path;
     let ProjectSession {
         endpoint,
         mut client,
         ..
-    } = connect_project(config_path).await?;
+    } = connect_project(&config_path).await?;
     if mutates(&action) {
         client
             .describe_identified(&std::env::current_dir()?)
@@ -757,7 +758,11 @@ async fn wait_for_reservation(
     resource: &str,
     deadline: tokio::time::Instant,
 ) -> Result<ReservationWait, crate::Error> {
-    let Ok(found) = tokio::time::timeout_at(deadline, connect_project(config_path)).await else {
+    let connect = async {
+        let project = crate::control::resolve_config(config_path).await?;
+        connect_project(&project.config_path).await
+    };
+    let Ok(found) = tokio::time::timeout_at(deadline, connect).await else {
         return Ok(ReservationWait::TimedOut(None));
     };
     let ProjectSession { endpoint, .. } = found?;

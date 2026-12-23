@@ -196,6 +196,7 @@ fn setup_logging(
 /// A parsed config together with the printer that holds its source text, so later stages can
 /// still render diagnostics anchored in the file.
 struct LoadedConfig {
+    project: control::ProjectConfig,
     config: micromux::ConfigFile<usize>,
     printer: DiagnosticsPrinter,
 }
@@ -256,6 +257,7 @@ enum ClaimPolicy {
 /// Establishes the session (identity, allocated ports, and the proxy port), builds the
 /// supervisor, and registers its routes before any service starts.
 async fn start_supervisor(
+    project: &control::ProjectConfig,
     config: &micromux::ConfigFile<usize>,
     printer: &DiagnosticsPrinter,
     shutdown: &micromux::CancellationToken,
@@ -270,15 +272,8 @@ async fn start_supervisor(
     // instead of waiting alongside this one and starting the same services.
     // A stopping session releases its claim as it starts stopping, so its cleanups are waited
     // for below.
-    let claim = match config
-        .config_path
-        .as_deref()
-        .map(micromux_control::CanonicalConfigPath::new)
-        .transpose()?
-        .map(|config_path| micromux_control::claim_project(&config_path))
-        .transpose()
-    {
-        Ok(claim) => claim,
+    let claim = match micromux_control::claim_project(&project.config_path) {
+        Ok(claim) => Some(claim),
         Err(micromux_control::ClaimError::Control(err))
             if claim_policy == ClaimPolicy::BestEffort =>
         {
@@ -299,13 +294,13 @@ async fn start_supervisor(
     )?;
     proxy::latch_port(&mut session).await?;
     let mux = build_supervisor(config, printer, session)?.with_git_metadata(git_metadata);
-    let routes = match config.config_path.as_deref() {
-        Some(config_path) => {
-            let working_dir = std::env::current_dir().ok();
-            proxy::register(&mux, config_path, working_dir.as_deref(), shutdown).await?
-        }
-        None => None,
-    };
+    let routes = proxy::register(
+        &mux,
+        &project.config_path,
+        Some(&project.working_dir),
+        shutdown,
+    )
+    .await?;
     Ok(Supervisor {
         mux: std::sync::Arc::new(mux),
         routes,
@@ -317,22 +312,16 @@ async fn load_config(
     options: &options::Options,
     color_choice: termcolor::ColorChoice,
 ) -> Result<LoadedConfig, Error> {
-    let working_dir = std::env::current_dir()?;
-    let config_path = match options.config_path.as_ref() {
-        Some(config_path) => Some(config_path.clone()),
-        None => micromux::find_config_file(&working_dir).await?,
-    };
-    let config_path = config_path
-        .ok_or_else(|| Error::Message("missing config file".to_string()))?
-        .canonicalize()?;
+    let project = control::resolve_config(options.config_path.as_deref()).await?;
+    let config_path = &project.config_path;
     let config_dir = config_path
         .parent()
         .ok_or_else(|| Error::Message("failed to get config file".to_string()))?;
 
-    let raw_config = micromux::read_config_file_async(&config_path).await?;
+    let raw_config = micromux::read_config_file_async(config_path).await?;
 
     let diagnostic_printer = DiagnosticsPrinter::new(color_choice);
-    let file_id = diagnostic_printer.add_source_file(&config_path, raw_config.clone());
+    let file_id = diagnostic_printer.add_source_file(config_path.as_path(), raw_config.clone());
     let mut diagnostics: Vec<Diagnostic<usize>> = vec![];
 
     let config = match micromux::from_str(
@@ -363,8 +352,9 @@ async fn load_config(
         return Err(Error::DiagnosticsEmitted);
     }
 
-    config.config_path = Some(config_path);
+    config.config_path = Some(config_path.as_path().to_path_buf());
     Ok(LoadedConfig {
+        project,
         config,
         printer: diagnostic_printer,
     })
@@ -452,44 +442,32 @@ async fn run_command(command: options::Command, options: options::Options) -> Re
 ///
 /// Control is default on, with an opt-out via `--no-control` or `control: { enabled: false }`.
 /// The claim is released when `shutdown` fires either way.
-async fn start_tui_control(
+fn start_tui_control(
     options: &options::Options,
+    project: &control::ProjectConfig,
     config: &micromux::ConfigFile<usize>,
     handles: &micromux::Handles,
     claim: Option<micromux_control::ProjectClaim>,
     shutdown: &micromux::CancellationToken,
-) -> Result<Option<String>, Error> {
+) -> Option<String> {
     if options.no_control || !config.config.control.enabled {
         control::release_at_shutdown(claim, shutdown.clone());
-        return Ok(None);
+        return None;
     }
-    let unavailable = || Some("the control plane is unavailable for this session".to_string());
-    let working_dir = std::env::current_dir()?;
-    match control::resolve_config_path(options.config_path.as_deref(), &working_dir).await {
-        Ok(config_path) => Ok(
-            match control::spawn(
-                handles,
-                claim,
-                &config_path,
-                &working_dir,
-                config.config.name.clone(),
-                shutdown.clone(),
-            ) {
-                control::SpawnStatus::Started => None,
-                control::SpawnStatus::OwnedByOther => Some(
-                    "another micromux already owns this project; both copies may run services"
-                        .to_string(),
-                ),
-                control::SpawnStatus::Unavailable => unavailable(),
-            },
+    match control::spawn(
+        handles,
+        claim,
+        &project.config_path,
+        &project.working_dir,
+        config.config.name.clone(),
+        shutdown.clone(),
+    ) {
+        control::SpawnStatus::Started => None,
+        control::SpawnStatus::OwnedByOther => Some(
+            "another micromux already owns this project; both copies may run services".to_string(),
         ),
-        Err(err) => {
-            tracing::warn!(
-                ?err,
-                "control plane disabled: could not resolve config path"
-            );
-            control::release_at_shutdown(claim, shutdown.clone());
-            Ok(unavailable())
+        control::SpawnStatus::Unavailable => {
+            Some("the control plane is unavailable for this session".to_string())
         }
     }
 }
@@ -530,7 +508,11 @@ async fn run() -> Result<(), Error> {
     // thread, after which nothing is written to the log file.
     let _log_guard = setup_logging(&options)?;
 
-    let LoadedConfig { config, printer } = load_config(&options, color_choice).await?;
+    let LoadedConfig {
+        project,
+        config,
+        printer,
+    } = load_config(&options, color_choice).await?;
     // Settle the TUI's settings before any service starts, so a broken user config stops nothing.
     let mouse = ui_settings::mouse_options(
         options.ui_setting_flags(),
@@ -540,6 +522,7 @@ async fn run() -> Result<(), Error> {
     .await?;
 
     let Supervisor { mux, routes, claim } = start_supervisor(
+        &project,
         &config,
         &printer,
         &shutdown,
@@ -552,7 +535,8 @@ async fn run() -> Result<(), Error> {
         routes.report_to(handles.session.clone(), shutdown.clone());
     }
 
-    let control_warning = start_tui_control(&options, &config, &handles, claim, &shutdown).await?;
+    let control_warning =
+        start_tui_control(&options, &project, &config, &handles, claim, &shutdown);
 
     let input = handles.terminal.clone();
     let mut source =
@@ -610,9 +594,14 @@ async fn run_headless(options: options::Options) -> Result<(), Error> {
     // Hold the guard for the whole run: dropping it stops the non-blocking log writer.
     let _log_guard = setup_logging(&options)?;
     let color_choice = options.color_choice.unwrap_or(termcolor::ColorChoice::Auto);
-    let LoadedConfig { config, printer } = load_config(&options, color_choice).await?;
+    let LoadedConfig {
+        project,
+        config,
+        printer,
+    } = load_config(&options, color_choice).await?;
 
     let Supervisor { mux, routes, claim } = start_supervisor(
+        &project,
         &config,
         &printer,
         &shutdown,
@@ -627,14 +616,11 @@ async fn run_headless(options: options::Options) -> Result<(), Error> {
 
     // The control plane is the only way to reach a headless session, so it is mandatory here — the
     // `--no-control` / `control.enabled` opt-out applies to the TUI, not to `serve`.
-    let working_dir = std::env::current_dir()?;
-    let config_path =
-        control::resolve_config_path(options.config_path.as_deref(), &working_dir).await?;
     let status = control::spawn(
         &handles,
         claim,
-        &config_path,
-        &working_dir,
+        &project.config_path,
+        &project.working_dir,
         config.config.name.clone(),
         shutdown.clone(),
     );
@@ -647,7 +633,7 @@ async fn run_headless(options: options::Options) -> Result<(), Error> {
         ));
     }
 
-    tracing::info!(config = %config_path.display(), "micromux serve: headless supervisor running");
+    tracing::info!(config = %project.config_path.display(), "micromux serve: headless supervisor running");
     tokio::spawn({
         let shutdown = shutdown.clone();
         let reader = handles.reader.clone();

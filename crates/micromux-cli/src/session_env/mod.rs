@@ -218,9 +218,12 @@ async fn connect(
         .map(SessionSelector::parse)
         .filter(|selector| *selector != SessionSelector::Current);
     let Some(selector) = selector else {
-        return match crate::ctl::connect_project(target.config).await {
+        let config_path = crate::control::resolve_config(target.config)
+            .await?
+            .config_path;
+        return match crate::ctl::connect_project(&config_path).await {
             Ok(session) => Ok(Some((session.client, session.info))),
-            Err(err) if target.if_running => not_running_or(err, target.config).await,
+            Err(err) if target.if_running => not_running_or(&err, &config_path),
             Err(err) => Err(err),
         };
     };
@@ -242,16 +245,14 @@ async fn connect(
 /// has released that lock and its endpoint while its services still drain, but keeps its
 /// registry lock until they are gone.
 /// Neither must pass for a project without a session.
-async fn not_running_or(
-    err: crate::Error,
-    config: Option<&Path>,
+fn not_running_or(
+    err: &crate::Error,
+    config_path: &micromux_control::CanonicalConfigPath,
 ) -> Result<Option<(Client, SessionInfo)>, crate::Error> {
-    let working_dir = std::env::current_dir()?;
-    let config_path = crate::control::resolve_config_path(config, &working_dir).await?;
     // The registry is asked while the hold keeps a successor from claiming the config, so a
     // stopping session that exits meanwhile cannot hand over unseen to one that is starting.
-    if let Some(unclaimed) = micromux_control::hold_unclaimed_project(&config_path)? {
-        let live = micromux::PortRegistry::user().is_live(&config_path)?;
+    if let Some(unclaimed) = micromux_control::hold_unclaimed_project(config_path)? {
+        let live = micromux::PortRegistry::user().is_live(config_path)?;
         // The hold is needed only until the registry answered.
         // ast-grep-ignore: no-explicit-drop
         drop(unclaimed);

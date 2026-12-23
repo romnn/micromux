@@ -446,7 +446,8 @@ pub struct SessionInfo {
     /// Session name (config `name:` if set, else `basename(working_dir)`).
     #[serde(default)]
     pub name: String,
-    /// The directory the session was launched in.
+    /// The directory the session works in: the project directory its config was found in, or the
+    /// launch directory when the config was given explicitly.
     #[serde(default)]
     pub working_dir: String,
     /// The canonical config path that keys this session's endpoint.

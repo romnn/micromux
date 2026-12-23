@@ -108,9 +108,15 @@ impl Session {
 
     /// Serves the config already written to `directory`.
     fn serve(directory: tempfile::TempDir) -> eyre::Result<Self> {
+        let working_dir = directory.path().to_path_buf();
+        Self::serve_from(directory, &working_dir)
+    }
+
+    /// Serves the config already written to `directory`, started in `working_dir`.
+    fn serve_from(directory: tempfile::TempDir, working_dir: &Path) -> eyre::Result<Self> {
         let supervisor = common::micromux(directory.path())
             .arg("serve")
-            .current_dir(directory.path())
+            .current_dir(working_dir)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -522,6 +528,45 @@ fn ctl_and_env_agree_on_a_changed_env_file() -> eyre::Result<()> {
     assert!(output.status.success(), "{}", stderr(&output));
     assert_eq!(stdout(&output), "it's changed in env file\n");
     assert_eq!(stderr(&output), "");
+    Ok(())
+}
+
+/// A subdirectory belongs to the project above it: a session started there runs the project's
+/// config under the project's name, and commands run there reach that session.
+#[test]
+fn a_subdirectory_starts_and_reaches_the_projects_session() -> eyre::Result<()> {
+    let directory = tempfile::tempdir()?;
+    write_project(directory.path())?;
+    let subdirectory = directory.path().join("crates/api");
+    std::fs::create_dir_all(&subdirectory)?;
+    let session = Session::serve_from(directory, &subdirectory)?;
+    // Both commands share the project's private state, which `run` would look for in the
+    // subdirectory.
+    let run_there = |args: &[&str]| {
+        micromux(session.path(), args)
+            .current_dir(&subdirectory)
+            .output()
+    };
+
+    let output = run_there(&["env", "SHARED"])?;
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(stdout(&output), "from session file\n");
+
+    let output = run_there(&["ctl", "ls"])?;
+    assert!(output.status.success(), "{}", stderr(&output));
+
+    // The error names the session.
+    let name = session
+        .path()
+        .file_name()
+        .ok_or_else(|| eyre::eyre!("the project has no directory name"))?
+        .to_string_lossy();
+    let output = run_there(&["env", "NO_SUCH_VARIABLE"])?;
+    assert!(
+        stderr(&output).contains(&format!("session `{name}`")),
+        "{}",
+        stderr(&output)
+    );
     Ok(())
 }
 
