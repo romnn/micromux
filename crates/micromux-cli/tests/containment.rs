@@ -938,15 +938,15 @@ fn sigkilled_supervisor_runs_the_cleanup_exactly_once() -> eyre::Result<()> {
 
     let survivors = survivors_after(&pids, Duration::from_secs(20));
     assert_that!(survivors, is_empty(), "survived the supervisor");
+    // The second line, which says how the cleanup ended, is the last thing the shim writes.
+    let log = read_lines(&state.log("svc"), 2, Duration::from_secs(20))?;
     // The cleanup ran in `work` with the service's variable, and only once even after settling.
-    read_lines(&work.join("cleanups"), 1, Duration::from_secs(20))?;
     std::thread::sleep(Duration::from_secs(2));
     assert_eq!(
         std::fs::read_to_string(work.join("cleanups"))?,
         "from-service\n"
     );
     // The shim framed the cleanup's log itself, naming the run its supervisor offered it for.
-    let log = std::fs::read_to_string(state.log("svc"))?;
     let lines = log.lines().collect::<Vec<_>>();
     assert!(
         lines
