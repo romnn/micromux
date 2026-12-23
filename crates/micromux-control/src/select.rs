@@ -298,18 +298,21 @@ async fn resolve_current(
     config_override: Option<&Path>,
 ) -> Result<ResolvedSession, SelectError> {
     let target = config_override.unwrap_or(cwd);
-    let config_path = config_for_target(target).await.ok_or_else(|| {
-        SelectError::NoSession(Box::new(probe_report(
-            if config_override.is_some() {
-                format!("no micromux config found at or above {}", target.display())
-            } else {
-                "no micromux config found from the current directory".to_string()
-            },
-            None,
-            dir_statuses,
-            SocketProbeDetails::default(),
-        )))
-    })?;
+    let config_path = config_for_target(target)
+        .await
+        .map_err(ControlError::from)?
+        .ok_or_else(|| {
+            SelectError::NoSession(Box::new(probe_report(
+                if config_override.is_some() {
+                    format!("no micromux config found at or above {}", target.display())
+                } else {
+                    "no micromux config found from the current directory".to_string()
+                },
+                None,
+                dir_statuses,
+                SocketProbeDetails::default(),
+            )))
+        })?;
     let endpoints = runtime_dirs
         .iter()
         .map(|runtime_dir| endpoint_for(runtime_dir, &config_path))
@@ -660,52 +663,23 @@ fn probe_report(
 }
 
 /// Resolve a config target: use a file directly or search upward from a directory.
-#[must_use]
-pub async fn config_for_target(path: &Path) -> Option<CanonicalConfigPath> {
-    if tokio::fs::metadata(path)
-        .await
-        .is_ok_and(|metadata| metadata.is_file())
-    {
-        return tokio::fs::canonicalize(path)
-            .await
-            .ok()
-            .map(CanonicalConfigPath::from_canonicalized);
-    }
-    find_config_upward(path).await
-}
-
-/// Walk upward from `start` (stopping after the home directory), returning the first
-/// canonicalized micromux config path found.
 ///
-/// Hand-rolled instead of delegating to `micromux::find_config_file`: that function's future
-/// captures a path-joining closure, which the rmcp `#[tool]` macro's higher-ranked `'static`
-/// bound rejects in the MCP tool futures that await this resolver — this future must stay
-/// closure-free.
-async fn find_config_upward(start: &Path) -> Option<CanonicalConfigPath> {
-    let home = directories::BaseDirs::new().map(|dirs| dirs.home_dir().to_path_buf());
-    find_config_upward_with_home(start, home.as_deref()).await
-}
-
-async fn find_config_upward_with_home(
-    start: &Path,
-    home: Option<&Path>,
-) -> Option<CanonicalConfigPath> {
-    let mut directory = start.to_path_buf();
-    loop {
-        for name in micromux::config_file_names() {
-            let candidate = directory.join(name);
-            if let Ok(canonical) = tokio::fs::canonicalize(&candidate).await {
-                return Some(CanonicalConfigPath::from_canonicalized(canonical));
-            }
-        }
-        if home.is_some_and(|home| directory == home) {
-            return None;
-        }
-        match directory.parent() {
-            Some(parent) => directory = parent.to_path_buf(),
-            None => return None,
-        }
-    }
+/// # Errors
+///
+/// Returns the errors of [`micromux::find_config_file`], or an error if the file cannot be
+/// resolved.
+pub async fn config_for_target(path: &Path) -> std::io::Result<Option<CanonicalConfigPath>> {
+    let is_file = tokio::fs::metadata(path)
+        .await
+        .is_ok_and(|metadata| metadata.is_file());
+    let canonical = if is_file {
+        Some(tokio::fs::canonicalize(path).await?)
+    } else {
+        micromux::find_config_file(path)
+            .await?
+            .map(|found| found.path)
+    };
+    Ok(canonical.map(CanonicalConfigPath::from_canonicalized))
 }
 
 #[cfg(all(test, unix))]
@@ -763,53 +737,6 @@ mod tests {
             shutdown,
             _runner: runner,
         })
-    }
-
-    #[tokio::test]
-    async fn upward_config_search_stops_after_checking_home() -> eyre::Result<()> {
-        let root = tempfile::Builder::new()
-            .prefix("micromux-control-home-boundary-")
-            .tempdir()?;
-        let home = root.path().join("home/me");
-        let project = home.join("repo/subdir");
-        std::fs::create_dir_all(&project)?;
-        std::fs::write(
-            root.path().join("micromux.yaml"),
-            indoc::indoc! {r"
-                version: 1
-                services: {}
-            "},
-        )?;
-
-        let found = find_config_upward_with_home(&project, Some(&home)).await;
-
-        assert_eq!(found, None);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn upward_config_search_outside_home_still_walks_to_root() -> eyre::Result<()> {
-        let root = tempfile::Builder::new()
-            .prefix("micromux-control-outside-home-")
-            .tempdir()?;
-        let project = root.path().join("tmp/project");
-        std::fs::create_dir_all(&project)?;
-        let config = root.path().join("micromux.yaml");
-        std::fs::write(
-            &config,
-            indoc::indoc! {r"
-            version: 1
-            services: {}
-        "},
-        )?;
-
-        let found = find_config_upward_with_home(&project, Some(Path::new("/home/me"))).await;
-
-        assert_eq!(
-            found.as_deref(),
-            Some(std::fs::canonicalize(config)?.as_path())
-        );
-        Ok(())
     }
 
     /// Absent probes collapse into a count with a few examples, however many there are, while

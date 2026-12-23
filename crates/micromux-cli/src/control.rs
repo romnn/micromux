@@ -11,7 +11,7 @@
 //! capability: a `Request::Shutdown` cancels it to stop the whole session (the same path as
 //! Ctrl-C).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use micromux::{CancellationToken, Handles};
@@ -133,22 +133,40 @@ pub fn spawn(
     SpawnStatus::Started
 }
 
-/// Resolve the canonical config path the same way `load_config` does, for endpoint derivation.
+/// The config micromux works with, and the directory its session works in.
+pub struct ProjectConfig {
+    pub config_path: CanonicalConfigPath,
+    /// The directory the config was found in, so a session is the same wherever in the project it
+    /// starts, or the launch directory for a config given explicitly.
+    pub working_dir: PathBuf,
+}
+
+/// Resolve the config given explicitly, or else the config of the project that the current
+/// directory belongs to.
 ///
 /// # Errors
 ///
 /// Returns an error if no config file can be found or canonicalized.
-pub async fn resolve_config_path(
-    explicit: Option<&Path>,
-    working_dir: &Path,
-) -> Result<CanonicalConfigPath, crate::Error> {
-    let config_path = match explicit {
-        Some(path) => Some(path.to_path_buf()),
-        None => micromux::find_config_file(working_dir).await?,
-    };
-    let config_path =
-        config_path.ok_or_else(|| crate::Error::Message("missing config file".to_string()))?;
-    Ok(CanonicalConfigPath::new(config_path)?)
+pub async fn resolve_config(explicit: Option<&Path>) -> Result<ProjectConfig, crate::Error> {
+    let launch_dir = std::env::current_dir()?;
+    if let Some(config_path) = explicit {
+        return Ok(ProjectConfig {
+            config_path: CanonicalConfigPath::new(config_path)?,
+            working_dir: launch_dir,
+        });
+    }
+    let found = micromux::find_config_file(&launch_dir)
+        .await?
+        .ok_or_else(|| {
+            crate::Error::Message(format!(
+                "no micromux config found at or above {}",
+                launch_dir.display()
+            ))
+        })?;
+    Ok(ProjectConfig {
+        config_path: CanonicalConfigPath::new(found.path)?,
+        working_dir: found.directory,
+    })
 }
 
 #[cfg(all(test, unix))]

@@ -736,7 +736,8 @@ struct ServiceLocation {
     pid: u32,
     /// The session's config path.
     config_path: String,
-    /// The directory the session was launched in.
+    /// The directory the session works in: the project directory its config was found in, or the
+    /// launch directory when the config was given explicitly.
     working_dir: String,
     /// The matching service's current snapshot (state, health, run generation, command, advertised
     /// ports), or `None` if the session did not return a snapshot for it (it stopped answering,
@@ -1527,12 +1528,15 @@ impl McpServer {
         if !transport_supported() {
             return Err(error_data(ToolError::Unsupported));
         }
-        let config_path = select::config_for_target(&target).await.ok_or_else(|| {
-            ErrorData::invalid_params(
-                format!("no micromux config found at or above {}", target.display()),
-                None,
-            )
-        })?;
+        let config_path = select::config_for_target(&target)
+            .await
+            .map_err(|err| ErrorData::invalid_params(err.to_string(), None))?
+            .ok_or_else(|| {
+                ErrorData::invalid_params(
+                    format!("no micromux config found at or above {}", target.display()),
+                    None,
+                )
+            })?;
         let dir_statuses = self.discovery.runtime_dir_statuses();
         let runtime_dirs = usable_runtime_dirs(&dir_statuses);
         if runtime_dirs.is_empty() {
@@ -1775,12 +1779,15 @@ impl McpServer {
             .path
             .as_deref()
             .map_or_else(|| self.cwd.clone(), PathBuf::from);
-        let config_path = select::config_for_target(&target).await.ok_or_else(|| {
-            ErrorData::invalid_params(
-                format!("no micromux config found at or above {}", target.display()),
-                None,
-            )
-        })?;
+        let config_path = select::config_for_target(&target)
+            .await
+            .map_err(|err| ErrorData::invalid_params(err.to_string(), None))?
+            .ok_or_else(|| {
+                ErrorData::invalid_params(
+                    format!("no micromux config found at or above {}", target.display()),
+                    None,
+                )
+            })?;
         let report = tokio::task::spawn_blocking(move || {
             // `None` lets the config's own `strict:` key decide, matching session startup.
             micromux::validate_config_file(&config_path, None)
