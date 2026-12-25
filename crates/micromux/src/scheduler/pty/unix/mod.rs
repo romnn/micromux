@@ -126,8 +126,9 @@ impl PtyWriter {
         self.write_all(data, Some(PTY_INPUT_WRITE_TIMEOUT))
     }
 
-    pub(super) fn write_terminal_response(&mut self, data: &[u8]) -> io::Result<()> {
-        // Keep a response ahead of later input and retry backpressure without a deadline.
+    /// Writes an escape sequence, such as a terminal response, whole.
+    pub(super) fn write_sequence(&mut self, data: &[u8]) -> io::Result<()> {
+        // Keep it ahead of later input and retry backpressure without a deadline.
         //
         // This avoids deliberately abandoning a partially written escape sequence, while PTY
         // cancellation still interrupts the wait during teardown.

@@ -220,7 +220,7 @@ The logs pane's top-right corner names any active filter, such as `level ≥ INF
 
 ## Sending input to a service
 
-Some processes want input — a REPL, a prompt, a dev server waiting on a keypress. Press `a` to enter **input mode**: keystrokes are forwarded to the selected service's PTY until you leave input mode with `Ctrl+]`.
+Some processes want input — a REPL, a prompt, a dev server waiting on a keypress. Press `a` to enter **input mode**: keystrokes are forwarded to the selected service's PTY until you leave input mode with `Ctrl+]`. The arrow keys, `Home`, `End` and pastes arrive in the form the program asked its terminal for, so a shell or a REPL with bracketed paste inserts several pasted lines as one block.
 
 A `Ctrl-Z` typed in input mode can suspend the service, whose process group is the terminal's foreground group; restart the service to recover it.
 

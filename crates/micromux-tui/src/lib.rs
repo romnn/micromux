@@ -1547,6 +1547,9 @@ fn is_copy_chord(key: crossterm::event::KeyEvent) -> bool {
 /// micromux may have asked its own terminal for the kitty protocol, or tmux for modifyOtherKeys,
 /// which report keys such as Ctrl+Shift+C or Ctrl+I apart that legacy terminals send alike; this
 /// folds them back into the legacy bytes. Super and the other modifiers legacy terminals cannot send are left out.
+///
+/// Cursor keys take their normal form here; the session, which knows the service's terminal modes,
+/// sends the application form to a service that asked for it.
 fn key_event_to_bytes(
     code: crossterm::event::KeyCode,
     modifiers: crossterm::event::KeyModifiers,

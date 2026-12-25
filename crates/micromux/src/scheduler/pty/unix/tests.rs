@@ -73,6 +73,7 @@ fn test_pty_handles(
         master,
         writer,
         size,
+        SharedTermMode::default(),
         log_reader,
     )
 }
@@ -712,6 +713,7 @@ fn pty_input_write_times_out_when_the_slave_queue_is_full() -> eyre::Result<()> 
             cancel_read,
             poller: PtyPoller::new()?,
         },
+        mode: SharedTermMode::default(),
     };
 
     let ready_deadline = Instant::now() + Duration::from_secs(3);
@@ -783,6 +785,7 @@ fn active_pty_input_retains_its_global_budget_without_blocking_enqueue() -> eyre
         pair.master,
         Box::new(writer),
         Arc::new(AtomicU32::new(0)),
+        SharedTermMode::default(),
         &log_reader,
     )?;
 
@@ -953,6 +956,7 @@ fn pty_input_timeout_measures_stalls_instead_of_total_transfer_time() -> eyre::R
             cancel_read,
             poller: PtyPoller::new()?,
         },
+        mode: SharedTermMode::default(),
     };
     let reader = thread::spawn(move || -> io::Result<usize> {
         let mut reader = pipe.read;
@@ -985,6 +989,58 @@ fn pty_input_timeout_measures_stalls_instead_of_total_transfer_time() -> eyre::R
         gt(PTY_INPUT_WRITE_TIMEOUT),
         "test transfer did not outlive one stall interval"
     );
+    Ok(())
+}
+
+/// A paste ends only at its own end marker, and gets that also when its text stalled, which is
+/// reported while the service still does not read.
+#[test]
+fn a_paste_ends_at_its_end_marker_alone() -> eyre::Result<()> {
+    let mut pipe = Pipe::new()?;
+    pipe.write.set_non_blocking(true)?;
+    let poll_write = pipe.write.try_clone()?;
+    let (cancel_read, cancellation) = PtyCancellation::pipe()?;
+    let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+    let writer = PtyWriter {
+        service_id: "svc".to_string(),
+        run_id: RunId::new(1),
+        events_tx,
+        cancellation,
+        endpoint: WriterEndpoint {
+            writer: Box::new(pipe.write),
+            poll_write,
+            cancel_read,
+            poller: PtyPoller::new()?,
+        },
+        mode: Arc::new(AtomicU32::new(TermMode::BRACKETED_PASTE.bits())),
+    };
+    let mut paste = b"\x1b[201~\x03".to_vec();
+    paste.resize(MAX_PTY_PASTE_BYTES, b'x');
+    let paste = PreparedPtyInput::prepare(
+        &InputBudget::shared_with_limit(MAX_PTY_PASTE_BYTES),
+        "svc".to_string(),
+        paste,
+        PtyInputKind::Paste,
+    )?;
+    let (queue, queued) = std_mpsc::sync_channel(1);
+    queue.send(PtyWrite::Input(paste))?;
+    // The writer ends, and closes the pipe, once it wrote what is queued.
+    // ast-grep-ignore: no-explicit-drop
+    drop(queue);
+    let writer = thread::spawn(move || writer.run(&queued));
+
+    assert_matches!(
+        events_rx.blocking_recv(),
+        Some(ProcessEvent::InputDropped { .. })
+    );
+    let mut received = Vec::new();
+    pipe.read.read_to_end(&mut received)?;
+    writer
+        .join()
+        .map_err(|_| eyre::eyre!("the PTY writer panicked"))?;
+
+    assert!(received.starts_with(b"\x1b[200~[201~x"));
+    assert!(received.ends_with(b"x\x1b[201~"));
     Ok(())
 }
 

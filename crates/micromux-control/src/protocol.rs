@@ -231,16 +231,17 @@ pub enum Request {
         /// field: omission must never silently mean "apply".
         dry_run: bool,
     },
-    /// Write bytes to a service's PTY, as typed into an attached TUI.
+    /// Type into a service's PTY, as in an attached TUI.
     ///
+    /// The session gives cursor keys and pastes the form that the service asked its terminal for.
     /// Input from every client, the session's own TUI included, is written in the order the
     /// session receives it, and one request's bytes are written contiguously.
     /// The MCP server never sends it: agents get no tool that types into a service.
     SendInput {
         /// Target service id, matched exactly.
         service: ServiceID,
-        /// The bytes to write, at most [`micromux::MAX_PTY_INPUT_BATCH_BYTES`] unless `paste` is
-        /// set.
+        /// Keys as a terminal in its default modes sends them, at most
+        /// [`micromux::MAX_PTY_INPUT_BATCH_BYTES`], or the text of a paste.
         data: InputBytes,
         /// Whether the bytes are one paste, which may be up to [`MAX_REMOTE_PASTE_BYTES`].
         #[serde(default)]
