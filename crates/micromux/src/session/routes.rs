@@ -31,7 +31,7 @@ pub struct Route {
     pub strip_prefix: bool,
     /// Browser URL of the route, ending in its path; for the catch-all, the bare session domain.
     pub url: String,
-    /// Upstream port on 127.0.0.1.
+    /// Upstream port on `127.0.0.1` or `[::1]`.
     pub port: u16,
     /// The service whose `ports` list contains the upstream port, if exactly one does.
     #[serde(default, skip_serializing_if = "Option::is_none")]

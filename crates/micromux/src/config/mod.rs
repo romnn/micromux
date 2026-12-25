@@ -456,7 +456,7 @@ pub struct RouteConfig {
     pub path: Option<Spanned<String>>,
     /// Whether the proxy removes `path` from the request path before forwarding.
     pub strip_prefix: bool,
-    /// Upstream port on 127.0.0.1, before interpolation.
+    /// Upstream port on `127.0.0.1` or `[::1]`, before interpolation.
     pub port: Spanned<String>,
 }
 

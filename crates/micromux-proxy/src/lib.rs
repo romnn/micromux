@@ -2,9 +2,9 @@
 //! `http://<route>.<session>.<domain>`.
 //!
 //! One proxy runs per user.
-//! It listens on loopback, routes each request by its `Host` header to the `127.0.0.1` port a
-//! session registered for it, and passes WebSocket upgrades and streaming responses through
-//! without buffering.
+//! It listens on loopback, routes each request by its `Host` header to the loopback port a session
+//! registered for it, and passes WebSocket upgrades and streaming responses through without
+//! buffering.
 //! Sessions register over a local Unix socket for as long as they hold the connection open (see
 //! [`protocol`]), and the first session that needs the proxy starts it.
 //! The proxy exits by itself once no session has been registered for its idle period.

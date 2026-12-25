@@ -217,7 +217,7 @@
           },
           "port": {
             "$ref": "#/definitions/scalar",
-            "description": "Upstream port on 127.0.0.1. May reference micromux's own environment and the session variables, such as an allocate_ports name, but not service env files."
+            "description": "Upstream port on 127.0.0.1 or [::1]. May reference micromux's own environment and the session variables, such as an allocate_ports name, but not service env files."
           }
         }
       }

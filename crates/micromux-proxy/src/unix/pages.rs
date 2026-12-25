@@ -248,7 +248,7 @@ pub(crate) fn bad_gateway(
         None => format!("session <strong>{}</strong>", escape(session)),
     };
     let body = format!(
-        "<h1>Service unavailable</h1><p><code>{}</code> is routed to {target} on <code>127.0.0.1:{port}</code>, but nothing \
+        "<h1>Service unavailable</h1><p><code>{}</code> is routed to {target} on <code>localhost:{port}</code>, but nothing \
          accepted the connection: {}.</p><p>The service may still be starting, or it has \
          stopped. Check it in micromux.</p>",
         escape(route),
@@ -512,7 +512,7 @@ mod tests {
         );
         assert!(page.contains("<strong>api</strong>"));
         assert!(page.contains("<strong>luup2</strong>"));
-        assert!(page.contains("127.0.0.1:20001"));
+        assert!(page.contains("localhost:20001"));
     }
 
     /// A session line shows its escaped branch, a linked pull request, its version against the
