@@ -40,19 +40,26 @@ fn within(host: &str, domain: &str) -> bool {
 }
 
 /// Whether a visitor of `host` came for the overview rather than a route: the host is a loopback
-/// address or the parent domain of a session, such as `localhost`.
-fn overview_host(host: &str, sessions: &[ListedSession]) -> bool {
+/// address or `localhost`.
+fn overview_host(host: &str) -> bool {
     let address = host.trim_start_matches('[').trim_end_matches(']');
     address
         .parse::<std::net::IpAddr>()
         .is_ok_and(|address| address.is_loopback())
         || host == micromux::session::DEFAULT_DOMAIN
-        || sessions
-            .iter()
-            .any(|session| session.domain.split_once('.').map(|(_, parent)| parent) == Some(host))
 }
 
-/// The page for a hostname and path no route serves.
+/// Whether the page for `host` lists the live sessions: the host names this machine or belongs to
+/// a session.
+///
+/// Every other hostname is somebody else's, and learns nothing about the sessions.
+pub(crate) fn lists_sessions(host: &str, sessions: &[ListedSession]) -> bool {
+    overview_host(host)
+        || within(host, micromux::session::DEFAULT_DOMAIN)
+        || sessions.iter().any(|session| within(host, &session.domain))
+}
+
+/// The page for a hostname and path no route serves, where [`lists_sessions`] allows it.
 ///
 /// Each live session folds out to its routes.
 /// The session whose domain contains the host comes first and starts unfolded, as does a lone
@@ -76,7 +83,7 @@ pub(crate) fn not_found(
         .filter(|domain| within(host, domain))
         .max_by_key(|domain| domain.len());
     let mut body = String::from("<header>");
-    if path == "/" && likely.is_none() && overview_host(host, sessions) {
+    if path == "/" && likely.is_none() && overview_host(host) {
         let _ = write!(body, "<h1>{summary}</h1>");
     } else {
         let _ = write!(
@@ -628,6 +635,37 @@ mod tests {
         owner.domain = "localhost".to_string();
         let page = not_found("localhost", "/", &[owner], &PROXY);
         assert!(page.contains("No route serves <code>localhost/</code>"));
+    }
+
+    /// Only this machine's own names and the names of a live session's domain list the sessions.
+    #[test]
+    fn foreign_hostnames_do_not_list_the_sessions() {
+        let mut custom = session("shop", None);
+        custom.domain = "shop.example.test".to_string();
+        let sessions = [session("loop1", None), custom];
+
+        for host in [
+            "localhost",
+            "127.0.0.1",
+            "[::1]",
+            "stopped.localhost",
+            "typo.loop1.localhost",
+            "shop.example.test",
+            "typo.shop.example.test",
+        ] {
+            assert!(lists_sessions(host, &sessions), "{host}");
+        }
+        for host in [
+            "example.com",
+            "localhost.example.com",
+            "notlocalhost",
+            "example.test",
+            "other.example.test",
+            "192.0.2.1",
+            "",
+        ] {
+            assert!(!lists_sessions(host, &sessions), "{host}");
+        }
     }
 
     #[test]

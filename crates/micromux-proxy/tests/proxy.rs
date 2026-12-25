@@ -706,8 +706,8 @@ async fn upgrades_become_tunnels() -> eyre::Result<()> {
     Ok(())
 }
 
-/// Unknown hosts list the live sessions, and a route whose upstream is down names its session and
-/// service.
+/// Unknown local hosts list the live sessions, other hostnames get a page without them, and a
+/// route whose upstream is down names its session and service.
 #[tokio::test]
 async fn error_pages_name_sessions_and_services() -> eyre::Result<()> {
     let proxy = start_proxy(Duration::from_secs(60)).await?;
@@ -727,6 +727,11 @@ async fn error_pages_name_sessions_and_services() -> eyre::Result<()> {
         missing.contains(&format!("http://api.one.localhost:{}/", proxy.port)),
         "{missing}"
     );
+
+    let foreign = get(proxy.port, &format!("example.com:{}", proxy.port)).await?;
+    assert!(foreign.starts_with("HTTP/1.1 404"), "{foreign}");
+    assert!(!foreign.contains("one.localhost"), "{foreign}");
+    assert!(!foreign.contains("/projects/one"), "{foreign}");
 
     let down = get(proxy.port, "api.one.localhost").await?;
     assert!(down.starts_with("HTTP/1.1 502"), "{down}");

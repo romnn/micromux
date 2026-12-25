@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **The proxy lists the live sessions only on `localhost` and the names under it, on a loopback
+  address, and on a live session's domain and the names under it.** Any other hostname gets a plain
+  404.
+
 ## v0.5.4
 
 - **`micromux`, `serve`, `ctl`, `env` and `exec` now find the project's config from its

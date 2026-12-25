@@ -47,15 +47,7 @@ async fn handle(mut request: Request<Incoming>, port: u16, shared: &Shared) -> R
         return text(StatusCode::BAD_REQUEST, "the request names no host");
     };
     let Some(target) = shared.lookup(port, &host, request.uri().path()) else {
-        return html(
-            StatusCode::NOT_FOUND,
-            pages::not_found(
-                &host,
-                request.uri().path(),
-                &shared.listed_sessions_with_git().await,
-                &shared.facts(),
-            ),
-        );
+        return no_route(&host, request.uri().path(), port, shared).await;
     };
     let route = format!("{host}{}", target.path.as_deref().unwrap_or_default());
     let bad_gateway = |error: &str| {
@@ -146,6 +138,23 @@ async fn handle(mut request: Request<Incoming>, port: u16, shared: &Shared) -> R
 
     strip_hop_by_hop(response.headers_mut());
     response.map(BodyExt::boxed)
+}
+
+/// The answer for a hostname and path no route serves.
+async fn no_route(host: &str, path: &str, port: u16, shared: &Shared) -> Response<Body> {
+    if !pages::lists_sessions(host, &shared.listed_sessions()) {
+        return text(
+            StatusCode::NOT_FOUND,
+            &format!(
+                "no route serves this hostname; http://localhost:{port}/ lists the live sessions"
+            ),
+        );
+    }
+    let sessions = shared.listed_sessions_with_git().await;
+    html(
+        StatusCode::NOT_FOUND,
+        pages::not_found(host, path, &sessions, &shared.facts()),
+    )
 }
 
 /// The origin-form target the upstream receives for `uri`: its path and query, with `strip`
