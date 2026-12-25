@@ -1,4 +1,4 @@
-//! `micromux ctl wait`, exercised through the real binary against a headless session.
+//! `micromux ctl`, above all `ctl wait`, exercised through the real binary against a headless session.
 #![cfg(unix)]
 
 use std::path::Path;
@@ -188,5 +188,27 @@ fn ctl_wait_treats_a_completed_job_as_ready() -> eyre::Result<()> {
         "{listed}"
     );
     assert!(listed.contains("execution=Failed exit_code=7"), "{listed}");
+    Ok(())
+}
+
+/// A reader that stops early, such as `head` or `grep -q`, does not fail the command.
+#[test]
+fn ctl_ends_quietly_once_its_reader_is_gone() -> eyre::Result<()> {
+    let session = Session::start(CONFIG)?;
+    let directory = session.directory.path();
+    let (reader, writer) = std::io::pipe()?;
+    // The reader leaves before the command prints anything.
+    // ast-grep-ignore: no-explicit-drop
+    drop(reader);
+    let output = common::micromux(directory)
+        .args(["ctl", "ls"])
+        .current_dir(directory)
+        .stdin(Stdio::null())
+        .stdout(writer)
+        .stderr(Stdio::piped())
+        .spawn()?
+        .wait_with_output()?;
+    assert_eq!(String::from_utf8_lossy(&output.stderr), "");
+    assert!(output.status.success(), "{}", output.status);
     Ok(())
 }

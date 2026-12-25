@@ -1,5 +1,6 @@
 //! The `micromux ctl` client: a thin dogfood of the control protocol for humans and scripts.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use micromux_control::{
@@ -11,6 +12,7 @@ use micromux_control::{
 use micromux_control::wait::{self, ChangeWaker, ReservationWait, WaitFor, WaitVerdict};
 
 use crate::options::CtlAction;
+use crate::stdout;
 
 fn request_for(action: &CtlAction) -> Request {
     match action {
@@ -110,37 +112,46 @@ fn mutates(action: &CtlAction) -> bool {
 }
 
 /// Prints each resource's holder, then the requests waiting for it in queue order.
-fn print_reservations(reservations: &[micromux::ResourceView]) {
+fn print_reservations(
+    out: &mut impl Write,
+    reservations: &[micromux::ResourceView],
+) -> std::io::Result<()> {
     if reservations.is_empty() {
-        return;
+        return Ok(());
     }
-    println!("  resources:");
+    writeln!(out, "  resources:")?;
     for view in reservations {
         match &view.owner {
-            Some(owner) => println!(
+            Some(owner) => writeln!(
+                out,
                 "    - {}: held by {}, granted {}, {}",
                 view.name,
                 owner.claim,
                 micromux::display_time(owner.granted_at_unix_ms),
                 micromux::renew_label(owner.claim.renew_by_unix_ms)
-            ),
-            None => println!("    - {}: free", view.name),
+            )?,
+            None => writeln!(out, "    - {}: free", view.name)?,
         }
         for (index, claim) in view.waiters.iter().enumerate() {
-            println!(
+            writeln!(
+                out,
                 "      {}. {claim}, queued {}",
                 index + 1,
                 micromux::display_time(claim.requested_at_unix_ms)
-            );
+            )?;
         }
     }
+    Ok(())
 }
 
 /// Prints where the session's request for a resource stands, then the resource's queue.
 ///
 /// A grant past its deadline, such as one released while nobody waited, stays with the session
 /// until another session queues.
-fn print_reservation(reply: &micromux::ReservationReply) {
+fn print_reservation(
+    out: &mut impl Write,
+    reply: &micromux::ReservationReply,
+) -> std::io::Result<()> {
     let resource = &reply.view.name;
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -149,29 +160,34 @@ fn print_reservation(reply: &micromux::ReservationReply) {
         .unwrap_or_default();
     match (reply.state, reply.own_claim()) {
         (micromux::ReservationState::Granted, Some(claim)) if claim.renew_by_unix_ms <= now_ms => {
-            println!(
+            writeln!(
+                out,
                 "{resource}: held; the session keeps running its services and hands the resource \
                  over as soon as another session queues"
-            );
+            )?;
         }
-        (micromux::ReservationState::Granted, Some(claim)) => println!(
+        (micromux::ReservationState::Granted, Some(claim)) => writeln!(
+            out,
             "{resource}: granted; the session {}",
             micromux::renew_label(claim.renew_by_unix_ms)
-        ),
-        (micromux::ReservationState::Waiting { position }, Some(_)) => println!(
+        )?,
+        (micromux::ReservationState::Waiting { position }, Some(_)) => writeln!(
+            out,
             "{resource}: waiting at position {position} of {}; the services that need it start \
              once the session gets it",
             reply.view.waiters.len()
-        ),
+        )?,
         (micromux::ReservationState::Releasing, _) => {
-            println!(
+            writeln!(
+                out,
                 "{resource}: being handed over to a waiting session once the services that need it \
                  stopped"
-            );
+            )?;
         }
-        _ => println!("{resource}: released"),
+        _ => writeln!(out, "{resource}: released")?,
     }
-    print_reservations(std::slice::from_ref(&reply.view));
+    print_reservations(out, std::slice::from_ref(&reply.view))?;
+    Ok(())
 }
 
 fn service_origin_label(service: &micromux::ServiceSnapshot) -> String {
@@ -198,8 +214,8 @@ fn service_retired_label(service: &micromux::ServiceSnapshot) -> String {
 }
 
 /// Prints the session's hostnames and allocated ports.
-fn print_session(session: &micromux::SessionSummary) {
-    println!("  session: {}", session.name);
+fn print_session(out: &mut impl Write, session: &micromux::SessionSummary) -> std::io::Result<()> {
+    writeln!(out, "  session: {}", session.name)?;
     if !session.routes.is_empty() {
         let routing = match &session.routing {
             Some(micromux::RoutingStatus::Unavailable { reason }) => {
@@ -208,7 +224,7 @@ fn print_session(session: &micromux::SessionSummary) {
             Some(micromux::RoutingStatus::Pending) => " (not registered yet)".to_string(),
             Some(micromux::RoutingStatus::Registered) | None => String::new(),
         };
-        println!("  urls:{routing}");
+        writeln!(out, "  urls:{routing}")?;
         for route in &session.routes {
             let service = route
                 .service
@@ -220,18 +236,20 @@ fn print_session(session: &micromux::SessionSummary) {
             } else {
                 ""
             };
-            println!(
+            writeln!(
+                out,
                 "    - {} -> 127.0.0.1:{}{stripped}{service}",
                 route.url, route.port
-            );
+            )?;
         }
     }
     if !session.allocated_ports.is_empty() {
-        println!("  ports:");
+        writeln!(out, "  ports:")?;
         for (name, port) in &session.allocated_ports {
-            println!("    - {name}={port}");
+            writeln!(out, "    - {name}={port}")?;
         }
     }
+    Ok(())
 }
 
 /// Suffix marking a job, and a manual one.
@@ -285,12 +303,16 @@ fn dependency_failure_label(service: &micromux::ServiceSnapshot) -> String {
     )
 }
 
-fn print_services(services: &[micromux::ServiceSnapshot]) {
+fn print_services(
+    out: &mut impl Write,
+    services: &[micromux::ServiceSnapshot],
+) -> std::io::Result<()> {
     for service in services {
         let health = service
             .health
             .map_or_else(|| "-".to_string(), |health| health.to_string());
-        println!(
+        writeln!(
+            out,
             "{:<20} id={} origin={}{}{} desired={:?} execution={:?}{} health={} generation={}{}{}{}",
             service.name,
             service.id,
@@ -313,8 +335,9 @@ fn print_services(services: &[micromux::ServiceSnapshot]) {
             config_stale_label(service),
             service_retired_label(service),
             dependency_failure_label(service)
-        );
+        )?;
     }
+    Ok(())
 }
 
 fn dynamic_receipt_line(receipt: &micromux_control::DynamicServiceAck) -> String {
@@ -324,8 +347,12 @@ fn dynamic_receipt_line(receipt: &micromux_control::DynamicServiceAck) -> String
     )
 }
 
-fn print_health_attempt(attempt: &micromux::HealthAttempt) {
-    println!(
+fn print_health_attempt(
+    out: &mut impl Write,
+    attempt: &micromux::HealthAttempt,
+) -> std::io::Result<()> {
+    writeln!(
+        out,
         "attempt {} `{}` -> {}",
         attempt.attempt,
         attempt.command,
@@ -333,20 +360,25 @@ fn print_health_attempt(attempt: &micromux::HealthAttempt) {
             || "running".to_string(),
             |result| format!("success={} exit_code={}", result.success, result.exit_code)
         )
-    );
+    )?;
     for line in &attempt.output {
-        println!("  {}", line.line);
+        writeln!(out, "  {}", line.line)?;
     }
+    Ok(())
 }
 
-fn print_reconcile(receipt: &micromux::ReconcileReceipt) {
-    println!(
+fn print_reconcile(
+    out: &mut impl Write,
+    receipt: &micromux::ReconcileReceipt,
+) -> std::io::Result<()> {
+    writeln!(
+        out,
         "reconcile {}{}",
         receipt.config_path,
         if receipt.dry_run { " (dry run)" } else { "" }
-    );
+    )?;
     if receipt.actions.is_empty() {
-        println!("  no changes");
+        writeln!(out, "  no changes")?;
     }
     for action in &receipt.actions {
         let action_name = match action.action {
@@ -354,19 +386,24 @@ fn print_reconcile(receipt: &micromux::ReconcileReceipt) {
             micromux::ReconcileActionKind::Removed => "removed",
             micromux::ReconcileActionKind::Changed => "changed",
         };
-        println!("  {action_name:<7} {}: {}", action.service, action.detail);
+        writeln!(
+            out,
+            "  {action_name:<7} {}: {}",
+            action.service, action.detail
+        )?;
     }
+    Ok(())
 }
 
-fn print_response(response: &Response) -> Result<(), crate::Error> {
+fn print_response(out: &mut impl Write, response: &Response) -> Result<(), crate::Error> {
     match response {
-        Response::Services(services) => print_services(services),
-        Response::Service(service) => print_services(std::slice::from_ref(service.as_ref())),
+        Response::Services(services) => print_services(out, services)?,
+        Response::Service(service) => print_services(out, std::slice::from_ref(service.as_ref()))?,
         Response::Logs {
             lines, truncated, ..
         } => {
             for line in lines {
-                println!("{}", line.line);
+                writeln!(out, "{}", line.line)?;
             }
             if *truncated {
                 eprintln!("log response truncated by server limits");
@@ -374,75 +411,77 @@ fn print_response(response: &Response) -> Result<(), crate::Error> {
         }
         Response::LogRuns { runs } => {
             for run in runs {
-                println!(
+                writeln!(
+                    out,
                     "generation={} current={} lines={} seq={:?}..{:?}",
                     run.run_generation, run.current, run.line_count, run.first_seq, run.last_seq
-                );
+                )?;
             }
         }
         Response::Health(Some(attempt)) => {
-            print_health_attempt(attempt);
+            print_health_attempt(out, attempt)?;
         }
         Response::HealthHistory { attempts } => {
             if attempts.is_empty() {
-                println!("no healthcheck attempts recorded");
+                writeln!(out, "no healthcheck attempts recorded")?;
             }
             for attempt in attempts {
-                print_health_attempt(attempt);
+                print_health_attempt(out, attempt)?;
             }
         }
-        Response::Health(None) => println!("no healthcheck attempts recorded"),
+        Response::Health(None) => writeln!(out, "no healthcheck attempts recorded")?,
         Response::Events { events, truncated } => {
             for event in events {
-                println!("{} {:?}: {}", event.seq, event.kind, event.detail);
+                writeln!(out, "{} {:?}: {}", event.seq, event.kind, event.detail)?;
             }
             if *truncated {
                 eprintln!("event response truncated by server limits");
             }
         }
         Response::Description(info) => {
-            println!("{} (pid {})", info.name, info.pid);
-            println!("  config:  {}", info.config_path);
-            println!("  cwd:     {}", info.working_dir);
-            println!("  version: {}", info.micromux_version);
+            writeln!(out, "{} (pid {})", info.name, info.pid)?;
+            writeln!(out, "  config:  {}", info.config_path)?;
+            writeln!(out, "  cwd:     {}", info.working_dir)?;
+            writeln!(out, "  version: {}", info.micromux_version)?;
             if let Some(session) = &info.session {
-                print_session(session);
+                print_session(out, session)?;
             }
-            println!("  services:");
+            writeln!(out, "  services:")?;
             for service in &info.services {
-                println!("    - {} ({})", service.name, service.id);
+                writeln!(out, "    - {} ({})", service.name, service.id)?;
             }
             if info.services_truncated {
-                println!("    … service index truncated by server limits");
+                writeln!(out, "    … service index truncated by server limits")?;
             }
             if let Some(session) = &info.session {
-                print_reservations(&session.reservations);
+                print_reservations(out, &session.reservations)?;
             }
             if info.reservations_truncated {
-                println!("  … reservations left out by server limits");
+                writeln!(out, "  … reservations left out by server limits")?;
             }
         }
         Response::Accepted { services } => {
             if services.is_empty() {
-                println!("accepted (no services affected)");
+                writeln!(out, "accepted (no services affected)")?;
             }
             for ack in services {
-                println!(
+                writeln!(
+                    out,
                     "accepted {} (generation {})",
                     ack.service, ack.observed_generation
-                );
+                )?;
             }
         }
         Response::DynamicService(receipt) => {
-            println!("{}", dynamic_receipt_line(receipt));
+            writeln!(out, "{}", dynamic_receipt_line(receipt))?;
         }
-        Response::Reconcile(receipt) => print_reconcile(receipt),
-        Response::Reservation(reply) => print_reservation(reply),
+        Response::Reconcile(receipt) => print_reconcile(out, receipt)?,
+        Response::Reservation(reply) => print_reservation(out, reply)?,
         Response::Error { code, message } => {
             return Err(crate::Error::Message(format!("{code:?}: {message}")));
         }
         Response::ShuttingDown => {
-            println!("session is shutting down");
+            writeln!(out, "session is shutting down")?;
         }
         // `ctl` never subscribes, asks for environment values, or drives service terminals.
         Response::Change(_)
@@ -735,16 +774,19 @@ pub async fn run(action: CtlAction, config_path: Option<&Path>) -> Result<(), cr
     }
 
     let response = client.request(request_for(&action)).await?;
-    print_response(&response)?;
+    stdout::print(|out| print_response(out, &response))?;
     // A listing ends with the resources the session uses, which only its description carries.
     if matches!(action, CtlAction::Ls) {
         let info = client.describe().await?;
-        if let Some(session) = &info.session {
-            print_reservations(&session.reservations);
-        }
-        if info.reservations_truncated {
-            println!("  … reservations left out by server limits");
-        }
+        stdout::print(|out| {
+            if let Some(session) = &info.session {
+                print_reservations(out, &session.reservations)?;
+            }
+            if info.reservations_truncated {
+                writeln!(out, "  … reservations left out by server limits")?;
+            }
+            Ok(())
+        })?;
     }
     Ok(())
 }
@@ -777,10 +819,7 @@ fn report_reservation_wait(
     outcome: ReservationWait,
 ) -> Result<(), crate::Error> {
     match outcome {
-        ReservationWait::Granted(reply) => {
-            print_reservation(&reply);
-            Ok(())
-        }
+        ReservationWait::Granted(reply) => stdout::print(|out| Ok(print_reservation(out, &reply)?)),
         ReservationWait::Ended(why) => {
             eprintln!("the reservation of {resource} can no longer be granted: {why}");
             Err(crate::Error::Exit(WAIT_UNAVAILABLE))
@@ -792,7 +831,7 @@ fn report_reservation_wait(
                 humantime::format_duration(timeout)
             );
             if let Some(reply) = last {
-                print_reservation(&reply);
+                stdout::print(|out| Ok(print_reservation(out, &reply)?))?;
             }
             Err(crate::Error::Exit(WAIT_TIMED_OUT))
         }
@@ -874,18 +913,12 @@ fn report_wait(
             |code| format!("code {code}"),
         )
     };
+    let met = |how: &str| stdout::print(|out| Ok(writeln!(out, "{service} {how}")?));
     match (verdict, wait_for) {
-        (WaitVerdict::Healthy, _) => {
-            println!("{service} is healthy (generation {generation})");
-            Ok(())
-        }
-        (WaitVerdict::Completed, _) => {
-            println!("{service} completed (generation {generation})");
-            Ok(())
-        }
+        (WaitVerdict::Healthy, _) => met(&format!("is healthy (generation {generation})")),
+        (WaitVerdict::Completed, _) => met(&format!("completed (generation {generation})")),
         (WaitVerdict::Exited(Some(0)), WaitFor::Exit) => {
-            println!("{service} exited with code 0 (generation {generation})");
-            Ok(())
+            met(&format!("exited with code 0 (generation {generation})"))
         }
         (WaitVerdict::Exited(code), _) => {
             eprintln!(
