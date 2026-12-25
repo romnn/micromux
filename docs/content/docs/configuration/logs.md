@@ -11,6 +11,8 @@ micromux captures each service's output two ways at once:
 - an **in-memory tail** — bounded and fast, backing the TUI and the default log stream;
 - **disk-backed run logs** — the newest 64 MiB segment of recent runs, retained so you can inspect crash output *after* a restart.
 
+A line the service has not finished, such as a question that waits for its answer, shows within a quarter of a second, and the finished line then takes its place. The run's file on disk gets the finished line only.
+
 ```yaml
 logs:
   retained_runs: 5        # bounded disk-backed runs kept, including the current one

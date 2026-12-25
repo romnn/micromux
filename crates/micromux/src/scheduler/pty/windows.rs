@@ -4,11 +4,12 @@
 
 use std::io::{self, Read, Write};
 use std::num::NonZeroUsize;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
+use std::time::Duration;
 
 use super::owner::{Direct, EXIT_POLL_INTERVAL, Finish, OwnerEnd, Progress, Request};
-use super::{ChildEvent, Error, LogReaderHandle, PtyWriter};
+use super::{ChildEvent, Error, LogReaderHandle, PTY_READ_BYTES, PtyRead, PtyWriter};
 use crate::containment::{Report, StopPolicy};
 use crate::scheduler::ServiceID;
 
@@ -71,26 +72,60 @@ impl PtyWriter {
     }
 }
 
-/// Reads the service's output with blocking portable-pty reads.
-pub(super) struct PtyOutputReader(io::BufReader<Box<dyn Read + Send>>);
+/// Reads the service's output, which a thread of its own takes from portable-pty's blocking reads,
+/// since those cannot wait for a limited time.
+pub(super) struct PtyOutputReader(mpsc::Receiver<io::Result<Vec<u8>>>);
 
 impl PtyOutputReader {
     pub(super) fn new(
         master: &(dyn portable_pty::MasterPty + Send),
     ) -> Result<(Self, LogReaderHandle), Error> {
-        let reader = master
+        let mut reader = master
             .try_clone_reader()
             .map_err(|err| Error::operation("failed to clone pty reader", err))?;
+        // Holds one chunk back, so a service that floods its terminal still waits for the reader.
+        let (sender, chunks) = mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            let mut buf = [0u8; PTY_READ_BYTES];
+            loop {
+                let chunk = match reader.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => Ok(buf.get(..n).unwrap_or_default().to_vec()),
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(err) => Err(err),
+                };
+                let failed = chunk.is_err();
+                if sender.send(chunk).is_err() || failed {
+                    break;
+                }
+            }
+        });
         Ok((
-            Self(io::BufReader::new(reader)),
+            Self(chunks),
             LogReaderHandle {
                 cancellation: PtyCancellation::new(),
             },
         ))
     }
 
-    pub(super) fn read(&mut self, buf: &mut [u8]) -> io::Result<Option<NonZeroUsize>> {
-        Ok(NonZeroUsize::new(self.0.read(buf)?))
+    /// Reads what the service wrote, waiting for it at most `quiet` when given.
+    pub(super) fn read(
+        &mut self,
+        buf: &mut [u8; PTY_READ_BYTES],
+        quiet: Option<Duration>,
+    ) -> io::Result<PtyRead> {
+        let received = match quiet {
+            Some(quiet) => self.0.recv_timeout(quiet),
+            None => self.0.recv().map_err(Into::into),
+        };
+        let chunk = match received {
+            Ok(chunk) => chunk?,
+            Err(mpsc::RecvTimeoutError::Timeout) => return Ok(PtyRead::Quiet),
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(PtyRead::Ended),
+        };
+        // The thread reads into a buffer of the same size.
+        let n = chunk.as_slice().read(buf)?;
+        Ok(NonZeroUsize::new(n).map_or(PtyRead::Ended, PtyRead::Output))
     }
 }
 

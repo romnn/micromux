@@ -16,7 +16,7 @@ use nix::errno::Errno;
 use parking_lot::Mutex;
 use portable_pty::unix::RawFd;
 
-use super::{Error, LogReaderHandle, PtyWriter};
+use super::{Error, LogReaderHandle, PTY_READ_BYTES, PtyRead, PtyWriter};
 
 mod child;
 mod owner;
@@ -268,10 +268,15 @@ impl PtyOutputReader {
         Ok((reader, LogReaderHandle { cancellation }))
     }
 
-    pub(super) fn read(&mut self, buf: &mut [u8]) -> io::Result<Option<NonZeroUsize>> {
+    /// Reads what the service wrote, waiting for it at most `quiet` when given.
+    pub(super) fn read(
+        &mut self,
+        buf: &mut [u8; PTY_READ_BYTES],
+        quiet: Option<Duration>,
+    ) -> io::Result<PtyRead> {
         loop {
             if self.cancelled.load(Ordering::Acquire) {
-                return Ok(None);
+                return Ok(PtyRead::Ended);
             }
             let mut fds = [
                 pollfd {
@@ -286,7 +291,8 @@ impl PtyOutputReader {
                 },
             ];
 
-            match self.poller.poll(&mut fds, None) {
+            match self.poller.poll(&mut fds, quiet) {
+                Ok(0) => return Ok(PtyRead::Quiet),
                 Ok(_) => {}
                 Err(err) if poll_error_is_retryable(&err) => continue,
                 Err(err) => return Err(err),
@@ -297,17 +303,18 @@ impl PtyOutputReader {
             let cancel_events = events.next().unwrap_or_default();
 
             if self.cancelled.load(Ordering::Acquire) || cancel_events & POLL_EVENTS != 0 {
-                return Ok(None);
+                return Ok(PtyRead::Ended);
             }
 
             if pty_events & POLL_EVENTS != 0 {
                 match self.reader.read(buf) {
-                    Ok(0) => return Ok(None),
-                    Ok(n) => return Ok(NonZeroUsize::new(n)),
+                    Ok(n) => {
+                        return Ok(NonZeroUsize::new(n).map_or(PtyRead::Ended, PtyRead::Output));
+                    }
                     Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
                     Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
                     Err(err) if err.raw_os_error() == Some(Errno::EIO as i32) => {
-                        return Ok(None);
+                        return Ok(PtyRead::Ended);
                     }
                     Err(err) => return Err(err),
                 }

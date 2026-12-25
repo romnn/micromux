@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **A prompt or another line without its newline shows within a quarter of a second**, in the TUI,
+  `ctl logs` and the MCP log tools, and so does the last frame of a full-screen program. The
+  finished line then takes its place.
+- **A terminal title with a character such as `✅` no longer leaks into the log.**
 - **`PageUp` and `PageDown` scroll the logs and the side panes.**
 - **An attached TUI shows as many lines as the session keeps**, no longer only the last 200 of each
   service. It holds them in memory too, so its size follows the session's `logs.memory`. A session

@@ -5296,6 +5296,126 @@ async fn alt_screen_transitions_classify_bytes_at_the_transition_point() -> eyre
     Ok(())
 }
 
+/// A question that waits for its answer shows, and once it is answered the finished line takes its
+/// place, also for a reader that has read the question already.
+#[tokio::test]
+async fn an_unanswered_prompt_shows_until_its_line_is_finished() -> eyre::Result<()> {
+    let mut services = ServiceMap::new();
+    let ask = r#"printf 'Use 3001 instead? [Y/n] '; read answer; echo "got $$answer""#;
+    services.insert(
+        "svc".to_string(),
+        Service::new(
+            "svc",
+            Path::new("."),
+            service_config("svc", ("sh", &["-c", ask])),
+        )?,
+    );
+    let harness = spawn_harness(services, None);
+
+    wait_for_log(&harness.reader, "svc", "Use 3001 instead? [Y/n] ").await;
+    let asked = harness.reader.logs("svc", None);
+    let read_to = asked.last().map_or(0, |line| line.seq);
+    let input = harness
+        .terminal
+        .prepare_input("svc".to_string(), b"y\r".to_vec())?;
+    harness.terminal.try_send(input)?;
+    wait_for_log(&harness.reader, "svc", "got y").await;
+
+    let text = |lines: Vec<crate::LogLine>| {
+        let lines = lines.into_iter().map(|line| line.line);
+        lines.collect::<Vec<_>>()
+    };
+    let answered = ["Use 3001 instead? [Y/n] y", "got y"];
+    assert_eq!(text(harness.reader.logs("svc", None)), answered);
+    let news = harness.reader.logs_since("svc", read_to, None);
+    assert_eq!(
+        news.map(|logs| (logs.first_retained_seq, text(logs.lines))),
+        Some((Some(1), answered.map(ToString::to_string).to_vec()))
+    );
+
+    harness.shutdown.cancel();
+    harness.handle.await??;
+    Ok(())
+}
+
+/// A line that grows bit by bit without a pause, such as a row of progress dots, shows before it
+/// ends.
+#[tokio::test]
+async fn a_steadily_growing_line_shows_before_it_ends() -> eyre::Result<()> {
+    let mut services = ServiceMap::new();
+    let count = "while :; do printf .; sleep 0.05; done";
+    services.insert(
+        "svc".to_string(),
+        Service::new(
+            "svc",
+            Path::new("."),
+            service_config("svc", ("sh", &["-c", count])),
+        )?,
+    );
+    let harness = spawn_harness(services, None);
+
+    wait_for_log(&harness.reader, "svc", "...").await;
+    assert_eq!(harness.reader.logs("svc", None).len(), 1);
+
+    harness.shutdown.cancel();
+    harness.handle.await??;
+    Ok(())
+}
+
+/// A question that was never answered shows once, also when the session noted the service's stop
+/// after it and the service then only reset its colors.
+#[tokio::test]
+async fn an_unanswered_prompt_shows_once_when_its_service_stops() -> eyre::Result<()> {
+    let mut services = ServiceMap::new();
+    let ask = r#"trap 'printf "\\033[0m"; exit' TERM; printf 'Continue? '; sleep 60 & wait"#;
+    services.insert(
+        "svc".to_string(),
+        Service::new(
+            "svc",
+            Path::new("."),
+            service_config("svc", ("sh", &["-c", ask])),
+        )?,
+    );
+    let harness = spawn_harness(services, None);
+
+    wait_for_log(&harness.reader, "svc", "Continue?").await;
+    accepted(harness.control.disable(Caller::Local, &"svc".into()).await)?;
+    wait_until(&harness.reader, "svc", |snapshot| {
+        snapshot.desired == Desired::Disabled && snapshot.execution == Execution::Exited
+    })
+    .await?;
+    harness.shutdown.cancel();
+    harness.handle.await??;
+
+    let lines = harness.reader.logs("svc", None);
+    let asked = lines.iter().filter(|line| line.line.contains("Continue?"));
+    assert_eq!(asked.count(), 1, "{lines:?}");
+    Ok(())
+}
+
+/// A full-screen program that goes quiet right after it redrew its screen shows the new frame.
+#[tokio::test]
+async fn a_frame_drawn_right_after_another_shows() -> eyre::Result<()> {
+    let mut services = ServiceMap::new();
+    let draw = r"printf '\033[?1049h\033[H'; echo frame-one; sleep 0.05; printf '\033[H'; echo frame-two; exec sleep 60";
+    services.insert(
+        "svc".to_string(),
+        Service::new(
+            "svc",
+            Path::new("."),
+            service_config("svc", ("sh", &["-c", draw])),
+        )?,
+    );
+    let harness = spawn_harness(services, None);
+
+    wait_for_log(&harness.reader, "svc", "frame-two").await;
+    assert_eq!(harness.reader.logs("svc", None).len(), 1);
+
+    harness.shutdown.cancel();
+    harness.handle.await??;
+    Ok(())
+}
+
 #[tokio::test]
 async fn unterminated_ansi_strings_recover_across_line_breaks() -> eyre::Result<()> {
     let config_dir = Path::new(".");

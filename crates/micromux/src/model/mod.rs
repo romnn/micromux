@@ -562,7 +562,8 @@ impl LogStreamId {
 pub struct LogsSince {
     /// The stream the records and the cursor belong to.
     pub stream: LogStreamId,
-    /// The oldest retained sequence, or `None` while the visible log is empty.
+    /// The sequence from which on no record was dropped, or `None` while the visible log is
+    /// empty.
     ///
     /// A reader prunes the records it holds that are older than this.
     pub first_retained_seq: Option<u64>,
@@ -584,7 +585,7 @@ pub struct LogRunSummary {
     pub line_count: usize,
     /// Sequence number of the first retained line, if any.
     pub first_seq: Option<u64>,
-    /// Sequence number of the last retained line, if any.
+    /// Sequence number of the last line, if any, whether the service finished it or not.
     pub last_seq: Option<u64>,
 }
 
@@ -831,7 +832,8 @@ pub(crate) use self::memory::truncate_to_first_bytes;
 #[cfg(test)]
 use self::runlog::RUN_LOG_OFFSET_CACHE;
 use self::runlog::{
-    RunLogEntry, RunLogReadIndex, create_spool_dir, read_run_log_file, unix_timestamp_ms,
+    LiveRecord, RunLogEntry, RunLogReadIndex, create_spool_dir, read_run_log_file,
+    unix_timestamp_ms,
 };
 
 struct ServiceEntry {
@@ -857,6 +859,18 @@ struct RunLogSource {
     path: PathBuf,
     index: Arc<parking_lot::Mutex<RunLogReadIndex>>,
     disk_metadata: SharedDiskRunMetadata,
+}
+
+/// What a log update does to the visible log.
+enum Placed {
+    /// It adds a record.
+    Appended,
+    /// It redraws the newest record under the same sequence.
+    Redrawn,
+    /// It takes the newest record's place under a sequence of its own.
+    OverNewest,
+    /// It leaves the log as it is.
+    Nowhere,
 }
 
 struct PendingDiskWrite {
@@ -948,7 +962,7 @@ impl ServiceEntry {
     fn begin_run(&mut self, run_generation: u64) {
         self.latest_begun_run = run_generation;
         if let Some(run) = self.ensure_run(run_generation) {
-            run.live_snapshot_id = None;
+            run.live = None;
         }
         self.health.clear();
     }
@@ -989,37 +1003,48 @@ impl ServiceEntry {
         let disk = self.disk.clone();
         let visible_last_seq = self.visible.entries.back().map(|line| line.seq);
         let current_run = run_generation == self.latest_begun_run;
-        let (op, line, disk_write) = {
+        let (placed, line, disk_write) = {
             let run = self.ensure_run(run_generation)?;
-            let (op, seq) = match update {
+            // The newest record, when this update is a later form of the same thing
+            let replaced = |form| {
+                run.last_seq
+                    .filter(|_| run.live == Some(form))
+                    .filter(|seq| !current_run || visible_last_seq == Some(*seq))
+            };
+            let (placed, seq, disk_op, still_live) = match update {
                 LogUpdateKind::Append => {
-                    run.live_snapshot_id = None;
-                    let seq = next_seq;
-                    next_seq = next_seq.saturating_add(1);
-                    run.append_metadata(seq);
-                    (DiskLogOp::Append, seq)
+                    (Placed::Appended, next_seq, Some(DiskLogOp::Append), None)
                 }
                 LogUpdateKind::LiveSnapshot { id } => {
-                    let resolved = if run.live_snapshot_id == Some(id) {
-                        run.last_seq
-                            .filter(|seq| !current_run || visible_last_seq == Some(*seq))
-                            .map(|seq| {
-                                run.replace_metadata(seq);
-                                (DiskLogOp::ReplaceLast, seq)
-                            })
-                    } else {
-                        None
+                    let snapshot = LiveRecord::Snapshot(id);
+                    let (placed, seq, disk_op) = match replaced(snapshot) {
+                        Some(seq) => (Placed::Redrawn, seq, DiskLogOp::ReplaceLast),
+                        None => (Placed::Appended, next_seq, DiskLogOp::Append),
                     };
-                    let (op, seq) = resolved.unwrap_or_else(|| {
-                        let seq = next_seq;
-                        next_seq = next_seq.saturating_add(1);
-                        run.append_metadata(seq);
-                        (DiskLogOp::Append, seq)
-                    });
-                    run.live_snapshot_id = Some(id);
-                    (op, seq)
+                    (placed, seq, Some(disk_op), Some(snapshot))
+                }
+                LogUpdateKind::UnfinishedLine => {
+                    let placed = match replaced(LiveRecord::Line) {
+                        Some(_) => Placed::OverNewest,
+                        None => Placed::Appended,
+                    };
+                    (placed, next_seq, None, Some(LiveRecord::Line))
+                }
+                LogUpdateKind::FinishedLine { shown } => {
+                    let (placed, seq) = match replaced(LiveRecord::Line) {
+                        // A reader that read the unfinished form has the whole line.
+                        Some(seq) if shown => (Placed::Redrawn, seq),
+                        Some(_) => (Placed::OverNewest, next_seq),
+                        // Another record came after the unfinished form, which stays where it is.
+                        None if shown => (Placed::Nowhere, next_seq),
+                        None => (Placed::Appended, next_seq),
+                    };
+                    (placed, seq, Some(DiskLogOp::Append), None)
                 }
             };
+            next_seq = next_seq.max(seq.saturating_add(1));
+            run.last_seq = Some(seq);
+            run.live = still_live;
 
             let line = LogLine {
                 seq,
@@ -1027,29 +1052,30 @@ impl ServiceEntry {
                 timestamp_unix_ms,
                 line,
             };
-            let disk_write =
-                disk.zip(run.path.clone())
-                    .zip(disk_line)
-                    .map(|((disk, path), line)| PendingDiskWrite {
-                        writer: disk,
-                        path,
-                        metadata: run.disk_metadata.clone(),
-                        record: DiskLogRecord {
-                            seq,
-                            run_generation,
-                            timestamp_unix_ms,
-                            op,
-                            line,
-                        },
-                    });
-            (op, line, disk_write)
+            let disk_write = disk.zip(run.path.clone()).zip(disk_line).zip(disk_op).map(
+                |(((disk, path), line), op)| PendingDiskWrite {
+                    writer: disk,
+                    path,
+                    metadata: run.disk_metadata.clone(),
+                    record: DiskLogRecord {
+                        seq,
+                        run_generation,
+                        timestamp_unix_ms,
+                        op,
+                        line,
+                    },
+                },
+            );
+            (placed, line, disk_write)
         };
         self.next_log_seq = next_seq;
 
-        if run_generation == self.latest_begun_run {
-            match op {
-                DiskLogOp::Append => self.visible.append(line),
-                DiskLogOp::ReplaceLast => self.visible.replace_last(line),
+        if current_run {
+            match placed {
+                Placed::Appended => self.visible.append(line),
+                Placed::Redrawn => self.visible.replace_last(line),
+                Placed::OverNewest => self.visible.replace_newest(line),
+                Placed::Nowhere => {}
             }
         }
         disk_write
@@ -1075,7 +1101,7 @@ impl ServiceEntry {
     fn clear_visible_logs(&mut self) {
         self.visible.clear_before_next_seq(self.next_log_seq);
         if let Some(run) = self.runs.back_mut() {
-            run.live_snapshot_id = None;
+            run.live = None;
         }
     }
 
@@ -1526,8 +1552,12 @@ impl RunSink {
             OutputStream::Stderr => format!("[stderr] {line}"),
         };
         let line = match update {
-            LogUpdateKind::Append => truncate_to_first_bytes(line, MODEL_STRING_MAX_BYTES),
             LogUpdateKind::LiveSnapshot { .. } => line,
+            LogUpdateKind::Append
+            | LogUpdateKind::UnfinishedLine
+            | LogUpdateKind::FinishedLine { .. } => {
+                truncate_to_first_bytes(line, MODEL_STRING_MAX_BYTES)
+            }
         };
         let disk_line = self.inner.disk_writer.as_ref().map(|_| line.clone());
         {
@@ -2200,6 +2230,110 @@ mod tests {
             lines,
             vec!["frame two".to_string(), "frame three".to_string()]
         );
+    }
+
+    /// Every form of a line is a record of its own that takes the place of the one before, and only
+    /// the finished one goes to the run's log on disk.
+    #[test]
+    fn a_line_takes_the_place_of_its_unfinished_form() -> eyre::Result<()> {
+        use LogUpdateKind::{Append, FinishedLine, UnfinishedLine};
+
+        let (reader, writer) = new_with_retention(
+            [entry("svc")],
+            Some(unique_spool_dir("unfinished-lines")),
+            None,
+        );
+        let id = "svc".to_string();
+        writer.begin_run(&id, 1);
+        let log = |update, line: &str| {
+            writer.append_log(&id, 1, OutputStream::Stdout, update, line.to_string());
+        };
+        let numbered = |lines: Vec<LogLine>| {
+            let lines = lines.into_iter().map(|line| (line.seq, line.line));
+            lines.collect::<Vec<_>>()
+        };
+        let expected = |lines: &[(u64, &str)]| {
+            let lines = lines.iter().map(|(seq, line)| (*seq, (*line).to_string()));
+            lines.collect::<Vec<_>>()
+        };
+        let on_disk = |tail| {
+            let run = reader.run_log(&id, 1, tail);
+            run.map(|run| numbered(run.lines))
+                .ok_or_eyre("the run is retained")
+        };
+
+        // A reader that read one form reads the next as news, and has lost nothing.
+        log(UnfinishedLine, "name?");
+        log(UnfinishedLine, "name? a");
+        let news = reader
+            .logs_since(&id, 1, None)
+            .ok_or_eyre("the service exists")?;
+        assert_eq!(news.first_retained_seq, Some(1));
+        assert_eq!(numbered(news.lines), expected(&[(2, "name? a")]));
+        log(FinishedLine { shown: false }, "name? ada");
+        log(FinishedLine { shown: false }, "hello ada");
+        let finished = expected(&[(3, "name? ada"), (4, "hello ada")]);
+        assert_eq!(numbered(reader.logs(&id, None)), finished);
+        assert_eq!(on_disk(None)?, finished);
+
+        // Once another record came after the unfinished form, that form stays, and the finished
+        // one shows only if it says more.
+        log(UnfinishedLine, "bye?");
+        log(Append, "[micromux] stopping");
+        log(FinishedLine { shown: true }, "bye?");
+        log(UnfinishedLine, "sure?");
+        log(Append, "[micromux] cleanup");
+        log(FinishedLine { shown: false }, "sure? yes");
+        assert_eq!(
+            numbered(
+                reader
+                    .logs_since(&id, 4, None)
+                    .map_or_else(Vec::new, |logs| logs.lines)
+            ),
+            expected(&[
+                (5, "bye?"),
+                (6, "[micromux] stopping"),
+                (8, "sure?"),
+                (9, "[micromux] cleanup"),
+                (10, "sure? yes"),
+            ])
+        );
+        assert_eq!(
+            on_disk(Some(4))?,
+            expected(&[
+                (6, "[micromux] stopping"),
+                (7, "bye?"),
+                (9, "[micromux] cleanup"),
+                (10, "sure? yes"),
+            ])
+        );
+
+        // A tail counts lines, whatever their sequences.
+        for word in ["one", "two", "three"] {
+            log(UnfinishedLine, ".");
+            log(UnfinishedLine, "..");
+            log(FinishedLine { shown: false }, word);
+        }
+        // A line that was shown whole keeps its sequence when it ends, so no reader reads it twice.
+        log(UnfinishedLine, "four");
+        log(FinishedLine { shown: true }, "four");
+        assert!(
+            reader
+                .logs_since(&id, 20, None)
+                .is_some_and(|logs| logs.lines.is_empty())
+        );
+        assert_eq!(
+            on_disk(Some(4))?,
+            expected(&[(13, "one"), (16, "two"), (19, "three"), (20, "four")])
+        );
+        log(UnfinishedLine, "more?");
+        let runs = reader.log_runs(&id);
+        assert_eq!(
+            runs.first()
+                .map(|run| (run.line_count, run.first_seq, run.last_seq)),
+            Some((10, Some(3), Some(21)))
+        );
+        Ok(())
     }
 
     #[test]

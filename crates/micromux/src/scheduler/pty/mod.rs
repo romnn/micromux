@@ -4,6 +4,7 @@ use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::io::Write;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc as std_mpsc;
@@ -63,8 +64,35 @@ use platform::{
     open_pty_writer,
 };
 
-const ALT_SCREEN_MAX_UPDATES_PER_SEC: u32 = 4;
+/// How often a live screen is captured at most, and how long the text of an unfinished line, such as
+/// an unanswered prompt, waits for the line's end before it is shown.
+const LIVE_UPDATE_INTERVAL: Duration = Duration::from_millis(250);
+/// The most output one read of the terminal returns.
+const PTY_READ_BYTES: usize = 4096;
 const PTY_LOG_LINE_MAX_BYTES: usize = 16 * 1024;
+
+/// What a read of a service's terminal returned.
+#[derive(Debug, PartialEq, Eq)]
+enum PtyRead {
+    /// This many bytes of output.
+    Output(NonZeroUsize),
+    /// No output within the time given.
+    Quiet,
+    /// The terminal hung up or the reader was cancelled.
+    Ended,
+}
+
+/// Whether the captured `line` shows anything beside spaces and the colors the filter keeps.
+fn shows_text(line: &[u8]) -> bool {
+    let mut in_sequence = false;
+    line.iter().any(|&byte| {
+        if in_sequence || byte == 0x1b {
+            in_sequence = byte != b'm';
+            return false;
+        }
+        !byte.is_ascii_whitespace()
+    })
+}
 
 fn bounded_line_split(line: &[u8]) -> usize {
     let limit = PTY_LOG_LINE_MAX_BYTES.min(line.len());
@@ -77,6 +105,74 @@ fn bounded_line_split(line: &[u8]) -> usize {
         split = split.saturating_sub(1);
     }
     if split == 0 { limit } else { split }
+}
+
+/// The line a service is writing, until it ends.
+#[derive(Default)]
+struct OpenLine {
+    /// The text and colors so far, without a line break.
+    bytes: Vec<u8>,
+    /// How many of the bytes the log shows already, as an unfinished line.
+    shown: usize,
+    /// Since when it has text that the log does not show yet.
+    news_since: Option<Instant>,
+}
+
+impl OpenLine {
+    /// Whether it has text that the log does not show yet.
+    fn has_news(&self) -> bool {
+        self.bytes.get(self.shown..).is_some_and(shows_text)
+    }
+
+    /// Notes that the service wrote up to here for now.
+    fn note_news(&mut self) {
+        if self.has_news() {
+            self.news_since.get_or_insert_with(Instant::now);
+        }
+    }
+
+    /// Shows the line as far as the service wrote it.
+    fn show(&mut self, sink: &RunSink) {
+        self.log(LogUpdateKind::UnfinishedLine, sink);
+        self.shown = self.bytes.len();
+        self.news_since = None;
+    }
+
+    /// Ends the line where the service ended it, which logs a blank one too.
+    fn finish(&mut self, sink: &RunSink) {
+        let shown = self.is_shown();
+        self.log(LogUpdateKind::FinishedLine { shown }, sink);
+        *self = Self::default();
+    }
+
+    /// Ends the line where the service did not, without the spaces at its end, and logs nothing
+    /// when only spaces were left.
+    fn break_off(&mut self, sink: &RunSink) {
+        let shown = self.is_shown();
+        while self.bytes.last() == Some(&b' ') {
+            self.bytes.pop();
+        }
+        if !self.bytes.is_empty() {
+            self.log(LogUpdateKind::FinishedLine { shown }, sink);
+        }
+        *self = Self::default();
+    }
+
+    /// Breaks the line off at the most bytes a log line has, and goes on with the rest.
+    fn break_at_limit(&mut self, sink: &RunSink) {
+        let rest = self.bytes.split_off(bounded_line_split(&self.bytes));
+        self.break_off(sink);
+        self.bytes = rest;
+    }
+
+    fn is_shown(&self) -> bool {
+        self.shown > 0 && !self.has_news()
+    }
+
+    fn log(&self, update: LogUpdateKind, sink: &RunSink) {
+        let text = String::from_utf8_lossy(&self.bytes).into_owned();
+        sink.append_log(OutputStream::Stdout, update, text);
+    }
 }
 
 /// Bounds queued write batches when a service stops consuming input.
@@ -456,10 +552,8 @@ impl AnsiFilter {
                 return;
             }
         }
-        if b == 0x9c {
-            self.finish_string();
-            return;
-        }
+        // The 8-bit terminator 0x9c is no end here, as in any UTF-8 terminal: it is also part of
+        // characters such as `✅`.
         if self.state == AnsiState::Osc && b == 0x07 {
             self.finish_string();
             return;
@@ -708,77 +802,6 @@ fn push_sgr(snapshot: &mut String, style: CellStyle) {
     snapshot.push('m');
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SnapshotDecision {
-    Emit,
-    Warn,
-    Drop,
-}
-
-#[derive(Debug)]
-struct RateLimit {
-    alt_screen: bool,
-    window_start: Instant,
-    sent_in_window: u32,
-    warned_in_window: bool,
-    snapshot_id: u64,
-}
-
-impl RateLimit {
-    fn new() -> Self {
-        Self {
-            alt_screen: false,
-            window_start: Instant::now(),
-            sent_in_window: 0,
-            warned_in_window: false,
-            snapshot_id: 0,
-        }
-    }
-
-    fn set_alt_screen(&mut self, alt_screen: bool) {
-        self.alt_screen = alt_screen;
-        self.window_start = Instant::now();
-        self.sent_in_window = 0;
-        self.warned_in_window = false;
-        self.snapshot_id = self.snapshot_id.wrapping_add(1).max(1);
-    }
-
-    const fn snapshot_id(&self) -> u64 {
-        self.snapshot_id
-    }
-
-    fn snapshot_decision(&mut self, force: bool, now: Instant) -> SnapshotDecision {
-        // `force` bypasses the rate limiter so the program's final frame at EOF is never
-        // dropped just because the current window's update budget was already spent.
-        if !self.alt_screen || force {
-            return SnapshotDecision::Emit;
-        }
-
-        if now.duration_since(self.window_start) >= Duration::from_secs(1) {
-            self.window_start = now;
-            self.sent_in_window = 0;
-            self.warned_in_window = false;
-        }
-
-        if self.sent_in_window < ALT_SCREEN_MAX_UPDATES_PER_SEC {
-            return SnapshotDecision::Emit;
-        }
-
-        if self.warned_in_window {
-            SnapshotDecision::Drop
-        } else {
-            self.warned_in_window = true;
-            SnapshotDecision::Warn
-        }
-    }
-
-    fn record_snapshot_sent(&mut self) {
-        if self.alt_screen {
-            self.sent_in_window = self.sent_in_window.saturating_add(1);
-        }
-    }
-}
-
 pub(crate) struct LogReaderHandle {
     cancellation: PtyCancellation,
 }
@@ -874,7 +897,7 @@ impl Drop for LogReaderFinishedGuard<'_> {
 
 #[expect(
     clippy::too_many_lines,
-    reason = "the PTY reader thread owns the terminal emulator and rate-limit state in one loop"
+    reason = "the PTY reader thread owns the terminal emulator and what it captured in one loop"
 )]
 fn spawn_log_reader_thread(args: LogReaderArgs) {
     thread::spawn(move || {
@@ -921,25 +944,7 @@ fn spawn_log_reader_thread(args: LogReaderArgs) {
             }
         }
 
-        fn emit_snapshot(
-            term: &Term<PtyEventProxy>,
-            rate: &mut RateLimit,
-            sink: &RunSink,
-            force: bool,
-        ) {
-            match rate.snapshot_decision(force, Instant::now()) {
-                SnapshotDecision::Emit => {}
-                SnapshotDecision::Warn => {
-                    sink.append_log(
-                        OutputStream::Stdout,
-                        LogUpdateKind::Append,
-                        "[micromux] interactive output rate-limited".to_string(),
-                    );
-                    return;
-                }
-                SnapshotDecision::Drop => return,
-            }
-
+        fn emit_snapshot(term: &Term<PtyEventProxy>, id: u64, sink: &RunSink) {
             let _rows = term.screen_lines();
             let cols = term.columns();
             let content = term.renderable_content();
@@ -1010,63 +1015,9 @@ fn spawn_log_reader_thread(args: LogReaderArgs) {
 
             sink.append_log(
                 OutputStream::Stdout,
-                LogUpdateKind::LiveSnapshot {
-                    id: rate.snapshot_id(),
-                },
+                LogUpdateKind::LiveSnapshot { id },
                 snapshot,
             );
-            rate.record_snapshot_sent();
-        }
-
-        fn flush(line: &mut Vec<u8>, sink: &RunSink) {
-            if line.is_empty() {
-                return;
-            }
-            while matches!(line.last(), Some(b'\n' | b'\r')) {
-                line.pop();
-            }
-            while matches!(line.last(), Some(b' ')) {
-                line.pop();
-            }
-            if line.is_empty() {
-                return;
-            }
-
-            let s = String::from_utf8_lossy(line).to_string();
-            sink.append_log(OutputStream::Stdout, LogUpdateKind::Append, s);
-            line.clear();
-        }
-
-        fn flush_bounded(line: &mut Vec<u8>, sink: &RunSink) {
-            let split = bounded_line_split(line);
-            let suffix = line.split_off(split);
-            flush(line, sink);
-            *line = suffix;
-        }
-
-        /// Emit a complete newline-terminated record, preserving blank/whitespace-only lines.
-        ///
-        /// Unlike [`flush`] (used for partial lines at EOF / the 16 KiB overflow guard), this
-        /// emits the record even when empty so intentional blank lines are not silently dropped.
-        /// `line` never contains the terminating newline bytes themselves.
-        fn flush_record(line: &mut Vec<u8>, sink: &RunSink) {
-            let s = String::from_utf8_lossy(line).to_string();
-            sink.append_log(OutputStream::Stdout, LogUpdateKind::Append, s);
-            line.clear();
-        }
-
-        fn finish_stream(
-            snapshot_mode: bool,
-            term: &Term<PtyEventProxy>,
-            rate: &mut RateLimit,
-            sink: &RunSink,
-            line: &mut Vec<u8>,
-        ) {
-            if snapshot_mode {
-                emit_snapshot(term, rate, sink, true);
-            } else {
-                flush(line, sink);
-            }
         }
 
         let LogReaderArgs {
@@ -1092,8 +1043,8 @@ fn spawn_log_reader_thread(args: LogReaderArgs) {
         let _active_reader = ActiveLogReaderGuard::new(service_id.clone(), run_id);
 
         let mut reader = reader;
-        let mut buf = [0u8; 4096];
-        let mut line: Vec<u8> = Vec::new();
+        let mut buf = [0u8; PTY_READ_BYTES];
+        let mut line = OpenLine::default();
         let mut scratch: Vec<u8> = Vec::new();
         let mut filter = AnsiFilter::new();
         let proxy = PtyEventProxy {
@@ -1111,7 +1062,10 @@ fn spawn_log_reader_thread(args: LogReaderArgs) {
         let mut term: Term<PtyEventProxy> = Term::new(config, &size, proxy);
         let mut processor: ansi::Processor<ansi::StdSyncHandler> = ansi::Processor::default();
         let mut snapshot_mode = false;
+        // Each stay on the alternate screen is one live screen.
+        let mut snapshot_id = 0u64;
         let mut last_snapshot_at: Option<Instant> = None;
+        // Whether the live screen changed since its last capture.
         let mut dirty = false;
         let mut last_size = 0u32;
         let mut last_alt_screen = false;
@@ -1125,8 +1079,6 @@ fn spawn_log_reader_thread(args: LogReaderArgs) {
         // splits the write, so undeferred CRs inject spurious blank records under load.
         let mut pending_cr_blank = false;
 
-        let mut rate = RateLimit::new();
-
         loop {
             let size = pty_size.load(Ordering::Relaxed);
             if size != 0 && size != last_size {
@@ -1137,12 +1089,32 @@ fn spawn_log_reader_thread(args: LogReaderArgs) {
                     columns: usize::from(cols),
                     screen_lines: usize::from(rows),
                 });
-                dirty = true;
+                dirty |= snapshot_mode;
             }
 
-            let n = match reader.read(&mut buf) {
-                Ok(Some(n)) => n.get(),
-                Ok(None) => break,
+            // Show what the log does not show yet once it is due, else wait for output until then
+            let now = Instant::now();
+            let due = if snapshot_mode {
+                dirty.then(|| last_snapshot_at.map_or(now, |last| last + LIVE_UPDATE_INTERVAL))
+            } else {
+                line.news_since.map(|since| since + LIVE_UPDATE_INTERVAL)
+            };
+            let wait = due.map(|due| due.saturating_duration_since(now));
+            if wait == Some(Duration::ZERO) {
+                if snapshot_mode {
+                    emit_snapshot(&term, snapshot_id, &sink);
+                    last_snapshot_at = Some(now);
+                    dirty = false;
+                } else {
+                    line.show(&sink);
+                }
+                continue;
+            }
+
+            let n = match reader.read(&mut buf, wait) {
+                Ok(PtyRead::Output(n)) => n.get(),
+                Ok(PtyRead::Quiet) => continue,
+                Ok(PtyRead::Ended) => break,
                 Err(err) => {
                     tracing::warn!(
                         ?err,
@@ -1172,20 +1144,20 @@ fn spawn_log_reader_thread(args: LogReaderArgs) {
                     // drivers emit around an ONLCR-expanded `\r\n` under load — whichever side of
                     // the pair the duplicate lands on — while keeping genuine blank lines intact.
                     b'\r' if line_break_is_visible => {
-                        if line.is_empty() {
+                        if line.bytes.is_empty() {
                             // Successive CRs collapse: after a CR the cursor is already at
                             // column 0, so returning it again cannot open another record.
                             if !prev_was_cr {
                                 pending_cr_blank = true;
                             }
                         } else {
-                            flush_record(&mut line, &sink);
+                            line.finish(&sink);
                         }
                         prev_was_cr = true;
                     }
                     b'\n' if line_break_is_visible => {
                         if pending_cr_blank || !prev_was_cr {
-                            flush_record(&mut line, &sink);
+                            line.finish(&sink);
                         }
                         pending_cr_blank = false;
                         prev_was_cr = false;
@@ -1197,14 +1169,14 @@ fn spawn_log_reader_thread(args: LogReaderArgs) {
                             scratch.clear();
                             let _ = filter.push(b, &mut scratch);
                         } else {
-                            let boundary = filter.push(b, &mut line);
+                            let boundary = filter.push(b, &mut line.bytes);
                             if boundary {
-                                flush(&mut line, &sink);
+                                line.break_off(&sink);
                             }
                         }
 
-                        if !snapshot_mode && line.len() >= PTY_LOG_LINE_MAX_BYTES {
-                            flush_bounded(&mut line, &sink);
+                        if !snapshot_mode && line.bytes.len() >= PTY_LOG_LINE_MAX_BYTES {
+                            line.break_at_limit(&sink);
                         }
                     }
                 }
@@ -1216,13 +1188,13 @@ fn spawn_log_reader_thread(args: LogReaderArgs) {
                 let alt_screen = term.mode().contains(TermMode::ALT_SCREEN);
                 if alt_screen != last_alt_screen {
                     last_alt_screen = alt_screen;
-                    rate.set_alt_screen(alt_screen);
+                    snapshot_id = snapshot_id.wrapping_add(1);
                     snapshot_mode = alt_screen;
                     dirty = alt_screen;
-                    if alt_screen && !line.is_empty() {
-                        flush_record(&mut line, &sink);
+                    if alt_screen && !line.bytes.is_empty() {
+                        line.finish(&sink);
                     } else {
-                        line.clear();
+                        line = OpenLine::default();
                     }
                     // The mode switch ends the current line record, so a CR seen before the flip
                     // must not carry over and swallow the next newline once line mode resumes.
@@ -1234,18 +1206,16 @@ fn spawn_log_reader_thread(args: LogReaderArgs) {
                 }
             }
 
-            if snapshot_mode {
-                let interval = Duration::from_millis(250);
-                let now = Instant::now();
-                let due = last_snapshot_at.is_none_or(|t| now.duration_since(t) >= interval);
-                if dirty && due {
-                    emit_snapshot(&term, &mut rate, &sink, false);
-                    last_snapshot_at = Some(now);
-                    dirty = false;
-                }
-            }
+            line.note_news();
         }
-        finish_stream(snapshot_mode, &term, &mut rate, &sink, &mut line);
+
+        if snapshot_mode {
+            if dirty {
+                emit_snapshot(&term, snapshot_id, &sink);
+            }
+        } else if shows_text(&line.bytes) {
+            line.break_off(&sink);
+        }
     });
 }
 
@@ -1364,6 +1334,21 @@ mod tests {
         }
     }
 
+    /// Colors and spaces alone, such as a reset after the last line, are no unfinished line.
+    #[test]
+    fn colors_and_spaces_show_no_text() {
+        for (line, shows) in [
+            ("", false),
+            ("  \t", false),
+            ("\x1b[0m", false),
+            ("\x1b[1;38;5;2m \x1b[0m", false),
+            ("\x1b[32m>\x1b[0m ", true),
+            ("password: ", true),
+        ] {
+            assert_eq!(shows_text(line.as_bytes()), shows, "{line:?}");
+        }
+    }
+
     #[test]
     fn ansi_filter_recognizes_string_terminators_across_reads() {
         let mut filter = AnsiFilter::new();
@@ -1377,10 +1362,11 @@ mod tests {
 
         assert_eq!(output, b"visible");
 
+        // `✅` holds the byte 0x9c, the 8-bit terminator, and ends no title.
         let mut filter = AnsiFilter::new();
         let mut output = Vec::new();
-        for byte in b"\x1b]title\x9cvisible" {
-            let _ = filter.push(*byte, &mut output);
+        for byte in "\x1b]0;✅ build ok\x07visible".bytes() {
+            let _ = filter.push(byte, &mut output);
         }
         assert_eq!(output, b"visible");
 
@@ -1395,61 +1381,5 @@ mod tests {
             let _ = filter.push(byte, &mut output);
         }
         assert_eq!(output, b"visible");
-    }
-
-    #[test]
-    fn rate_limit_increments_id_on_alt_screen_transition() {
-        let mut rate = RateLimit::new();
-
-        assert_eq!(rate.snapshot_id(), 0);
-        rate.set_alt_screen(true);
-        assert_eq!(rate.snapshot_id(), 1);
-        rate.set_alt_screen(false);
-        assert_eq!(rate.snapshot_id(), 2);
-    }
-
-    #[test]
-    fn rate_limit_window_reset_keeps_snapshot_id() {
-        let mut rate = RateLimit::new();
-        let start = Instant::now();
-        rate.set_alt_screen(true);
-        rate.window_start = start;
-        let snapshot_id = rate.snapshot_id();
-
-        for _ in 0..ALT_SCREEN_MAX_UPDATES_PER_SEC {
-            assert_eq!(rate.snapshot_decision(false, start), SnapshotDecision::Emit);
-            rate.record_snapshot_sent();
-        }
-
-        assert_eq!(
-            rate.snapshot_decision(false, start + Duration::from_secs(1)),
-            SnapshotDecision::Emit
-        );
-        assert_eq!(rate.snapshot_id(), snapshot_id);
-    }
-
-    #[test]
-    fn rate_limit_warning_keeps_snapshot_id() {
-        let mut rate = RateLimit::new();
-        let start = Instant::now();
-        rate.set_alt_screen(true);
-        rate.window_start = start;
-        let snapshot_id = rate.snapshot_id();
-
-        for _ in 0..ALT_SCREEN_MAX_UPDATES_PER_SEC {
-            assert_eq!(rate.snapshot_decision(false, start), SnapshotDecision::Emit);
-            rate.record_snapshot_sent();
-        }
-
-        assert_eq!(
-            rate.snapshot_decision(false, start + Duration::from_millis(100)),
-            SnapshotDecision::Warn
-        );
-        assert_eq!(rate.snapshot_id(), snapshot_id);
-        assert_eq!(
-            rate.snapshot_decision(false, start + Duration::from_millis(100)),
-            SnapshotDecision::Drop
-        );
-        assert_eq!(rate.snapshot_id(), snapshot_id);
     }
 }
