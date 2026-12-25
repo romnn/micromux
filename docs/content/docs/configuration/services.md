@@ -117,7 +117,7 @@ A `$` is only special directly before `{` or a name. A lone `$$`, `$1`, `$?`, or
 command: 'serve --token "${API_TOKEN}" --name "${NAME:-dev box}"'   # argv: serve, --token, <the token>, --name, dev box
 ```
 
-**Inside a dotenv file**, single quotes keep a value literal: `PASSWORD='pa$$word'` is taken as written, while unquoted and double-quoted values are interpolated like every other value.
+**Inside a dotenv file**, single quotes keep a value literal: `PASSWORD='pa$$word'` is taken as written, while unquoted and double-quoted values are interpolated like every other value. In double quotes, `\$` is a literal `$`, and `\n`, `\r`, `\t`, `\"` and `\\` have their usual meaning. A quoted value may span several lines; only a comment may follow its closing quote then. Elsewhere a `#` after whitespace starts a comment, so `KEY= # note` is empty.
 
 ### Shell scripts in `command`
 

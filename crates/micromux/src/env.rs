@@ -146,23 +146,17 @@ impl IntoIterator for EnvMap {
     }
 }
 
-/// A dotenv value as written, before variable substitution.
+/// A dotenv value as written, without its quotes and before variable substitution.
+///
+/// [`expand_env_values`] reads each kind by its own rules.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RawValue {
-    /// An unquoted or double-quoted value whose references [`expand_env_values`] substitutes.
-    Expandable(String),
-    /// A single-quoted value that is taken verbatim.
-    Literal(String),
-}
-
-impl RawValue {
-    /// The value text, whether or not it will be expanded.
-    #[cfg(test)]
-    pub fn as_str(&self) -> &str {
-        match self {
-            Self::Expandable(value) | Self::Literal(value) => value,
-        }
-    }
+    /// A value whose references are substituted.
+    Unquoted(String),
+    /// A value whose backslash escapes are undone and whose references are substituted.
+    DoubleQuoted(String),
+    /// A value that is taken verbatim.
+    SingleQuoted(String),
 }
 
 /// Ordered dotenv entries whose references have not been substituted yet.
@@ -201,91 +195,67 @@ fn strip_export_prefix(line: &str) -> &str {
     }
 }
 
-/// Strip a trailing inline comment from a dotenv *value* (the part after the first `=`).
+/// Takes one value off the front of `text`, which starts right after the value's `=`, and returns
+/// it with the lines after it.
 ///
-/// The key/value split happens before this is called, so a stray quote in an unrelated part of
-/// the line can no longer flip the parser into a never-closed "quoted" state that swallows the
-/// comment marker. If the value begins with a quote, the comment (if any) starts after the
-/// matching close quote; otherwise the comment starts at the first `#` preceded by whitespace.
-fn strip_value_inline_comment(value: &str) -> &str {
-    let trimmed = value.trim_start();
-    let quote = match trimmed.chars().next() {
-        Some(c @ ('\'' | '"')) => Some(c),
-        _ => None,
+/// A quoted value ends at its closing quote, see [`split_at_closing_quote`], and what follows on
+/// that line is dropped.
+/// Any other value ends with its line, or at the first `#` after whitespace, which starts a
+/// comment; a quote that nothing closes is part of such a value.
+fn take_value(text: &str) -> (RawValue, &str) {
+    let start = text.trim_start_matches([' ', '\t']);
+    if let Some((value, rest)) = start
+        .strip_prefix('\'')
+        .and_then(|value| split_at_closing_quote(value, '\''))
+    {
+        return (
+            RawValue::SingleQuoted(value.to_string()),
+            following_lines(rest),
+        );
+    }
+    if let Some((value, rest)) = start
+        .strip_prefix('"')
+        .and_then(|value| split_at_closing_quote(value, '"'))
+    {
+        return (
+            RawValue::DoubleQuoted(value.to_string()),
+            following_lines(rest),
+        );
+    }
+    let (line, rest) = text.split_once('\n').unwrap_or((text, ""));
+    let value = line
+        .match_indices('#')
+        .filter_map(|(index, _)| line.get(..index))
+        .find(|before| before.ends_with(char::is_whitespace))
+        .unwrap_or(line);
+    (RawValue::Unquoted(value.trim().to_string()), rest)
+}
+
+/// What follows the rest of the current line in `rest`.
+fn following_lines(rest: &str) -> &str {
+    rest.split_once('\n').map_or("", |(_, lines)| lines)
+}
+
+/// Splits `input`, which follows an opening `quote`, at the quote that closes it: the next one,
+/// except that a backslash escapes one in double quotes.
+///
+/// On a later line only a comment may follow the closing quote.
+/// Otherwise nothing closes the value, so a stray quote does not take in the assignments after it.
+fn split_at_closing_quote(input: &str, quote: char) -> Option<(&str, &str)> {
+    let mut chars = input.char_indices();
+    let closing = loop {
+        match chars.next()? {
+            (_, '\\') if quote == '"' => {
+                chars.next();
+            }
+            (index, ch) if ch == quote => break index,
+            _ => {}
+        }
     };
-
-    if let Some(quote) = quote {
-        let mut chars = trimmed.char_indices();
-        let _ = chars.next(); // skip the opening quote
-        let mut escaped = false;
-        for (i, c) in chars {
-            if escaped {
-                // The previous char was a backslash escape (double-quoted values only).
-                escaped = false;
-                continue;
-            }
-            if quote == '"' && c == '\\' {
-                escaped = true;
-                continue;
-            }
-            if c == quote {
-                // Value runs up to and including the closing quote; the rest is a comment.
-                return trimmed.get(..=i).unwrap_or(trimmed);
-            }
-        }
-        // No closing quote: treat the whole thing as the value.
-        trimmed
-    } else {
-        let mut prev_was_ws = false;
-        for (i, ch) in trimmed.char_indices() {
-            if ch == '#' && prev_was_ws {
-                return trimmed.get(..i).unwrap_or(trimmed).trim_end();
-            }
-            prev_was_ws = ch.is_whitespace();
-        }
-        trimmed
-    }
-}
-
-fn unescape_double_quoted_value(inner: &str) -> String {
-    let mut out = String::with_capacity(inner.len());
-    let mut chars = inner.chars();
-    while let Some(c) = chars.next() {
-        if c != '\\' {
-            out.push(c);
-            continue;
-        }
-        match chars.next() {
-            Some('n') => out.push('\n'),
-            Some('r') => out.push('\r'),
-            Some('t') => out.push('\t'),
-            Some('"') => out.push('"'),
-            Some('\\') | None => out.push('\\'),
-            Some(other) => {
-                out.push('\\');
-                out.push(other);
-            }
-        }
-    }
-    out
-}
-
-fn parse_value(raw_value: &str) -> RawValue {
-    let value = raw_value.trim().to_string();
-    if value.len() < 2 {
-        return RawValue::Expandable(value);
-    }
-
-    if let Some(inner) = value.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
-        return RawValue::Expandable(unescape_double_quoted_value(inner));
-    }
-
-    // Single quotes are fully literal (POSIX/dotenv semantics): no interpolation.
-    if let Some(inner) = value.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
-        return RawValue::Literal(inner.to_string());
-    }
-
-    RawValue::Expandable(value)
+    let (value, rest) = (input.get(..closing)?, input.get(closing + 1..)?);
+    let after = rest.lines().next().unwrap_or_default().trim_start();
+    let closes = !value.contains('\n') || after.is_empty() || after.starts_with('#');
+    closes.then_some((value, rest))
 }
 
 /// Parse dotenv text into its entries, without substituting any variable reference yet.
@@ -294,29 +264,39 @@ fn parse_value(raw_value: &str) -> RawValue {
 ///
 /// Returns [`Error::MissingSeparator`] or [`Error::EmptyKey`] naming the offending line.
 pub fn parse_dotenv(contents: &str) -> Result<RawEnvMap, Error> {
+    // A value that spans lines must not depend on how the file ends its lines.
+    let contents = contents.replace("\r\n", "\n");
     let mut env = RawEnvMap::new();
+    let mut rest = contents.as_str();
 
-    for (idx, raw_line) in contents.lines().enumerate() {
-        let line_no = idx + 1;
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
+    while !rest.is_empty() {
+        let (line, following) = rest.split_once('\n').unwrap_or((rest, ""));
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            rest = following;
             continue;
         }
 
-        let line = strip_export_prefix(line);
-
-        let (key, raw_value) = line
+        let line_number = || {
+            let (parsed, _) = contents.split_at(contents.len() - rest.len());
+            parsed.matches('\n').count() + 1
+        };
+        let (key, _) = line
             .split_once('=')
-            .ok_or(Error::MissingSeparator { line: line_no })?;
-
-        let key = key.trim();
+            .ok_or_else(|| Error::MissingSeparator {
+                line: line_number(),
+            })?;
+        let after_separator = rest.get(key.len() + 1..).unwrap_or_default();
+        let key = strip_export_prefix(key).trim();
         if key.is_empty() {
-            return Err(Error::EmptyKey { line: line_no });
+            return Err(Error::EmptyKey {
+                line: line_number(),
+            });
         }
 
-        let value = parse_value(strip_value_inline_comment(raw_value));
-
-        env.insert(key.to_string(), value);
+        let (value, following) = take_value(after_separator);
+        env.insert(key, value);
+        rest = following;
     }
 
     Ok(env)
@@ -363,7 +343,6 @@ pub fn load_env_files_sync(paths: &[PathBuf]) -> Result<RawEnvMap, Error> {
 ///
 /// Each value sees `base` plus the already-expanded entries before it, so a file can build on
 /// its own earlier lines but never on later ones.
-/// Literal (single-quoted) values are copied through untouched.
 /// Entries for which `is_pinned` holds are dropped unexpanded, so the value `base` already pins
 /// stays visible to later lines.
 ///
@@ -383,14 +362,16 @@ pub fn expand_env_values(
             continue;
         }
         let expanded = match raw {
-            RawValue::Literal(value) => value.clone(),
-            RawValue::Expandable(value) => {
-                interpolate(value, &current).map_err(|source| ValueError {
-                    key: key.clone(),
-                    source,
-                })?
+            RawValue::Unquoted(value) => interpolate_nested(value, &current, Escapes::None, 0),
+            RawValue::DoubleQuoted(value) => {
+                interpolate_nested(value, &current, Escapes::Backslash, 0)
             }
-        };
+            RawValue::SingleQuoted(value) => Ok(value.clone()),
+        }
+        .map_err(|source| ValueError {
+            key: key.clone(),
+            source,
+        })?;
         out.insert(key.clone(), expanded.clone());
         current.insert(key.clone(), expanded);
     }
@@ -428,9 +409,9 @@ fn describe_unrepresentable(names: &[String], values: &[String]) -> String {
 }
 
 /// Render `variables` as a dotenv file that godotenv (go-task's `dotenv:`), Docker Compose's
-/// `env_file`, and dotenvy all read back literally, expanding nothing.
+/// `env_file`, dotenvy, and [`parse_dotenv`] all read back literally, expanding nothing.
 ///
-/// A value is double-quoted with the `\\`, `\"`, `\$`, and `\n` escapes, which all three undo
+/// A value is double-quoted with the `\\`, `\"`, `\$`, and `\n` escapes, which all of them undo
 /// and none of them expands; every other character, a carriage return or tab included, is
 /// written as it is.
 /// godotenv misreads a double-quoted value that ends in `"` or `\`: it trims the escaped closing
@@ -548,27 +529,59 @@ pub fn interpolate(
     input: &str,
     env: &HashMap<String, String>,
 ) -> Result<String, InterpolationError> {
-    interpolate_nested(input, env, 0)
+    interpolate_nested(input, env, Escapes::None, 0)
+}
+
+/// Whether a backslash is special in a text that is interpolated.
+#[derive(Debug, Clone, Copy)]
+enum Escapes {
+    /// A backslash is an ordinary character.
+    None,
+    /// The escapes `\n`, `\r`, `\t`, `\"`, `\\` and `\$` of a double-quoted dotenv value.
+    ///
+    /// They are undone in the same scan that finds the references, so an escaped `$` never starts
+    /// one.
+    Backslash,
 }
 
 fn interpolate_nested(
     input: &str,
     env: &HashMap<String, String>,
+    escapes: Escapes,
     depth: usize,
 ) -> Result<String, InterpolationError> {
     if depth > MAX_DEFAULT_NESTING {
         return Err(InterpolationError::NestingTooDeep);
     }
+    let special: &[char] = match escapes {
+        Escapes::None => &['$'],
+        Escapes::Backslash => &['$', '\\'],
+    };
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
 
     loop {
-        let Some(dollar) = rest.find('$') else {
+        let Some(index) = rest.find(special) else {
             out.push_str(rest);
             return Ok(out);
         };
-        let (literal, tail) = rest.split_at(dollar);
+        let (literal, tail) = rest.split_at(index);
         out.push_str(literal);
+
+        // Escape sequence; an unknown one keeps its backslash
+        if let Some(escaped) = tail.strip_prefix('\\') {
+            let mut chars = escaped.chars();
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some(ch @ ('"' | '\\' | '$')) => out.push(ch),
+                Some(ch) => out.extend(['\\', ch]),
+                None => out.push('\\'),
+            }
+            rest = chars.as_str();
+            continue;
+        }
         let after_dollar = tail.strip_prefix('$').unwrap_or(tail);
 
         // Escaped reference: `$$` directly before a name or `{` yields one literal `$` and
@@ -587,7 +600,7 @@ fn interpolate_nested(
         // Braced reference, possibly with a default
         if let Some(braced) = after_dollar.strip_prefix('{') {
             let (reference, remainder) = split_at_closing_brace(braced)?;
-            out.push_str(&resolve_braced_reference(reference, env, depth)?);
+            out.push_str(&resolve_braced_reference(reference, env, escapes, depth)?);
             rest = remainder;
             continue;
         }
@@ -625,6 +638,7 @@ fn split_at_closing_brace(input: &str) -> Result<(&str, &str), InterpolationErro
 fn resolve_braced_reference(
     reference: &str,
     env: &HashMap<String, String>,
+    escapes: Escapes,
     depth: usize,
 ) -> Result<String, InterpolationError> {
     let name_len = variable_name_len(reference);
@@ -641,13 +655,13 @@ fn resolve_braced_reference(
     if let Some(default) = modifier.strip_prefix(":-") {
         return match env.get(name).filter(|value| !value.is_empty()) {
             Some(value) => Ok(value.clone()),
-            None => interpolate_nested(default, env, depth + 1),
+            None => interpolate_nested(default, env, escapes, depth + 1),
         };
     }
     if let Some(default) = modifier.strip_prefix('-') {
         return match env.get(name) {
             Some(value) => Ok(value.clone()),
-            None => interpolate_nested(default, env, depth + 1),
+            None => interpolate_nested(default, env, escapes, depth + 1),
         };
     }
     // Name the shell operators an author might expect, so the fix is obvious.
@@ -703,15 +717,27 @@ mod tests {
     use color_eyre::eyre;
     use similar_asserts::assert_eq;
 
+    /// The entries a service gets from a dotenv file with `contents` and no other environment.
+    fn read_dotenv(contents: &str) -> eyre::Result<Vec<(String, String)>> {
+        let env = expand_env_values(&parse_dotenv(contents)?, &HashMap::new(), &|_| false)?;
+        Ok(env.into_iter().collect())
+    }
+
+    fn entries(expected: &[(&str, &str)]) -> Vec<(String, String)> {
+        expected
+            .iter()
+            .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+            .collect()
+    }
+
     #[test]
     fn dotenv_parse_basic() -> eyre::Result<()> {
-        let env = parse_dotenv(indoc::indoc! {r"
+        let env = read_dotenv(indoc::indoc! {r"
             FOO=bar
             # comment
             export BAZ=qux
         "})?;
-        assert_eq!(env.inner.get("FOO").map(RawValue::as_str), Some("bar"));
-        assert_eq!(env.inner.get("BAZ").map(RawValue::as_str), Some("qux"));
+        assert_eq!(env, entries(&[("FOO", "bar"), ("BAZ", "qux")]));
         Ok(())
     }
 
@@ -844,8 +870,8 @@ mod tests {
         let base = base_environment(&[("X", "base")]);
 
         let mut env = RawEnvMap::new();
-        env.insert("A", RawValue::Expandable("${X}-a".to_string()));
-        env.insert("B", RawValue::Expandable("${A}-b".to_string()));
+        env.insert("A", RawValue::Unquoted("${X}-a".to_string()));
+        env.insert("B", RawValue::Unquoted("${A}-b".to_string()));
 
         let out = expand_env_values(&env, &base, &|_| false)?;
         assert_eq!(out.inner.get("A").map(String::as_str), Some("base-a"));
@@ -858,8 +884,8 @@ mod tests {
     #[test]
     fn expand_env_values_rejects_forward_references() {
         let mut env = RawEnvMap::new();
-        env.insert("B", RawValue::Expandable("${A}-b".to_string()));
-        env.insert("A", RawValue::Expandable("a".to_string()));
+        env.insert("B", RawValue::Unquoted("${A}-b".to_string()));
+        env.insert("A", RawValue::Unquoted("a".to_string()));
 
         assert_eq!(
             expand_env_values(&env, &HashMap::new(), &|_| false),
@@ -874,34 +900,124 @@ mod tests {
 
     #[test]
     fn dotenv_allows_export_with_extra_whitespace() -> eyre::Result<()> {
-        let env = parse_dotenv(indoc::indoc! {"
+        let env = read_dotenv(indoc::indoc! {"
             export   FOO=bar
             export\tBAZ=qux
         "})?;
-        assert_eq!(env.inner.get("FOO").map(RawValue::as_str), Some("bar"));
-        assert_eq!(env.inner.get("BAZ").map(RawValue::as_str), Some("qux"));
+        assert_eq!(env, entries(&[("FOO", "bar"), ("BAZ", "qux")]));
         Ok(())
     }
 
     #[test]
     fn dotenv_strips_inline_comments_outside_quotes() -> eyre::Result<()> {
-        let env = parse_dotenv(indoc::indoc! {r#"
+        let env = read_dotenv(indoc::indoc! {r#"
             FOO=bar # comment
             BAR="x # y" # z
+            EMPTY= # nothing set
+            COLOR=#fff
+            FRAGMENT=page#top
         "#})?;
-        assert_eq!(env.inner.get("FOO").map(RawValue::as_str), Some("bar"));
-        assert_eq!(env.inner.get("BAR").map(RawValue::as_str), Some("x # y"));
+        assert_eq!(
+            env,
+            entries(&[
+                ("FOO", "bar"),
+                ("BAR", "x # y"),
+                ("EMPTY", ""),
+                ("COLOR", "#fff"),
+                ("FRAGMENT", "page#top"),
+            ])
+        );
+        Ok(())
+    }
+
+    /// An escaped `$` is text wherever it stands, and an unescaped one next to it still starts a
+    /// reference.
+    #[test]
+    fn dotenv_escaped_dollars_start_no_reference() -> eyre::Result<()> {
+        let env = read_dotenv(indoc::indoc! {r#"
+            word=XX
+            BARE="pa\$word"
+            BRACED="pa\${word}"
+            UNSET="pa\$missing"
+            BEFORE_REFERENCE="\$$word"
+            BACKSLASH="\\$word"
+            IN_DEFAULT="${missing:-\$word}"
+        "#})?;
+        assert_eq!(
+            env,
+            entries(&[
+                ("word", "XX"),
+                ("BARE", "pa$word"),
+                ("BRACED", "pa${word}"),
+                ("UNSET", "pa$missing"),
+                ("BEFORE_REFERENCE", "$XX"),
+                ("BACKSLASH", r"\XX"),
+                ("IN_DEFAULT", "$word"),
+            ])
+        );
+        Ok(())
+    }
+
+    /// A quoted value runs to its closing quote over any number of lines, whose ends read as line
+    /// feeds, and errors after it still name their own line.
+    #[test]
+    fn dotenv_quoted_values_span_lines() -> eyre::Result<()> {
+        let text = indoc::indoc! {r#"
+            DOUBLE="line one
+            # line two" # comment
+            SINGLE='$a
+
+            b=c'
+            NEXT=x
+        "#};
+        let expected = entries(&[
+            ("DOUBLE", "line one\n# line two"),
+            ("SINGLE", "$a\n\nb=c"),
+            ("NEXT", "x"),
+        ]);
+        assert_eq!(read_dotenv(text)?, expected);
+        assert_eq!(read_dotenv(&text.replace('\n', "\r\n"))?, expected);
+
+        assert!(matches!(
+            parse_dotenv(&format!("{text}no separator")),
+            Err(Error::MissingSeparator { line: 7 })
+        ));
+        Ok(())
+    }
+
+    /// A quote that nothing closes belongs to the value, which then ends with its line, so the
+    /// assignments after it keep their own values.
+    #[test]
+    fn dotenv_unclosed_quotes_are_text() -> eyre::Result<()> {
+        let env = read_dotenv(indoc::indoc! {r#"
+            SIZE="5
+            COLOR="red"
+            NAME='tis
+            CITY='york'
+        "#})?;
+        assert_eq!(
+            env,
+            entries(&[
+                ("SIZE", r#""5"#),
+                ("COLOR", "red"),
+                ("NAME", "'tis"),
+                ("CITY", "york"),
+            ])
+        );
         Ok(())
     }
 
     #[test]
     fn dotenv_double_quote_unescapes_common_sequences() -> eyre::Result<()> {
-        let env = parse_dotenv("A=\"x\\n\\\"y\\\"\\\\z\"\n")?;
+        let env = read_dotenv(r#"A="x\n\"y\"\\z""#)?;
         assert_eq!(
-            env.inner.get("A").map(RawValue::as_str),
-            Some(indoc::indoc! {r#"
-                x
-                "y"\z"#})
+            env,
+            entries(&[(
+                "A",
+                indoc::indoc! {r#"
+                    x
+                    "y"\z"#}
+            )])
         );
         Ok(())
     }
@@ -935,12 +1051,11 @@ mod tests {
 
     #[test]
     fn dotenv_stray_quote_does_not_disable_comment_stripping() -> eyre::Result<()> {
-        let env = parse_dotenv(indoc::indoc! {r#"
+        let env = read_dotenv(indoc::indoc! {r#"
             FOO=don't # comment
             PRICE=5" # usd
         "#})?;
-        assert_eq!(env.inner.get("FOO").map(RawValue::as_str), Some("don't"));
-        assert_eq!(env.inner.get("PRICE").map(RawValue::as_str), Some(r#"5""#));
+        assert_eq!(env, entries(&[("FOO", "don't"), ("PRICE", r#"5""#)]));
         Ok(())
     }
 
@@ -1111,8 +1226,9 @@ mod tests {
         Ok(())
     }
 
-    /// Every value reads back unchanged through godotenv's and Compose's grammars and through
-    /// dotenvy, so none of them expands or unescapes anything micromux did not escape.
+    /// Every value reads back unchanged through godotenv's and Compose's grammars, through
+    /// dotenvy and through micromux, so none of them expands or unescapes anything micromux did not
+    /// escape.
     #[test]
     fn dotenv_reads_back_literally_in_every_reader() -> eyre::Result<()> {
         let keys = (0..AWKWARD_VALUES.len())
@@ -1142,6 +1258,7 @@ mod tests {
         );
         let dotenvy = dotenvy::from_read_iter(text.as_bytes()).collect::<Result<Vec<_>, _>>()?;
         assert_eq!(dotenvy, expected, "dotenvy");
+        assert_eq!(read_dotenv(&text)?, expected, "micromux");
         Ok(())
     }
 
