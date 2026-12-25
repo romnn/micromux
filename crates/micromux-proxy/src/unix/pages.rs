@@ -40,16 +40,13 @@ fn within(host: &str, domain: &str) -> bool {
 }
 
 /// Whether a visitor of `host` came for the overview rather than a route: the host is a loopback
-/// address or the parent domain of a session, such as `localhost`.
-fn overview_host(host: &str, sessions: &[ListedSession]) -> bool {
+/// address or `localhost`.
+fn overview_host(host: &str) -> bool {
     let address = host.trim_start_matches('[').trim_end_matches(']');
     address
         .parse::<std::net::IpAddr>()
         .is_ok_and(|address| address.is_loopback())
         || host == micromux::session::DEFAULT_DOMAIN
-        || sessions
-            .iter()
-            .any(|session| session.domain.split_once('.').map(|(_, parent)| parent) == Some(host))
 }
 
 /// Whether the page for `host` lists the live sessions: the host names this machine or belongs to
@@ -57,7 +54,7 @@ fn overview_host(host: &str, sessions: &[ListedSession]) -> bool {
 ///
 /// Every other hostname is somebody else's, and learns nothing about the sessions.
 pub(crate) fn lists_sessions(host: &str, sessions: &[ListedSession]) -> bool {
-    overview_host(host, sessions)
+    overview_host(host)
         || within(host, micromux::session::DEFAULT_DOMAIN)
         || sessions.iter().any(|session| within(host, &session.domain))
 }
@@ -86,7 +83,7 @@ pub(crate) fn not_found(
         .filter(|domain| within(host, domain))
         .max_by_key(|domain| domain.len());
     let mut body = String::from("<header>");
-    if path == "/" && likely.is_none() && overview_host(host, sessions) {
+    if path == "/" && likely.is_none() && overview_host(host) {
         let _ = write!(body, "<h1>{summary}</h1>");
     } else {
         let _ = write!(
@@ -655,7 +652,6 @@ mod tests {
             "typo.loop1.localhost",
             "shop.example.test",
             "typo.shop.example.test",
-            "example.test",
         ] {
             assert!(lists_sessions(host, &sessions), "{host}");
         }
@@ -663,6 +659,7 @@ mod tests {
             "example.com",
             "localhost.example.com",
             "notlocalhost",
+            "example.test",
             "other.example.test",
             "192.0.2.1",
             "",

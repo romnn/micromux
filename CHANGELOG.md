@@ -3,8 +3,8 @@
 ## Unreleased
 
 - **The proxy lists the live sessions only on `localhost` and the names under it, on a loopback
-  address, and on a live session's domain, the names under it and its parent domain.** Any other
-  hostname gets a plain 404.
+  address, and on a live session's domain and the names under it.** Any other hostname gets a plain
+  404.
 
 ## v0.5.4
 
