@@ -51,6 +51,15 @@ jobs:
           cache-on-failure: true
       - name: Feature-combination tests
         run: task test:fc
+      # Linux users install the static musl build, with a libc and an allocator of its own.
+      # musl-tools has the C compiler that mimalloc needs for it.
+      - name: Tests of the musl build
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends musl-tools
+          rustup target add x86_64-unknown-linux-musl
+          task test -- --target x86_64-unknown-linux-musl
       - name: Doc-tests
         run: task test:doc
 
