@@ -88,7 +88,7 @@ pub(crate) async fn print(target: &Target<'_>, output: &Output<'_>) -> Result<()
         for key in &rendered.skipped {
             eprintln!("micromux: skipping {key:?}, which is not a valid shell variable name");
         }
-        write_stdout(&rendered.text)
+        crate::stdout::print(|out| Ok(out.write_all(rendered.text.as_bytes())?))
     }
     .await;
     result.map_err(|err| report(err, ENV_FAILED))
@@ -115,7 +115,7 @@ pub(crate) async fn write_file(target: &Target<'_>) -> Result<(), crate::Error> 
             return Err(request_error(response, &session, target.service));
         };
         note_stale(stale, target.service);
-        write_stdout(&format!("{path}\n"))
+        crate::stdout::print(|out| Ok(writeln!(out, "{path}")?))
     }
     .await;
     result.map_err(|err| report(err, ENV_FAILED))
@@ -279,18 +279,6 @@ fn missing_message(missing: &[&str], session: &SessionInfo, service: Option<&str
         },
     );
     crate::Error::Message(format!("not set in {scope}: {}", missing.join(", ")))
-}
-
-fn write_stdout(text: &str) -> Result<(), crate::Error> {
-    let mut stdout = std::io::stdout().lock();
-    match stdout
-        .write_all(text.as_bytes())
-        .and_then(|()| stdout.flush())
-    {
-        // A reader such as `head` that stops early is not a failure of ours.
-        Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
-        result => Ok(result?),
-    }
 }
 
 /// The requested variables, or the requested names that are not set.

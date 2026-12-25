@@ -251,7 +251,7 @@ mod tests {
 
     // An end-to-end start_session failure test (spawn a real serve against a broken config and
     // assert the tool error quotes its stderr) is deliberately absent: `spawn_detached_serve`
-    // execs `current_exe()`, which under `cargo test` is the test binary, not micromux. The
+    // execs the running image, which under `cargo test` is the test binary, not micromux. The
     // message shaping below is the unit-testable half; the spawn path is covered manually.
 
     /// The lines a spawned session prints while it waits, or when another session holds its
