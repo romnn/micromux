@@ -231,7 +231,7 @@ impl SessionSource {
     /// A service's visible log records newer than `after`, or `None` for an unknown service.
     pub(crate) fn logs_since(&self, id: &str, after: u64) -> Option<LogsSince> {
         match self {
-            Self::Local(source) => source.reader.logs_since(id, after),
+            Self::Local(source) => source.reader.logs_since(id, after, None),
             Self::Remote(source) => source.logs_since(id, after),
         }
     }

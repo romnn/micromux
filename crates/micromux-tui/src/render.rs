@@ -1,7 +1,6 @@
 use crate::App;
 use crate::cells::{Keep, fit_line, line_cells, str_cells, take_cells};
 
-use ansi_to_tui::IntoText;
 use itertools::intersperse;
 use ratatui::{
     buffer::Buffer,
@@ -1022,16 +1021,9 @@ fn refresh_health_text(service: &mut crate::state::Service, source: &crate::Sess
     }
     let attempts = source.healthchecks(&service.snapshot.id);
     let out = build_healthcheck_text(service.snapshot.healthcheck_configured, &attempts);
-    let text = out.as_str().into_text().unwrap_or_else(|err| {
-        let escaped = strip_ansi_escapes::strip_str(&out);
-        tracing::error!(
-            ?err,
-            input_bytes = out.len(),
-            "failed to sanitize healthcheck output"
-        );
-        escaped.into()
-    });
-    service.health_pane.set_text(text);
+    service
+        .health_pane
+        .set_text(crate::log_text::parse_ansi(&out));
     service.healthcheck_dirty = false;
 }
 
@@ -1826,6 +1818,10 @@ const HELP_COLUMNS: [&[HelpSection]; 2] = [
                 HelpKey {
                     keys: "↑/↓ j/k",
                     description: "Select or scroll",
+                },
+                HelpKey {
+                    keys: "PgUp/Dn",
+                    description: "Scroll a page",
                 },
                 HelpKey {
                     keys: "g / G",

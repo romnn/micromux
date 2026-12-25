@@ -418,7 +418,7 @@ pub fn parse_ui_config<F: Copy>(
         strict,
         diagnostics,
     );
-    let width = parse_optional::<usize>(mapping.get("width"))?;
+    let width = parse_optional::<u16>(mapping.get("width"))?;
     let pretty_json_logs = parse_optional::<bool>(mapping.get("pretty_json_logs"))?
         .map(Spanned::into_inner)
         .unwrap_or(true);

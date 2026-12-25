@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **`PageUp` and `PageDown` scroll the logs and the side panes.**
+- **An attached TUI shows as many lines as the session keeps**, no longer only the last 200 of each
+  service. It holds them in memory too, so its size follows the session's `logs.memory`. A session
+  of v0.5.0 to v0.5.2 that keeps more than 2000 lines may refuse the attach until you restart it.
+- **Tabs in log lines show in the TUI**, so tab-separated output and indented stack traces line up.
+- **`ui.width` sets the sidebar's initial width**, which it had no effect on, **and `micromux
+  attach` follows `ui.pretty_json_logs`.**
 - **On Linux, an MCP server that was already running before an upgrade can still start sessions, and a
   running session can still start the proxy.** Both start the version they run themselves. Processes
   started this way are named `exe`, not `micromux`, in `pgrep`, `killall` and `top`.

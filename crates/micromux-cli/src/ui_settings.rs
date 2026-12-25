@@ -1,6 +1,7 @@
-//! The TUI's mouse settings: what the mouse may do, and whether finishing a selection copies it.
+//! The settings the TUI starts with, whether it runs the session itself or attaches to one.
 //!
-//! For each setting, and for each part of `ui.mouse` on its own, the first layer that says wins:
+//! For each mouse setting, and for each part of `ui.mouse` on its own, the first layer that says
+//! wins:
 //!
 //! 1. The command-line flag, or its environment variable.
 //! 2. The project's `ui` section in `micromux.yaml`.
@@ -9,6 +10,7 @@
 
 use std::path::Path;
 
+use crate::options::Options;
 use crate::{DiagnosticsPrinter, Error};
 
 /// Each part of the mouse when no setting says otherwise.
@@ -64,14 +66,31 @@ fn resolve(flags: Layers, project: Layers, user: Layers) -> micromux_tui::MouseO
     }
 }
 
-/// The mouse settings that apply; the user config is read only when the flags and the project
-/// leave a setting open.
+/// The settings that the flags in `options`, the project's `ui` section, if it could be read, and
+/// the user config give the TUI.
 ///
 /// # Errors
 ///
 /// Returns an error when the user config is needed but cannot be read, or when it is invalid,
 /// after printing its diagnostics with `printer`.
-pub(crate) async fn mouse_options(
+pub(crate) async fn view_options(
+    options: &Options,
+    project: Option<&micromux::UiConfig>,
+    printer: &DiagnosticsPrinter,
+) -> Result<micromux_tui::ViewOptions, Error> {
+    let defaults = micromux_tui::ViewOptions::default();
+    Ok(micromux_tui::ViewOptions {
+        pretty_json: !options.no_pretty_json_logs && project.is_none_or(|ui| ui.pretty_json_logs),
+        sidebar_width: project
+            .and_then(|ui| ui.width.as_deref().copied())
+            .unwrap_or(defaults.sidebar_width),
+        mouse: mouse_options(options.ui_setting_flags(), project, printer).await?,
+    })
+}
+
+/// The mouse settings that apply; the user config is read only when the flags and the project
+/// leave a setting open.
+async fn mouse_options(
     flags: Layers,
     project: Option<&micromux::UiConfig>,
     printer: &DiagnosticsPrinter,
@@ -114,7 +133,10 @@ pub(crate) async fn project_ui_config(config_path: &Path) -> Option<micromux::Ui
 
 #[cfg(test)]
 mod tests {
-    use super::{Layers, resolve};
+    use super::{Layers, resolve, view_options};
+    use crate::DiagnosticsPrinter;
+    use crate::options::Options;
+    use color_eyre::eyre;
     use micromux::MouseConfig;
     use similar_asserts::assert_eq;
 
@@ -128,6 +150,35 @@ mod tests {
     /// The parts of the mouse that `settings` turns on, as select, navigate and scroll.
     fn parts(settings: micromux_tui::MouseOptions) -> (bool, bool, bool) {
         (settings.select, settings.navigate, settings.scroll)
+    }
+
+    /// The project's settings and the flags reach the TUI, which starts with its own defaults for
+    /// a project whose settings cannot be read.
+    #[tokio::test]
+    async fn the_project_and_the_flags_set_the_view() -> eyre::Result<()> {
+        use clap::Parser as _;
+
+        // Settled mouse settings, so the test never reads the user's own config
+        let flags = ["micromux", "--mouse=true", "--copy-on-select=false"];
+        let options = Options::try_parse_from(flags)?;
+        let raw_json = Options::try_parse_from(flags.into_iter().chain(["--no-pretty-json-logs"]))?;
+        let printer = DiagnosticsPrinter::new(termcolor::ColorChoice::Never);
+        let ui = micromux::parse_ui_section(indoc::indoc! {"
+            version: 1
+            ui:
+              width: 55
+              pretty_json_logs: false
+            services: {}
+        "})?;
+        let shown = |view: micromux_tui::ViewOptions| (view.sidebar_width, view.pretty_json);
+
+        let project = view_options(&options, Some(&ui), &printer).await?;
+        assert_eq!(shown(project), (55, false));
+        let unread = view_options(&options, None, &printer).await?;
+        assert_eq!(shown(unread), shown(micromux_tui::ViewOptions::default()));
+        let flagged = view_options(&raw_json, None, &printer).await?;
+        assert!(!flagged.pretty_json);
+        Ok(())
     }
 
     #[test]

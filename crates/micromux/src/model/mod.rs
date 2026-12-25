@@ -1147,8 +1147,8 @@ impl ServiceEntry {
         self.visible.lines(tail)
     }
 
-    fn visible_lines_since(&self, after: u64) -> LogsSince {
-        let (first_retained_seq, lines) = self.visible.lines_since(after);
+    fn visible_lines_since(&self, after: u64, limit: Option<usize>) -> LogsSince {
+        let (first_retained_seq, lines) = self.visible.lines_since(after, limit);
         LogsSince {
             stream: self.log_stream,
             first_retained_seq,
@@ -1348,11 +1348,12 @@ impl SessionModelReader {
     /// unknown service.
     ///
     /// The records' stream tells whether `after` counts in their sequence space.
+    /// With a `limit`, only that many of the oldest records are returned.
     #[must_use]
-    pub fn logs_since(&self, id: &str, after: u64) -> Option<LogsSince> {
+    pub fn logs_since(&self, id: &str, after: u64, limit: Option<usize>) -> Option<LogsSince> {
         self.inner
             .service_entry(id)
-            .map(|entry| entry.read().visible_lines_since(after))
+            .map(|entry| entry.read().visible_lines_since(after, limit))
     }
 
     /// The first sequence retained by a service's visible log stream.
@@ -2207,7 +2208,7 @@ mod tests {
         let id = "svc".to_string();
         let since = |after| {
             reader
-                .logs_since(&id, after)
+                .logs_since(&id, after, None)
                 .map(|logs| (logs.first_retained_seq, logs.lines))
                 .ok_or_eyre("the service is in the model")
         };
@@ -2309,14 +2310,14 @@ mod tests {
         let id = "svc".to_string();
         let stream = |reader: &SessionModelReader| {
             reader
-                .logs_since(&id, 0)
+                .logs_since(&id, 0, None)
                 .map(|logs| logs.stream)
                 .ok_or_eyre("the service is in the model")
         };
         let before = stream(&reader)?;
 
         writer.remove_service(&id);
-        assert!(reader.logs_since(&id, 0).is_none());
+        assert!(reader.logs_since(&id, 0, None).is_none());
         writer.insert_service(snapshot("svc"), LogRetention::default());
 
         assert_ne!(stream(&reader)?, before);

@@ -60,6 +60,8 @@ fn format_byte_limit(bytes: usize) -> String {
 pub struct ViewOptions {
     /// Render structured JSON logs as compact colored lines instead of raw JSON.
     pub pretty_json: bool,
+    /// The sidebar's width in columns, which the terminal's width bounds.
+    pub sidebar_width: u16,
     /// How the TUI handles the mouse.
     pub mouse: MouseOptions,
 }
@@ -68,6 +70,7 @@ impl Default for ViewOptions {
     fn default() -> Self {
         Self {
             pretty_json: true,
+            sidebar_width: style::INITIAL_SIDEBAR_WIDTH,
             mouse: MouseOptions::default(),
         }
     }
@@ -263,7 +266,10 @@ impl App {
             opener_failures,
             failed_openers,
             input_event_handler: event::InputHandler::new(),
-            state: state::State::new(services),
+            state: state::State {
+                services_sidebar_width: view_options.sidebar_width,
+                ..state::State::new(services)
+            },
             log_view,
             side_view,
             side_pane: None,
@@ -1009,6 +1015,8 @@ impl App {
             // Navigation
             KeyCode::Char('k') | KeyCode::Up => self.navigate_up(),
             KeyCode::Char('j') | KeyCode::Down => self.navigate_down(),
+            KeyCode::PageUp => self.scroll_page(false),
+            KeyCode::PageDown => self.scroll_page(true),
             KeyCode::Char('g') => self.scroll_to_top(),
             KeyCode::Char('G') => self.scroll_to_bottom(),
 
@@ -1254,6 +1262,17 @@ impl App {
         }
     }
 
+    /// Scrolls the focused side pane, or else the logs, by a page, of which two rows stay in view.
+    fn scroll_page(&mut self, down: bool) {
+        let rows = self.log_viewport_height().saturating_sub(2).max(1);
+        match (self.focus, down) {
+            (Focus::Services | Focus::Logs, false) => self.scroll_logs_up(rows),
+            (Focus::Services | Focus::Logs, true) => self.scroll_logs_down(rows),
+            (Focus::Side, false) => self.scroll_side_pane_up(rows),
+            (Focus::Side, true) => self.scroll_side_pane_down(rows),
+        }
+    }
+
     fn scroll_to_top(&mut self) {
         match self.focus {
             Focus::Logs => {
@@ -1297,13 +1316,10 @@ impl App {
         }
     }
 
+    /// The rows of text in the logs pane, which are also those of the side pane beside it.
     fn log_viewport_height(&self) -> u16 {
-        // Total rows minus the header, the footer, and the logs block borders.
-        let chrome = self.chrome_rows(self.terminal_cols);
-        self.terminal_rows
-            .saturating_sub(chrome.header)
-            .saturating_sub(chrome.footer)
-            .saturating_sub(2)
+        let (_, rows) = self.desired_pty_size();
+        rows
     }
 
     fn scroll_logs_up(&mut self, lines: u16) {
@@ -2606,7 +2622,7 @@ mod tests {
             let app = &mut urls.app;
 
             app.handle_key_press(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE));
-            let popup = screen_text(app, 200, 24);
+            let popup = screen_text(app, 200, 26);
             assert!(
                 popup
                     .lines()
@@ -2629,7 +2645,7 @@ mod tests {
             assert!(app.show_help);
 
             app.show_help = false;
-            screen_text(app, 200, 24);
+            screen_text(app, 200, 26);
             app.enter_pty_input_mode();
             right_click(app, api, api);
             assert_eq!(copied(app), Vec::<String>::new());

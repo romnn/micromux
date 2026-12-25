@@ -120,13 +120,16 @@ impl MemoryLogBuffer {
         self.entries.iter().skip(skip).cloned().collect()
     }
 
-    pub(super) fn lines_since(&self, after: u64) -> (Option<u64>, Vec<LogLine>) {
+    pub(super) fn lines_since(
+        &self,
+        after: u64,
+        limit: Option<usize>,
+    ) -> (Option<u64>, Vec<LogLine>) {
         let first_retained_seq = self.first_retained_seq();
         let start = self.entries.partition_point(|line| line.seq <= after);
-        (
-            first_retained_seq,
-            self.entries.iter().skip(start).cloned().collect(),
-        )
+        let lines = self.entries.iter().skip(start);
+        let lines = lines.take(limit.unwrap_or(usize::MAX)).cloned().collect();
+        (first_retained_seq, lines)
     }
 
     pub(super) fn first_retained_seq(&self) -> Option<u64> {

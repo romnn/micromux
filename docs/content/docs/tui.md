@@ -27,7 +27,8 @@ The services list, combined-log tags, and service popups show each service's con
 
 | Key | Action |
 |---|---|
-| `j` / `k`, `↓` / `↑` | Move the selection |
+| `j` / `k`, `↓` / `↑` | Move the selection, or scroll the focused pane |
+| `PageUp` / `PageDown` | Scroll the logs, or the focused side pane, by a page |
 | `r` | Restart the selected service, or run the selected job again |
 | `R` | Restart all services |
 | `d` | Disable / enable the selected service |

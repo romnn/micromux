@@ -260,6 +260,28 @@ async fn the_wheel_scrolls_the_pane_under_the_pointer_and_follows_again_at_the_b
     Ok(())
 }
 
+/// The page keys scroll the logs, also while the services have the focus, keep two rows in view
+/// and follow the tail again at the bottom, as the wheel does.
+#[tokio::test]
+async fn the_page_keys_scroll_the_logs_by_a_page() -> eyre::Result<()> {
+    let mut app = app(SERVICES)?;
+    set_logs(&mut app, numbered(100))?;
+    let bottom = app.log_view.scroll_offset;
+    let page = usize::from(app.log_viewport_height()) - 2;
+    assert_eq!(app.focus, Focus::Services);
+
+    press_key(&mut app, KeyCode::PageUp);
+    press_key(&mut app, KeyCode::PageUp);
+    assert_eq!(app.log_view.scroll_offset, bottom - 2 * page);
+    assert!(!app.log_view.follow_tail);
+
+    press_key(&mut app, KeyCode::PageDown);
+    press_key(&mut app, KeyCode::PageDown);
+    assert_eq!(app.log_view.scroll_offset, bottom);
+    assert!(app.log_view.follow_tail);
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_drag_selects_text_inside_one_pane_and_copies_it_on_release() -> eyre::Result<()> {
     let mut app = app(SERVICES)?;
@@ -2263,6 +2285,14 @@ async fn the_reservation_pane_shows_for_a_shared_service() -> eyre::Result<()> {
     assert_eq!(layout.reservation.height, 5);
     let (_, shared_rows) = app.desired_pty_size();
     assert_eq!(shared_rows, unshared_rows - 5);
+
+    // A page of the logs beside it is that much shorter.
+    set_logs(&mut app, numbered(100))?;
+    press_key(&mut app, KeyCode::PageUp);
+    assert_eq!(
+        app.log_view.scroll_offset,
+        100 - 2 * usize::from(shared_rows) + 2
+    );
 
     // A short terminal shrinks the pane while the logs keep a row, and drops it below that.
     let short = |main: u16| {
