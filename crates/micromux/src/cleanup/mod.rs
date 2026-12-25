@@ -731,7 +731,7 @@ async fn run_shim(cleanup: &Cleanup, mut shim: platform::ShimProcess) -> Cleanup
     }
 }
 
-fn ending_of(status: std::process::ExitStatus) -> Ending {
+pub(crate) fn ending_of(status: std::process::ExitStatus) -> Ending {
     if let Some(signal) = platform::signal_name(status) {
         return Ending::Signaled(signal);
     }
@@ -825,17 +825,19 @@ impl LogTail {
 
     /// Mirrors the lines written since the last poll.
     fn poll(&mut self, sink: &RunSink) {
-        let mut appended = Vec::new();
-        if let Err(err) = self.file.read_to_end(&mut appended) {
+        if let Err(err) = self.file.read_to_end(&mut self.partial) {
             tracing::debug!(?err, "cannot read the cleanup log");
-            return;
         }
-        self.partial.extend_from_slice(&appended);
-        while let Some(newline) = self.partial.iter().position(|byte| *byte == b'\n') {
-            let rest = self.partial.split_off(newline.saturating_add(1));
-            let mut line = std::mem::replace(&mut self.partial, rest);
-            line.pop();
-            emit(sink, &line);
+        // Only the unfinished rest moves, once, so a burst costs no more than its length.
+        let finished = self
+            .partial
+            .iter()
+            .rposition(|byte| *byte == b'\n')
+            .map_or(0, |newline| newline + 1);
+        let rest = self.partial.split_off(finished);
+        let lines = std::mem::replace(&mut self.partial, rest);
+        for line in lines.split_inclusive(|byte| *byte == b'\n') {
+            emit(sink, line.strip_suffix(b"\n").unwrap_or(line));
         }
         if self.partial.len() > LINE_MAX_BYTES {
             emit(sink, &std::mem::take(&mut self.partial));
@@ -867,6 +869,43 @@ mod tests {
     use super::*;
     use color_eyre::eyre;
     use similar_asserts::assert_eq;
+
+    /// A burst of cleanup output reaches the run's log line by line, and a line that is still
+    /// being written only once it ends or the cleanup does.
+    #[test]
+    fn the_log_tail_mirrors_whole_lines() -> eyre::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("cleanup.log");
+        std::fs::write(&path, "header\none\r\n\ntwo\nthr")?;
+        let (reader, writer) = crate::model::new([crate::test_util::initial_model_entry("svc")]);
+        writer.begin_run(&"svc".to_string(), 1);
+        let sink = writer.run_sink(&"svc".to_string(), 1);
+        let mirrored = || {
+            let lines = reader.logs("svc", None);
+            lines.into_iter().map(|line| line.line).collect::<Vec<_>>()
+        };
+
+        let mut tail = LogTail::open(&path, 7)?;
+        tail.poll(&sink);
+        assert_eq!(mirrored(), ["[cleanup] one", "[cleanup]", "[cleanup] two"]);
+
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)?
+            .write_all(b"ee\nfour")?;
+        tail.poll(&sink);
+        assert_eq!(
+            mirrored().last().map(String::as_str),
+            Some("[cleanup] three")
+        );
+
+        tail.finish(&sink);
+        assert_eq!(
+            mirrored().last().map(String::as_str),
+            Some("[cleanup] four")
+        );
+        Ok(())
+    }
 
     /// A starting session waits for every cleanup lock a previous session still holds, names the
     /// services it waits for once, and goes on as soon as the lock is released.

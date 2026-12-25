@@ -9629,6 +9629,38 @@ mod launches {
         Ok(())
     }
 
+    /// A backoff that ended while the scheduler handled something else still wakes it, until a
+    /// scheduling pass took the restart up.
+    #[tokio::test]
+    async fn a_backoff_that_ended_unnoticed_still_restarts_the_service() -> eyre::Result<()> {
+        let mut service = sleeper("svc")?;
+        service.spec.restart = crate::service::RestartPolicy::Always;
+        let mut services = roster([service]);
+        let (mut runtime, mut events_rx) = scheduler(&services);
+        let ended = tokio::time::Instant::now();
+        let svc = runtime
+            .services
+            .get_mut("svc")
+            .ok_or_else(|| eyre::eyre!("svc is missing"))?;
+        svc.state = State::Exited { exit_code: 1 };
+        svc.restart.backoff_until = Some(ended);
+
+        let due = runtime.next_backoff();
+        runtime.schedule_pass(&mut services, &mut events_rx).await;
+        let restarted = runtime
+            .services
+            .get("svc")
+            .is_some_and(|svc| svc.running.is_some());
+        let left = runtime.next_backoff();
+        runtime.cancel_all_running();
+        runtime.drain_on_shutdown(&services, &mut events_rx).await;
+
+        assert_eq!(due, Some(ended));
+        assert!(restarted, "the pass left the service exited");
+        assert_eq!(left, None);
+        Ok(())
+    }
+
     /// A reader that ends after its run did matches only its own run, the reader of a failed
     /// start included, so it never ends the reservation of a later run.
     #[tokio::test]

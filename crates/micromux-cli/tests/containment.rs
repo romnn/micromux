@@ -1883,13 +1883,13 @@ fn a_supervisor_lost_while_its_requests_go_on_leaves_the_cleanup_to_its_shim() -
             // it meanwhile.
             std::thread::sleep(Duration::from_secs(1));
 
-            // A service killed by its stop signal reads as exit code 1, as from a shim that dies
-            // of it.
+            // A service killed by its stop signal reads as 128 plus the signal's number, as from a
+            // shim that dies of it.
             assert_eq!(
                 ended,
                 Report {
                     tag: tag::SERVICE_ENDED,
-                    value: 1,
+                    value: 143,
                 }
             );
             assert!(

@@ -2697,8 +2697,8 @@ impl SchedulerRuntime {
         })
     }
 
+    /// Whether an exited service restarts in this pass, which has cleared the backoffs that ended.
     fn has_due_auto_restart(&self, services: &ServiceMap) -> bool {
-        let now = tokio::time::Instant::now();
         services.iter().any(|(service_id, service)| {
             let Some(runtime) = self.services.get(service_id) else {
                 return false;
@@ -2706,13 +2706,7 @@ impl SchedulerRuntime {
             if runtime.desired == DesiredState::Disabled
                 || runtime.running.is_some()
                 || runtime.start_requested
-            {
-                return false;
-            }
-            if runtime
-                .restart
-                .backoff_until
-                .is_some_and(|deadline| now < deadline)
+                || runtime.restart.backoff_until.is_some()
             {
                 return false;
             }
@@ -2757,6 +2751,15 @@ impl SchedulerRuntime {
         services: &mut ServiceMap,
         events_rx: &mut mpsc::UnboundedReceiver<ProcessEvent>,
     ) -> bool {
+        // Clear the backoffs that ended.
+        // A service that something else still blocks then waits for that, not for the clock.
+        let now = tokio::time::Instant::now();
+        for runtime in self.services.values_mut() {
+            runtime
+                .restart
+                .backoff_until
+                .take_if(|deadline| *deadline <= now);
+        }
         self.reload_before_auto_restart(services, events_rx).await;
         if self.shutdown.is_cancelled() {
             return false;
@@ -3502,12 +3505,12 @@ impl SchedulerRuntime {
         needs_schedule
     }
 
+    /// When the next restart backoff ends, which may have passed already: a scheduling pass clears
+    /// the deadlines it finds passed, so one that is left still needs its pass.
     fn next_backoff(&self) -> Option<tokio::time::Instant> {
-        let now = tokio::time::Instant::now();
         self.services
             .values()
             .filter_map(|runtime| runtime.restart.backoff_until)
-            .filter(|deadline| *deadline > now)
             .min()
     }
 

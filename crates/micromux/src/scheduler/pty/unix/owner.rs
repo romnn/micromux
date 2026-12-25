@@ -87,8 +87,7 @@ impl Owner {
                 self.process
                     .reap_escapees(&self.service_id, self.run_id, kill_deadline);
                 match self.child.wait() {
-                    // A signal's death reads as 1.
-                    Ok(status) => status.code().unwrap_or(1),
+                    Ok(status) => crate::child_process::exit_code(status),
                     Err(err) => {
                         tracing::error!(?err, pid = self.child.id(), "cannot reap the child");
                         -1
