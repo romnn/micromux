@@ -239,6 +239,133 @@ pub enum EnvFormat {
     Json,
 }
 
+/// An action for the `micromux ctl` client.
+#[derive(Debug, Subcommand)]
+pub enum CtlAction {
+    /// List the services in the session.
+    Ls,
+    /// Print recent log lines for a service.
+    Logs {
+        /// The service to read logs from.
+        service: String,
+        /// Read a specific retained run generation.
+        #[arg(long)]
+        run_generation: Option<u64>,
+        /// Bound the result to the most recent lines.
+        #[arg(long)]
+        tail: Option<usize>,
+    },
+    /// List retained log runs for a service.
+    LogRuns {
+        /// The service to inspect.
+        service: String,
+    },
+    /// Restart a service.
+    Restart {
+        /// The service to restart.
+        service: String,
+    },
+    /// Restart all enabled services.
+    RestartAll,
+    /// Enable (and start) a service.
+    Enable {
+        /// The service to enable.
+        service: String,
+    },
+    /// Disable a service.
+    Disable {
+        /// The service to disable.
+        service: String,
+    },
+    /// Retire a dynamic service while preserving its post-mortem state.
+    StopDynamic {
+        /// The dynamic service to retire.
+        service: String,
+    },
+    /// Reconcile configured services with the on-disk config.
+    Reconcile {
+        /// Show the semantic diff without changing the running session.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Show the latest healthcheck attempt for a service's current live run.
+    Health {
+        /// The service to inspect.
+        service: String,
+        /// Show the retained attempt history (oldest first) instead of only the latest attempt.
+        #[arg(long)]
+        history: bool,
+    },
+    /// Wait until a service is healthy, until its run exits with `--exit`, or until the session
+    /// holds a resource with `--reservation`.
+    ///
+    /// Exits 0 once the condition holds (with `--exit`, once the run exits with status 0), 3 when
+    /// the run exited instead (with `--exit`, with a non-zero status), 4 when the service is
+    /// blocked behind a dependency that can no longer meet its condition, 5 when the service is
+    /// disabled or retired, and 124 when the timeout elapses.
+    /// With `--reservation`, it only looks at the session's request, which the session keeps
+    /// queued by itself, and never extends a grant: it exits 0 once the session holds the
+    /// resource, 5 when the request can no longer be granted (it was released, replaced or
+    /// lapsed, the session hands the resource over, or the session stopped or was replaced), and
+    /// 124 when the timeout elapses.
+    #[command(group = clap::ArgGroup::new("target").required(true).args(["service", "reservation"]))]
+    Wait {
+        /// The service to wait for.
+        service: Option<String>,
+        /// Wait until the session holds this resource, which `reserve` or `enable` queued for.
+        #[arg(long, conflicts_with_all = ["service", "healthy", "exit", "after_generation"])]
+        reservation: Option<String>,
+        /// Wait until the service is up, and healthy if it has a healthcheck (the default).
+        #[arg(long, conflicts_with = "exit")]
+        healthy: bool,
+        /// Wait until the service's run exits, as a one-shot job does.
+        #[arg(long)]
+        exit: bool,
+        /// Give up after this long, such as `90s` or `5m`.
+        #[arg(long, default_value = "60s", value_parser = humantime::parse_duration)]
+        timeout: std::time::Duration,
+        /// Accept only a run newer than this generation, such as the one `restart` printed.
+        #[arg(long)]
+        after_generation: Option<u64>,
+    },
+    /// Reserve a shared resource for the session: granted at once while it is free, queued
+    /// otherwise.
+    ///
+    /// Only the session holding a resource runs the services that name it.
+    /// A fresh reservation starts the session's configured services that name the resource and
+    /// start with the session as soon as the session gets it; reserving again only renews.
+    /// The grant runs for an hour, and after that until another session queues; `renew` extends
+    /// it.
+    Reserve {
+        /// The resource, as services name it in `resource`.
+        resource: String,
+        /// How long you expect to hold it, such as `1h`; shown to other sessions.
+        #[arg(long = "for", value_parser = humantime::parse_duration)]
+        estimate: Option<std::time::Duration>,
+        /// Why you need it; shown to other sessions.
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    /// Renew the session's reservation of a resource, granted or queued, and show its queue.
+    Renew {
+        /// The resource.
+        resource: String,
+    },
+    /// Release the session's reservation of a resource.
+    ///
+    /// A queued request goes at once, with the starts that waited for it.
+    /// A grant keeps running until another session queues: then the session stops its services
+    /// that need the resource and passes it on.
+    Release {
+        /// The resource.
+        resource: String,
+    },
+    /// Show the session identity.
+    Describe,
+    /// Stop the session: stop all services and exit, freeing its ports.
+    Stop,
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Command, EnvFormat, Options};
@@ -472,131 +599,4 @@ mod tests {
         ));
         Ok(())
     }
-}
-
-/// An action for the `micromux ctl` client.
-#[derive(Debug, Subcommand)]
-pub enum CtlAction {
-    /// List the services in the session.
-    Ls,
-    /// Print recent log lines for a service.
-    Logs {
-        /// The service to read logs from.
-        service: String,
-        /// Read a specific retained run generation.
-        #[arg(long)]
-        run_generation: Option<u64>,
-        /// Bound the result to the most recent lines.
-        #[arg(long)]
-        tail: Option<usize>,
-    },
-    /// List retained log runs for a service.
-    LogRuns {
-        /// The service to inspect.
-        service: String,
-    },
-    /// Restart a service.
-    Restart {
-        /// The service to restart.
-        service: String,
-    },
-    /// Restart all enabled services.
-    RestartAll,
-    /// Enable (and start) a service.
-    Enable {
-        /// The service to enable.
-        service: String,
-    },
-    /// Disable a service.
-    Disable {
-        /// The service to disable.
-        service: String,
-    },
-    /// Retire a dynamic service while preserving its post-mortem state.
-    StopDynamic {
-        /// The dynamic service to retire.
-        service: String,
-    },
-    /// Reconcile configured services with the on-disk config.
-    Reconcile {
-        /// Show the semantic diff without changing the running session.
-        #[arg(long)]
-        dry_run: bool,
-    },
-    /// Show the latest healthcheck attempt for a service's current live run.
-    Health {
-        /// The service to inspect.
-        service: String,
-        /// Show the retained attempt history (oldest first) instead of only the latest attempt.
-        #[arg(long)]
-        history: bool,
-    },
-    /// Wait until a service is healthy, until its run exits with `--exit`, or until the session
-    /// holds a resource with `--reservation`.
-    ///
-    /// Exits 0 once the condition holds (with `--exit`, once the run exits with status 0), 3 when
-    /// the run exited instead (with `--exit`, with a non-zero status), 4 when the service is
-    /// blocked behind a dependency that can no longer meet its condition, 5 when the service is
-    /// disabled or retired, and 124 when the timeout elapses.
-    /// With `--reservation`, it only looks at the session's request, which the session keeps
-    /// queued by itself, and never extends a grant: it exits 0 once the session holds the
-    /// resource, 5 when the request can no longer be granted (it was released, replaced or
-    /// lapsed, the session hands the resource over, or the session stopped or was replaced), and
-    /// 124 when the timeout elapses.
-    #[command(group = clap::ArgGroup::new("target").required(true).args(["service", "reservation"]))]
-    Wait {
-        /// The service to wait for.
-        service: Option<String>,
-        /// Wait until the session holds this resource, which `reserve` or `enable` queued for.
-        #[arg(long, conflicts_with_all = ["service", "healthy", "exit", "after_generation"])]
-        reservation: Option<String>,
-        /// Wait until the service is up, and healthy if it has a healthcheck (the default).
-        #[arg(long, conflicts_with = "exit")]
-        healthy: bool,
-        /// Wait until the service's run exits, as a one-shot job does.
-        #[arg(long)]
-        exit: bool,
-        /// Give up after this long, such as `90s` or `5m`.
-        #[arg(long, default_value = "60s", value_parser = humantime::parse_duration)]
-        timeout: std::time::Duration,
-        /// Accept only a run newer than this generation, such as the one `restart` printed.
-        #[arg(long)]
-        after_generation: Option<u64>,
-    },
-    /// Reserve a shared resource for the session: granted at once while it is free, queued
-    /// otherwise.
-    ///
-    /// Only the session holding a resource runs the services that name it.
-    /// A fresh reservation starts the session's configured services that name the resource and
-    /// start with the session as soon as the session gets it; reserving again only renews.
-    /// The grant runs for an hour, and after that until another session queues; `renew` extends
-    /// it.
-    Reserve {
-        /// The resource, as services name it in `resource`.
-        resource: String,
-        /// How long you expect to hold it, such as `1h`; shown to other sessions.
-        #[arg(long = "for", value_parser = humantime::parse_duration)]
-        estimate: Option<std::time::Duration>,
-        /// Why you need it; shown to other sessions.
-        #[arg(long)]
-        reason: Option<String>,
-    },
-    /// Renew the session's reservation of a resource, granted or queued, and show its queue.
-    Renew {
-        /// The resource.
-        resource: String,
-    },
-    /// Release the session's reservation of a resource.
-    ///
-    /// A queued request goes at once, with the starts that waited for it.
-    /// A grant keeps running until another session queues: then the session stops its services
-    /// that need the resource and passes it on.
-    Release {
-        /// The resource.
-        resource: String,
-    },
-    /// Show the session identity.
-    Describe,
-    /// Stop the session: stop all services and exit, freeing its ports.
-    Stop,
 }

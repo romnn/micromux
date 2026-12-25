@@ -465,6 +465,767 @@ impl ToDiagnostics for Error {
     }
 }
 
+/// How a service should be restarted after it exits.
+#[derive(
+    Debug,
+    Default,
+    Clone,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+    schemars::JsonSchema,
+)]
+pub enum RestartPolicy {
+    /// Always restart the service when it exits.
+    Always,
+    /// Restart the service unless it was explicitly stopped.
+    UnlessStopped,
+    /// Never restart the service automatically.
+    #[default]
+    Never,
+    /// Restart only after a non-zero exit.
+    OnFailure {
+        /// Maximum number of automatic restarts after a non-zero exit.
+        ///
+        /// `None` means unlimited (matching Docker Compose `on-failure` without a count).
+        max_attempts: Option<usize>,
+    },
+}
+
+impl std::fmt::Display for RestartPolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Always => write!(f, "Always"),
+            Self::UnlessStopped => write!(f, "UnlessStopped"),
+            Self::Never => write!(f, "Never"),
+            Self::OnFailure { max_attempts } => f
+                .debug_struct("OnFailure")
+                .field("max_attempts", max_attempts)
+                .finish(),
+        }
+    }
+}
+
+/// Determines how a service enters a new session.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum StartupMode {
+    /// Start automatically once dependencies are ready.
+    #[default]
+    Enabled,
+    /// Wait for an explicit enable request.
+    Disabled,
+    /// Enabled, but run only on request: a job that runs on demand.
+    Manual,
+}
+
+#[derive(Debug, Clone)]
+pub struct Service {
+    pub id: ServiceID,
+    pub spec: ServiceSpec,
+    pub origin: ServiceOrigin,
+    pub startup_mode: StartupMode,
+    pub enable_color: bool,
+    pub log_retention: LogRetention,
+    pub log_display: LogDisplay,
+    /// The directory the service runs in, which `spec.working_dir` names as well.
+    working_directory: WorkingDirectory,
+}
+
+/// A spawn path that retains its validated directory identity where the platform supports it.
+///
+/// Holding a value keeps the anchored directory descriptor open, so a descriptor-backed path
+/// such as `/proc/self/fd/N` stays spawnable even after the owning [`Service`] drops or
+/// replaces its anchor (for example when config reconciliation replaces a live definition).
+#[derive(Debug, Clone)]
+pub(crate) struct SpawnWorkingDirectory {
+    path: PathBuf,
+    /// Where the directory really is, which stays reachable after a PTY child closes its
+    /// inherited descriptors.
+    real_path: PathBuf,
+    #[expect(
+        dead_code,
+        reason = "held for RAII: the open directory keeps the descriptor-backed spawn path valid"
+    )]
+    anchor: platform::Anchor,
+}
+
+impl SpawnWorkingDirectory {
+    pub(crate) fn as_path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Resolves a program that names a path inside this directory, such as `./bin/api.sh` or
+    /// `bin/api.sh`, to a path a PTY child can still execute.
+    ///
+    /// Bare names such as `cargo` stay as they are for the `PATH` search, and absolute paths need
+    /// no resolution, matching how a shell runs a command.
+    ///
+    /// A PTY spawn closes every inherited descriptor before it executes the program.
+    /// A program path below a descriptor-backed directory such as `/proc/self/fd/N` is gone by
+    /// then, so the result starts from the directory's real path instead.
+    pub(crate) fn resolve_program(&self, program: &str) -> PathBuf {
+        let program = Path::new(program);
+        // A bare name has an empty parent, and `join` keeps an absolute path as it is.
+        let has_directory_part = program
+            .parent()
+            .is_some_and(|parent| !parent.as_os_str().is_empty());
+        if has_directory_part {
+            self.real_path
+                .join(program.strip_prefix(".").unwrap_or(program))
+        } else {
+            program.to_path_buf()
+        }
+    }
+}
+
+impl Service {
+    /// Builds a dynamic service that runs in `working_dir`, which the scheduler resolved and
+    /// checked against its policy.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `working_dir` cannot be opened or is not a directory.
+    pub(crate) fn dynamic(
+        id: ServiceID,
+        mut spec: ServiceSpec,
+        working_dir: PathBuf,
+        origin: ServiceOrigin,
+        log_retention: LogRetention,
+        log_display: LogDisplay,
+    ) -> Result<Self, WorkingDirectoryError> {
+        let working_directory = WorkingDirectory::open(working_dir)?;
+        spec.working_dir = Some(working_directory.path.clone());
+        Ok(Self {
+            id,
+            spec,
+            origin,
+            startup_mode: StartupMode::Enabled,
+            enable_color: true,
+            log_retention,
+            log_display,
+            working_directory,
+        })
+    }
+
+    /// Materialize a configured service against the environment micromux itself runs in.
+    ///
+    /// Config loads go through [`Service::from_config`] so that one environment snapshot serves
+    /// every service; this convenience reads the process environment for a single service and
+    /// discards the skipped-file notes.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Service::from_config`].
+    #[cfg(test)]
+    pub fn new(
+        id: impl Into<ServiceID>,
+        config_dir: &Path,
+        config: config::Service,
+    ) -> Result<Self, Error> {
+        Self::from_config(
+            id,
+            config_dir,
+            config,
+            &std::env::vars().collect(),
+            &SessionEnvironment::default(),
+            &env::EnvMap::new(),
+            &mut Vec::new(),
+        )
+    }
+
+    /// Materialize a configured service, resolving variable references against
+    /// `supervisor_environment`, the environment micromux itself runs in.
+    ///
+    /// Values resolve in layers so that no field can depend on something not yet known:
+    ///
+    /// - `working_dir` and every `env_file` path see only `supervisor_environment`, because the
+    ///   files have to be located before anything can be loaded from them.
+    /// - `session_files`, the session-wide `env_file` that [`load_session_env_files`] loaded,
+    ///   lie beneath everything the service defines itself.
+    /// - Each of the service's env files sees `supervisor_environment`, `session_files`, the
+    ///   files before it, and its own earlier lines.
+    /// - `environment` entries additionally see every loaded env file and their earlier siblings.
+    /// - `ports`, `command`, and `healthcheck.test` see the complete environment the service
+    ///   process receives.
+    ///
+    /// The `pinned` session variables count as part of `supervisor_environment`, and every
+    /// `env_file` line or `environment` entry of the same name is ignored, so the pinned value is
+    /// what each layer and the process see.
+    ///
+    /// Every `optional` env file that was not loaded is appended to `skipped_env_files`, on
+    /// success and on failure alike, because a skipped file often explains a later unset
+    /// variable.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Interpolation`] when a configured value references a variable that
+    /// cannot be substituted, [`Error::EnvFile`] when an environment file cannot be loaded,
+    /// [`Error::InvalidPort`] when a port does not resolve to a number, and
+    /// [`Error::WorkingDirectory`] when the working directory is not usable, and
+    /// [`Error::ConfigDirectory`] when a service without one cannot use the config directory.
+    pub(crate) fn from_config(
+        id: impl Into<ServiceID>,
+        config_dir: &Path,
+        config: config::Service,
+        supervisor_environment: &HashMap<String, String>,
+        pinned: &SessionEnvironment,
+        session_files: &env::EnvMap,
+        skipped_env_files: &mut Vec<SkippedEnvFile>,
+    ) -> Result<Self, Error> {
+        let id: ServiceID = id.into();
+        let resolver = Resolver {
+            service: &id,
+            config_dir,
+            pinned,
+        };
+        // Session variables are part of the base every value sees, and no definition can
+        // replace them.
+        let supervisor_environment = &pinned.layered_over(supervisor_environment);
+
+        // Paths: supervisor environment only.
+        // A service without its own working_dir runs in the config directory, which every other
+        // relative path in the config resolves against too.
+        let working_directory = match config.working_dir.as_ref() {
+            Some(dir) => resolver.working_directory(dir, supervisor_environment)?,
+            None => resolver.config_directory(&config.name)?,
+        };
+
+        let ServiceEnvironment {
+            process: environment,
+            references: service_environment,
+        } = resolver.environment(
+            &config,
+            supervisor_environment,
+            session_files,
+            skipped_env_files,
+        )?;
+
+        // Everything else: the environment the process receives
+        let ports = config
+            .ports
+            .iter()
+            .enumerate()
+            .map(|(index, port)| resolver.port(index, port, &service_environment))
+            .collect::<Result<Vec<_>, _>>()?;
+        let command = resolver.command(
+            |index, shell| Site::Command { index, shell },
+            &config.command,
+            &service_environment,
+        )?;
+        let cleanup = config
+            .cleanup
+            .map(|cleanup| {
+                Ok::<_, Error>(crate::spec::CleanupSpec {
+                    command: resolver.command(
+                        |index, shell| Site::CleanupCommand { index, shell },
+                        &cleanup.command,
+                        &service_environment,
+                    )?,
+                    timeout: cleanup.timeout,
+                    files: None,
+                })
+            })
+            .transpose()?;
+        let healthcheck = config
+            .healthcheck
+            .map(|healthcheck| {
+                let test = resolver.command(
+                    |index, shell| Site::HealthcheckTest { index, shell },
+                    &healthcheck.test,
+                    &service_environment,
+                )?;
+                Ok::<_, Error>(HealthcheckSpec::from_config(healthcheck, test))
+            })
+            .transpose()?;
+
+        let depends_on = config
+            .depends_on
+            .into_iter()
+            .map(|dependency| DependencySpec {
+                service: dependency.name.into_inner(),
+                condition: dependency.condition.map(yaml_spanned::Spanned::into_inner),
+            })
+            .collect();
+
+        Ok(Self {
+            id,
+            spec: ServiceSpec {
+                name: Some(config.name.into_inner()),
+                kind: config.kind,
+                command,
+                working_dir: Some(working_directory.path.clone()),
+                environment,
+                depends_on,
+                healthcheck,
+                ports,
+                restart: config.restart_policy,
+                stop_grace_period: config.stop_grace_period.into_inner(),
+                stop_signal: config.stop_signal.into_inner(),
+                cleanup,
+                resource: config.resource.map(yaml_spanned::Spanned::into_inner),
+            },
+            origin: ServiceOrigin::Configured,
+            startup_mode: config.startup_mode,
+            enable_color: config.color.as_deref().copied().unwrap_or(true),
+            log_retention: config.log_retention,
+            log_display: config.log_display,
+            working_directory,
+        })
+    }
+
+    /// The resolved program and arguments this service runs, as a single argv vector.
+    #[must_use]
+    pub fn argv(&self) -> Vec<String> {
+        self.spec.command.clone()
+    }
+
+    /// The directory the service runs in as a display string.
+    #[must_use]
+    pub fn working_dir_display(&self) -> String {
+        self.working_directory.path.display().to_string()
+    }
+
+    pub fn display_name(&self) -> &str {
+        self.spec.name.as_deref().unwrap_or(&self.id)
+    }
+
+    /// The directory a spawn runs in, tied to the directory that passed validation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the anchored directory's current path cannot be read back.
+    pub(crate) fn spawn_working_directory(
+        &self,
+    ) -> Result<SpawnWorkingDirectory, WorkingDirectoryError> {
+        let WorkingDirectory {
+            path: configured,
+            anchor,
+        } = &self.working_directory;
+        anchor
+            .spawn_directory(configured)
+            .map_err(|source| WorkingDirectoryError {
+                path: configured.clone(),
+                source,
+            })
+    }
+
+    /// Replaces the definition of a dynamic service, which runs in `working_dir` from its next
+    /// start.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `working_dir` cannot be opened or is not a directory.
+    pub(crate) fn replace_spec(
+        &mut self,
+        mut spec: ServiceSpec,
+        working_dir: PathBuf,
+    ) -> Result<(), WorkingDirectoryError> {
+        let working_directory = WorkingDirectory::open(working_dir)?;
+        spec.working_dir = Some(working_directory.path.clone());
+        self.working_directory = working_directory;
+        self.spec = spec;
+        Ok(())
+    }
+}
+
+/// A working directory that resolved and exists.
+#[derive(Debug, Clone)]
+struct WorkingDirectory {
+    path: PathBuf,
+    /// Keeps each spawn tied to the directory that passed validation even if its path is
+    /// replaced, where the platform supports it.
+    anchor: platform::Anchor,
+}
+
+impl WorkingDirectory {
+    fn open(path: PathBuf) -> Result<Self, WorkingDirectoryError> {
+        let error = |source| WorkingDirectoryError {
+            path: path.clone(),
+            source,
+        };
+        let anchor = platform::Anchor::open(&path).map_err(error)?;
+        Ok(Self { path, anchor })
+    }
+}
+
+/// Fails unless `metadata` describes a directory.
+fn ensure_directory(metadata: &std::fs::Metadata) -> std::io::Result<()> {
+    if metadata.is_dir() {
+        Ok(())
+    } else {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::NotADirectory,
+            "path is not a directory",
+        ))
+    }
+}
+
+/// A service's resolved environment.
+struct ServiceEnvironment {
+    /// What the service's process receives, with the session's variables applied.
+    process: indexmap::IndexMap<String, String>,
+    /// What its other values resolve against: the supervisor environment beneath `process`.
+    references: HashMap<String, String>,
+}
+
+/// Labels every failure of one service's configured values with its site and span.
+struct Resolver<'a> {
+    service: &'a ServiceID,
+    config_dir: &'a Path,
+    pinned: &'a SessionEnvironment,
+}
+
+impl Resolver<'_> {
+    fn interpolation_error(
+        &self,
+        site: Site,
+        value: &yaml_spanned::Spanned<String>,
+        source: env::InterpolationError,
+    ) -> Error {
+        Error::Interpolation {
+            service: self.service.clone(),
+            site,
+            span: value.span.into(),
+            source,
+        }
+    }
+
+    fn resolve_path(
+        &self,
+        site: Site,
+        value: &yaml_spanned::Spanned<String>,
+        environment: &HashMap<String, String>,
+    ) -> Result<PathBuf, Error> {
+        env::resolve_path(self.config_dir, value.as_ref(), environment)
+            .map_err(|source| self.interpolation_error(site, value, source))
+    }
+
+    fn working_directory(
+        &self,
+        value: &yaml_spanned::Spanned<String>,
+        environment: &HashMap<String, String>,
+    ) -> Result<WorkingDirectory, Error> {
+        let path = self.resolve_path(Site::WorkingDir, value, environment)?;
+        WorkingDirectory::open(path).map_err(|source| Error::WorkingDirectory {
+            service: self.service.clone(),
+            span: value.span.into(),
+            source,
+        })
+    }
+
+    /// The config directory, where a service without its own `working_dir` runs.
+    ///
+    /// Failures point at the service's name because there is no `working_dir` value to blame.
+    fn config_directory(
+        &self,
+        name: &yaml_spanned::Spanned<String>,
+    ) -> Result<WorkingDirectory, Error> {
+        // A config path given as a bare file name has an empty parent, meaning the current
+        // directory.
+        let path = if self.config_dir.as_os_str().is_empty() {
+            PathBuf::from(".")
+        } else {
+            self.config_dir.to_path_buf()
+        };
+        WorkingDirectory::open(path).map_err(|source| Error::ConfigDirectory {
+            service: self.service.clone(),
+            span: name.span.into(),
+            source,
+        })
+    }
+
+    fn interpolate(
+        &self,
+        site: Site,
+        value: &yaml_spanned::Spanned<String>,
+        environment: &HashMap<String, String>,
+    ) -> Result<String, Error> {
+        env::interpolate(value.as_ref(), environment)
+            .map_err(|source| self.interpolation_error(site, value, source))
+    }
+
+    fn port(
+        &self,
+        index: usize,
+        value: &yaml_spanned::Spanned<String>,
+        environment: &HashMap<String, String>,
+    ) -> Result<u16, Error> {
+        let port = self.interpolate(Site::Port { index }, value, environment)?;
+        port.parse::<u16>().map_err(|source| Error::InvalidPort {
+            service: self.service.clone(),
+            index,
+            span: value.span.into(),
+            port,
+            source,
+        })
+    }
+
+    /// Interpolates every argument of a split command, telling each argument's site whether the
+    /// program is a shell, whose script expands the text again.
+    fn command(
+        &self,
+        site: impl Fn(usize, bool) -> Site,
+        (program, args): &(
+            yaml_spanned::Spanned<String>,
+            Vec<yaml_spanned::Spanned<String>>,
+        ),
+        environment: &HashMap<String, String>,
+    ) -> Result<Vec<String>, Error> {
+        let shell = is_shell_program(program.as_ref());
+        std::iter::once(program)
+            .chain(args)
+            .enumerate()
+            .map(|(index, part)| self.interpolate(site(index, shell), part, environment))
+            .collect()
+    }
+
+    /// The service's environment: the session-wide env files, then its own, then its inline
+    /// entries, each layered over everything resolved before it, with the session's variables
+    /// over all of them.
+    ///
+    /// `supervisor_environment` already holds the session's variables, and is all that the
+    /// service's env file paths see.
+    fn environment(
+        &self,
+        config: &config::Service,
+        supervisor_environment: &HashMap<String, String>,
+        session_files: &env::EnvMap,
+        skipped: &mut Vec<SkippedEnvFile>,
+    ) -> Result<ServiceEnvironment, Error> {
+        let mut process: indexmap::IndexMap<String, String> = session_files
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        let mut beneath = supervisor_environment.clone();
+        beneath.extend(process.clone());
+        process.extend(self.load_env_files(
+            &config.env_file,
+            supervisor_environment,
+            &beneath,
+            skipped,
+        )?);
+        let mut references = supervisor_environment.clone();
+        references.extend(process.clone());
+        for (key, value) in &config.environment {
+            if self.pinned.pins(key.as_ref()) {
+                continue;
+            }
+            let site = Site::Environment {
+                key: key.as_ref().clone(),
+            };
+            let expanded = self.interpolate(site, value, &references)?;
+            process.insert(key.as_ref().clone(), expanded.clone());
+            references.insert(key.as_ref().clone(), expanded);
+        }
+        self.pinned.apply_to(&mut process);
+        Ok(ServiceEnvironment {
+            process,
+            references,
+        })
+    }
+
+    /// Load the service's own env files in order, each expanded over `base` and the files
+    /// before it, with their paths resolved against `paths`.
+    ///
+    /// An `optional` entry that is skipped is recorded in `skipped`.
+    fn load_env_files(
+        &self,
+        entries: &[config::EnvFile],
+        paths: &HashMap<String, String>,
+        base: &HashMap<String, String>,
+        skipped: &mut Vec<SkippedEnvFile>,
+    ) -> Result<env::EnvMap, Error> {
+        let skip = |index: usize, entry: &config::EnvFile, reason: SkipReason| {
+            tracing::info!(
+                service_id = %self.service,
+                index,
+                %reason,
+                "skipping optional env file"
+            );
+            skipped.push(SkippedEnvFile {
+                service: Some(self.service.clone()),
+                index,
+                span: entry.path.span.into(),
+                reason,
+            });
+        };
+        load_env_files(self.config_dir, entries, paths, base, self.pinned, skip).map_err(
+            |EnvFileFailure {
+                 index,
+                 entry,
+                 cause,
+             }| match cause {
+                EnvFileCause::Path(source) => {
+                    self.interpolation_error(Site::EnvFilePath { index }, &entry.path, source)
+                }
+                EnvFileCause::Load(source) => Error::EnvFile {
+                    service: self.service.clone(),
+                    index,
+                    span: entry.path.span.into(),
+                    source,
+                },
+                EnvFileCause::Value { path, key, source } => {
+                    let site = Site::EnvFileValue {
+                        index,
+                        path: path.into_boxed_path(),
+                        key,
+                    };
+                    self.interpolation_error(site, &entry.path, source)
+                }
+            },
+        )
+    }
+}
+
+/// The session-wide `env_file`, loaded the way every service loads its own and layered beneath
+/// each service's.
+///
+/// Paths and values see `supervisor_environment` with the session's `pinned` variables on top,
+/// and each file also sees the files before it and its own earlier lines.
+/// A line `pinned` names is dropped, so the pinned value is what later lines see.
+/// Every `optional` entry that was not loaded is appended to `skipped`.
+///
+/// # Errors
+///
+/// Returns [`Error::SessionInterpolation`] when a path or value references a variable that
+/// cannot be substituted, and [`Error::SessionEnvFile`] when a file cannot be loaded.
+pub(crate) fn load_session_env_files(
+    config_dir: &Path,
+    entries: &[config::EnvFile],
+    supervisor_environment: &HashMap<String, String>,
+    pinned: &SessionEnvironment,
+    skipped: &mut Vec<SkippedEnvFile>,
+) -> Result<env::EnvMap, Error> {
+    let environment = pinned.layered_over(supervisor_environment);
+    let skip = |index: usize, entry: &config::EnvFile, reason: SkipReason| {
+        tracing::info!(index, %reason, "skipping optional top-level env file");
+        skipped.push(SkippedEnvFile {
+            service: None,
+            index,
+            span: entry.path.span.into(),
+            reason,
+        });
+    };
+    load_env_files(
+        config_dir,
+        entries,
+        &environment,
+        &environment,
+        pinned,
+        skip,
+    )
+    .map_err(
+        |EnvFileFailure {
+             index,
+             entry,
+             cause,
+         }| {
+            let span = entry.path.span.into();
+            match cause {
+                EnvFileCause::Path(source) => Error::SessionInterpolation {
+                    site: SessionSite::EnvFilePath { index },
+                    span,
+                    source,
+                },
+                EnvFileCause::Load(source) => Error::SessionEnvFile {
+                    index,
+                    span,
+                    source,
+                },
+                EnvFileCause::Value { path, key, source } => Error::SessionInterpolation {
+                    site: SessionSite::EnvFileValue {
+                        index,
+                        path: path.into_boxed_path(),
+                        key,
+                    },
+                    span,
+                    source,
+                },
+            }
+        },
+    )
+}
+
+/// Why the `env_file` entry at `index` could not be loaded, before the caller says whose list
+/// it belongs to.
+struct EnvFileFailure<'a> {
+    index: usize,
+    entry: &'a config::EnvFile,
+    cause: EnvFileCause,
+}
+
+/// What went wrong with one `env_file` entry.
+enum EnvFileCause {
+    /// The path references a variable that cannot be substituted.
+    Path(env::InterpolationError),
+    /// The file could not be read or parsed.
+    Load(env::Error),
+    /// The value of `key` in the file at `path` references a variable that cannot be substituted.
+    Value {
+        path: PathBuf,
+        key: String,
+        source: env::InterpolationError,
+    },
+}
+
+/// Load one `env_file` list in order, the way every list loads: the session-wide one and each
+/// service's own.
+///
+/// Each path resolves against `paths`.
+/// Each file's values expand over `base`, the files before it, and its own earlier lines.
+/// A line `pinned` names is dropped, so the pinned value `base` holds is what later lines see.
+/// An `optional` entry whose path references an unset variable, or that does not point at a
+/// file, goes to `skip` instead of being loaded; a present optional file participates fully,
+/// including parse errors.
+fn load_env_files<'a>(
+    config_dir: &Path,
+    entries: &'a [config::EnvFile],
+    paths: &HashMap<String, String>,
+    base: &HashMap<String, String>,
+    pinned: &SessionEnvironment,
+    mut skip: impl FnMut(usize, &config::EnvFile, SkipReason),
+) -> Result<env::EnvMap, EnvFileFailure<'a>> {
+    let mut loaded = env::EnvMap::new();
+    let mut current = base.clone();
+    for (index, entry) in entries.iter().enumerate() {
+        let failure = |cause| EnvFileFailure {
+            index,
+            entry,
+            cause,
+        };
+        let path = match env::resolve_path(config_dir, entry.path.as_ref(), paths) {
+            Ok(path) => path,
+            Err(env::InterpolationError::Unset { variable }) if entry.optional => {
+                skip(index, entry, SkipReason::UnsetVariable { variable });
+                continue;
+            }
+            Err(source) => return Err(failure(EnvFileCause::Path(source))),
+        };
+        if entry.optional && !path.is_file() {
+            skip(index, entry, SkipReason::NotAFile { path });
+            continue;
+        }
+        let parsed = env::load_env_files_sync(std::slice::from_ref(&path))
+            .map_err(|source| failure(EnvFileCause::Load(source)))?;
+        let expanded = env::expand_env_values(&parsed, &current, &|key| pinned.pins(key)).map_err(
+            |env::ValueError { key, source }| {
+                failure(EnvFileCause::Value {
+                    path: path.clone(),
+                    key,
+                    source,
+                })
+            },
+        )?;
+        current.extend(expanded.clone());
+        loaded.extend(expanded);
+    }
+    Ok(loaded)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1461,765 +2222,4 @@ mod tests {
         );
         Ok(())
     }
-}
-
-/// How a service should be restarted after it exits.
-#[derive(
-    Debug,
-    Default,
-    Clone,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Hash,
-    serde::Serialize,
-    serde::Deserialize,
-    schemars::JsonSchema,
-)]
-pub enum RestartPolicy {
-    /// Always restart the service when it exits.
-    Always,
-    /// Restart the service unless it was explicitly stopped.
-    UnlessStopped,
-    /// Never restart the service automatically.
-    #[default]
-    Never,
-    /// Restart only after a non-zero exit.
-    OnFailure {
-        /// Maximum number of automatic restarts after a non-zero exit.
-        ///
-        /// `None` means unlimited (matching Docker Compose `on-failure` without a count).
-        max_attempts: Option<usize>,
-    },
-}
-
-impl std::fmt::Display for RestartPolicy {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Always => write!(f, "Always"),
-            Self::UnlessStopped => write!(f, "UnlessStopped"),
-            Self::Never => write!(f, "Never"),
-            Self::OnFailure { max_attempts } => f
-                .debug_struct("OnFailure")
-                .field("max_attempts", max_attempts)
-                .finish(),
-        }
-    }
-}
-
-/// Determines how a service enters a new session.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum StartupMode {
-    /// Start automatically once dependencies are ready.
-    #[default]
-    Enabled,
-    /// Wait for an explicit enable request.
-    Disabled,
-    /// Enabled, but run only on request: a job that runs on demand.
-    Manual,
-}
-
-#[derive(Debug, Clone)]
-pub struct Service {
-    pub id: ServiceID,
-    pub spec: ServiceSpec,
-    pub origin: ServiceOrigin,
-    pub startup_mode: StartupMode,
-    pub enable_color: bool,
-    pub log_retention: LogRetention,
-    pub log_display: LogDisplay,
-    /// The directory the service runs in, which `spec.working_dir` names as well.
-    working_directory: WorkingDirectory,
-}
-
-/// A spawn path that retains its validated directory identity where the platform supports it.
-///
-/// Holding a value keeps the anchored directory descriptor open, so a descriptor-backed path
-/// such as `/proc/self/fd/N` stays spawnable even after the owning [`Service`] drops or
-/// replaces its anchor (for example when config reconciliation replaces a live definition).
-#[derive(Debug, Clone)]
-pub(crate) struct SpawnWorkingDirectory {
-    path: PathBuf,
-    /// Where the directory really is, which stays reachable after a PTY child closes its
-    /// inherited descriptors.
-    real_path: PathBuf,
-    #[expect(
-        dead_code,
-        reason = "held for RAII: the open directory keeps the descriptor-backed spawn path valid"
-    )]
-    anchor: platform::Anchor,
-}
-
-impl SpawnWorkingDirectory {
-    pub(crate) fn as_path(&self) -> &Path {
-        &self.path
-    }
-
-    /// Resolves a program that names a path inside this directory, such as `./bin/api.sh` or
-    /// `bin/api.sh`, to a path a PTY child can still execute.
-    ///
-    /// Bare names such as `cargo` stay as they are for the `PATH` search, and absolute paths need
-    /// no resolution, matching how a shell runs a command.
-    ///
-    /// A PTY spawn closes every inherited descriptor before it executes the program.
-    /// A program path below a descriptor-backed directory such as `/proc/self/fd/N` is gone by
-    /// then, so the result starts from the directory's real path instead.
-    pub(crate) fn resolve_program(&self, program: &str) -> PathBuf {
-        let program = Path::new(program);
-        // A bare name has an empty parent, and `join` keeps an absolute path as it is.
-        let has_directory_part = program
-            .parent()
-            .is_some_and(|parent| !parent.as_os_str().is_empty());
-        if has_directory_part {
-            self.real_path
-                .join(program.strip_prefix(".").unwrap_or(program))
-        } else {
-            program.to_path_buf()
-        }
-    }
-}
-
-impl Service {
-    /// Builds a dynamic service that runs in `working_dir`, which the scheduler resolved and
-    /// checked against its policy.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when `working_dir` cannot be opened or is not a directory.
-    pub(crate) fn dynamic(
-        id: ServiceID,
-        mut spec: ServiceSpec,
-        working_dir: PathBuf,
-        origin: ServiceOrigin,
-        log_retention: LogRetention,
-        log_display: LogDisplay,
-    ) -> Result<Self, WorkingDirectoryError> {
-        let working_directory = WorkingDirectory::open(working_dir)?;
-        spec.working_dir = Some(working_directory.path.clone());
-        Ok(Self {
-            id,
-            spec,
-            origin,
-            startup_mode: StartupMode::Enabled,
-            enable_color: true,
-            log_retention,
-            log_display,
-            working_directory,
-        })
-    }
-
-    /// Materialize a configured service against the environment micromux itself runs in.
-    ///
-    /// Config loads go through [`Service::from_config`] so that one environment snapshot serves
-    /// every service; this convenience reads the process environment for a single service and
-    /// discards the skipped-file notes.
-    ///
-    /// # Errors
-    ///
-    /// Same as [`Service::from_config`].
-    #[cfg(test)]
-    pub fn new(
-        id: impl Into<ServiceID>,
-        config_dir: &Path,
-        config: config::Service,
-    ) -> Result<Self, Error> {
-        Self::from_config(
-            id,
-            config_dir,
-            config,
-            &std::env::vars().collect(),
-            &SessionEnvironment::default(),
-            &env::EnvMap::new(),
-            &mut Vec::new(),
-        )
-    }
-
-    /// Materialize a configured service, resolving variable references against
-    /// `supervisor_environment`, the environment micromux itself runs in.
-    ///
-    /// Values resolve in layers so that no field can depend on something not yet known:
-    ///
-    /// - `working_dir` and every `env_file` path see only `supervisor_environment`, because the
-    ///   files have to be located before anything can be loaded from them.
-    /// - `session_files`, the session-wide `env_file` that [`load_session_env_files`] loaded,
-    ///   lie beneath everything the service defines itself.
-    /// - Each of the service's env files sees `supervisor_environment`, `session_files`, the
-    ///   files before it, and its own earlier lines.
-    /// - `environment` entries additionally see every loaded env file and their earlier siblings.
-    /// - `ports`, `command`, and `healthcheck.test` see the complete environment the service
-    ///   process receives.
-    ///
-    /// The `pinned` session variables count as part of `supervisor_environment`, and every
-    /// `env_file` line or `environment` entry of the same name is ignored, so the pinned value is
-    /// what each layer and the process see.
-    ///
-    /// Every `optional` env file that was not loaded is appended to `skipped_env_files`, on
-    /// success and on failure alike, because a skipped file often explains a later unset
-    /// variable.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::Interpolation`] when a configured value references a variable that
-    /// cannot be substituted, [`Error::EnvFile`] when an environment file cannot be loaded,
-    /// [`Error::InvalidPort`] when a port does not resolve to a number, and
-    /// [`Error::WorkingDirectory`] when the working directory is not usable, and
-    /// [`Error::ConfigDirectory`] when a service without one cannot use the config directory.
-    pub(crate) fn from_config(
-        id: impl Into<ServiceID>,
-        config_dir: &Path,
-        config: config::Service,
-        supervisor_environment: &HashMap<String, String>,
-        pinned: &SessionEnvironment,
-        session_files: &env::EnvMap,
-        skipped_env_files: &mut Vec<SkippedEnvFile>,
-    ) -> Result<Self, Error> {
-        let id: ServiceID = id.into();
-        let resolver = Resolver {
-            service: &id,
-            config_dir,
-            pinned,
-        };
-        // Session variables are part of the base every value sees, and no definition can
-        // replace them.
-        let supervisor_environment = &pinned.layered_over(supervisor_environment);
-
-        // Paths: supervisor environment only.
-        // A service without its own working_dir runs in the config directory, which every other
-        // relative path in the config resolves against too.
-        let working_directory = match config.working_dir.as_ref() {
-            Some(dir) => resolver.working_directory(dir, supervisor_environment)?,
-            None => resolver.config_directory(&config.name)?,
-        };
-
-        let ServiceEnvironment {
-            process: environment,
-            references: service_environment,
-        } = resolver.environment(
-            &config,
-            supervisor_environment,
-            session_files,
-            skipped_env_files,
-        )?;
-
-        // Everything else: the environment the process receives
-        let ports = config
-            .ports
-            .iter()
-            .enumerate()
-            .map(|(index, port)| resolver.port(index, port, &service_environment))
-            .collect::<Result<Vec<_>, _>>()?;
-        let command = resolver.command(
-            |index, shell| Site::Command { index, shell },
-            &config.command,
-            &service_environment,
-        )?;
-        let cleanup = config
-            .cleanup
-            .map(|cleanup| {
-                Ok::<_, Error>(crate::spec::CleanupSpec {
-                    command: resolver.command(
-                        |index, shell| Site::CleanupCommand { index, shell },
-                        &cleanup.command,
-                        &service_environment,
-                    )?,
-                    timeout: cleanup.timeout,
-                    files: None,
-                })
-            })
-            .transpose()?;
-        let healthcheck = config
-            .healthcheck
-            .map(|healthcheck| {
-                let test = resolver.command(
-                    |index, shell| Site::HealthcheckTest { index, shell },
-                    &healthcheck.test,
-                    &service_environment,
-                )?;
-                Ok::<_, Error>(HealthcheckSpec::from_config(healthcheck, test))
-            })
-            .transpose()?;
-
-        let depends_on = config
-            .depends_on
-            .into_iter()
-            .map(|dependency| DependencySpec {
-                service: dependency.name.into_inner(),
-                condition: dependency.condition.map(yaml_spanned::Spanned::into_inner),
-            })
-            .collect();
-
-        Ok(Self {
-            id,
-            spec: ServiceSpec {
-                name: Some(config.name.into_inner()),
-                kind: config.kind,
-                command,
-                working_dir: Some(working_directory.path.clone()),
-                environment,
-                depends_on,
-                healthcheck,
-                ports,
-                restart: config.restart_policy,
-                stop_grace_period: config.stop_grace_period.into_inner(),
-                stop_signal: config.stop_signal.into_inner(),
-                cleanup,
-                resource: config.resource.map(yaml_spanned::Spanned::into_inner),
-            },
-            origin: ServiceOrigin::Configured,
-            startup_mode: config.startup_mode,
-            enable_color: config.color.as_deref().copied().unwrap_or(true),
-            log_retention: config.log_retention,
-            log_display: config.log_display,
-            working_directory,
-        })
-    }
-
-    /// The resolved program and arguments this service runs, as a single argv vector.
-    #[must_use]
-    pub fn argv(&self) -> Vec<String> {
-        self.spec.command.clone()
-    }
-
-    /// The directory the service runs in as a display string.
-    #[must_use]
-    pub fn working_dir_display(&self) -> String {
-        self.working_directory.path.display().to_string()
-    }
-
-    pub fn display_name(&self) -> &str {
-        self.spec.name.as_deref().unwrap_or(&self.id)
-    }
-
-    /// The directory a spawn runs in, tied to the directory that passed validation.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the anchored directory's current path cannot be read back.
-    pub(crate) fn spawn_working_directory(
-        &self,
-    ) -> Result<SpawnWorkingDirectory, WorkingDirectoryError> {
-        let WorkingDirectory {
-            path: configured,
-            anchor,
-        } = &self.working_directory;
-        anchor
-            .spawn_directory(configured)
-            .map_err(|source| WorkingDirectoryError {
-                path: configured.clone(),
-                source,
-            })
-    }
-
-    /// Replaces the definition of a dynamic service, which runs in `working_dir` from its next
-    /// start.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when `working_dir` cannot be opened or is not a directory.
-    pub(crate) fn replace_spec(
-        &mut self,
-        mut spec: ServiceSpec,
-        working_dir: PathBuf,
-    ) -> Result<(), WorkingDirectoryError> {
-        let working_directory = WorkingDirectory::open(working_dir)?;
-        spec.working_dir = Some(working_directory.path.clone());
-        self.working_directory = working_directory;
-        self.spec = spec;
-        Ok(())
-    }
-}
-
-/// A working directory that resolved and exists.
-#[derive(Debug, Clone)]
-struct WorkingDirectory {
-    path: PathBuf,
-    /// Keeps each spawn tied to the directory that passed validation even if its path is
-    /// replaced, where the platform supports it.
-    anchor: platform::Anchor,
-}
-
-impl WorkingDirectory {
-    fn open(path: PathBuf) -> Result<Self, WorkingDirectoryError> {
-        let error = |source| WorkingDirectoryError {
-            path: path.clone(),
-            source,
-        };
-        let anchor = platform::Anchor::open(&path).map_err(error)?;
-        Ok(Self { path, anchor })
-    }
-}
-
-/// Fails unless `metadata` describes a directory.
-fn ensure_directory(metadata: &std::fs::Metadata) -> std::io::Result<()> {
-    if metadata.is_dir() {
-        Ok(())
-    } else {
-        Err(std::io::Error::new(
-            std::io::ErrorKind::NotADirectory,
-            "path is not a directory",
-        ))
-    }
-}
-
-/// A service's resolved environment.
-struct ServiceEnvironment {
-    /// What the service's process receives, with the session's variables applied.
-    process: indexmap::IndexMap<String, String>,
-    /// What its other values resolve against: the supervisor environment beneath `process`.
-    references: HashMap<String, String>,
-}
-
-/// Labels every failure of one service's configured values with its site and span.
-struct Resolver<'a> {
-    service: &'a ServiceID,
-    config_dir: &'a Path,
-    pinned: &'a SessionEnvironment,
-}
-
-impl Resolver<'_> {
-    fn interpolation_error(
-        &self,
-        site: Site,
-        value: &yaml_spanned::Spanned<String>,
-        source: env::InterpolationError,
-    ) -> Error {
-        Error::Interpolation {
-            service: self.service.clone(),
-            site,
-            span: value.span.into(),
-            source,
-        }
-    }
-
-    fn resolve_path(
-        &self,
-        site: Site,
-        value: &yaml_spanned::Spanned<String>,
-        environment: &HashMap<String, String>,
-    ) -> Result<PathBuf, Error> {
-        env::resolve_path(self.config_dir, value.as_ref(), environment)
-            .map_err(|source| self.interpolation_error(site, value, source))
-    }
-
-    fn working_directory(
-        &self,
-        value: &yaml_spanned::Spanned<String>,
-        environment: &HashMap<String, String>,
-    ) -> Result<WorkingDirectory, Error> {
-        let path = self.resolve_path(Site::WorkingDir, value, environment)?;
-        WorkingDirectory::open(path).map_err(|source| Error::WorkingDirectory {
-            service: self.service.clone(),
-            span: value.span.into(),
-            source,
-        })
-    }
-
-    /// The config directory, where a service without its own `working_dir` runs.
-    ///
-    /// Failures point at the service's name because there is no `working_dir` value to blame.
-    fn config_directory(
-        &self,
-        name: &yaml_spanned::Spanned<String>,
-    ) -> Result<WorkingDirectory, Error> {
-        // A config path given as a bare file name has an empty parent, meaning the current
-        // directory.
-        let path = if self.config_dir.as_os_str().is_empty() {
-            PathBuf::from(".")
-        } else {
-            self.config_dir.to_path_buf()
-        };
-        WorkingDirectory::open(path).map_err(|source| Error::ConfigDirectory {
-            service: self.service.clone(),
-            span: name.span.into(),
-            source,
-        })
-    }
-
-    fn interpolate(
-        &self,
-        site: Site,
-        value: &yaml_spanned::Spanned<String>,
-        environment: &HashMap<String, String>,
-    ) -> Result<String, Error> {
-        env::interpolate(value.as_ref(), environment)
-            .map_err(|source| self.interpolation_error(site, value, source))
-    }
-
-    fn port(
-        &self,
-        index: usize,
-        value: &yaml_spanned::Spanned<String>,
-        environment: &HashMap<String, String>,
-    ) -> Result<u16, Error> {
-        let port = self.interpolate(Site::Port { index }, value, environment)?;
-        port.parse::<u16>().map_err(|source| Error::InvalidPort {
-            service: self.service.clone(),
-            index,
-            span: value.span.into(),
-            port,
-            source,
-        })
-    }
-
-    /// Interpolates every argument of a split command, telling each argument's site whether the
-    /// program is a shell, whose script expands the text again.
-    fn command(
-        &self,
-        site: impl Fn(usize, bool) -> Site,
-        (program, args): &(
-            yaml_spanned::Spanned<String>,
-            Vec<yaml_spanned::Spanned<String>>,
-        ),
-        environment: &HashMap<String, String>,
-    ) -> Result<Vec<String>, Error> {
-        let shell = is_shell_program(program.as_ref());
-        std::iter::once(program)
-            .chain(args)
-            .enumerate()
-            .map(|(index, part)| self.interpolate(site(index, shell), part, environment))
-            .collect()
-    }
-
-    /// The service's environment: the session-wide env files, then its own, then its inline
-    /// entries, each layered over everything resolved before it, with the session's variables
-    /// over all of them.
-    ///
-    /// `supervisor_environment` already holds the session's variables, and is all that the
-    /// service's env file paths see.
-    fn environment(
-        &self,
-        config: &config::Service,
-        supervisor_environment: &HashMap<String, String>,
-        session_files: &env::EnvMap,
-        skipped: &mut Vec<SkippedEnvFile>,
-    ) -> Result<ServiceEnvironment, Error> {
-        let mut process: indexmap::IndexMap<String, String> = session_files
-            .iter()
-            .map(|(key, value)| (key.clone(), value.clone()))
-            .collect();
-        let mut beneath = supervisor_environment.clone();
-        beneath.extend(process.clone());
-        process.extend(self.load_env_files(
-            &config.env_file,
-            supervisor_environment,
-            &beneath,
-            skipped,
-        )?);
-        let mut references = supervisor_environment.clone();
-        references.extend(process.clone());
-        for (key, value) in &config.environment {
-            if self.pinned.pins(key.as_ref()) {
-                continue;
-            }
-            let site = Site::Environment {
-                key: key.as_ref().clone(),
-            };
-            let expanded = self.interpolate(site, value, &references)?;
-            process.insert(key.as_ref().clone(), expanded.clone());
-            references.insert(key.as_ref().clone(), expanded);
-        }
-        self.pinned.apply_to(&mut process);
-        Ok(ServiceEnvironment {
-            process,
-            references,
-        })
-    }
-
-    /// Load the service's own env files in order, each expanded over `base` and the files
-    /// before it, with their paths resolved against `paths`.
-    ///
-    /// An `optional` entry that is skipped is recorded in `skipped`.
-    fn load_env_files(
-        &self,
-        entries: &[config::EnvFile],
-        paths: &HashMap<String, String>,
-        base: &HashMap<String, String>,
-        skipped: &mut Vec<SkippedEnvFile>,
-    ) -> Result<env::EnvMap, Error> {
-        let skip = |index: usize, entry: &config::EnvFile, reason: SkipReason| {
-            tracing::info!(
-                service_id = %self.service,
-                index,
-                %reason,
-                "skipping optional env file"
-            );
-            skipped.push(SkippedEnvFile {
-                service: Some(self.service.clone()),
-                index,
-                span: entry.path.span.into(),
-                reason,
-            });
-        };
-        load_env_files(self.config_dir, entries, paths, base, self.pinned, skip).map_err(
-            |EnvFileFailure {
-                 index,
-                 entry,
-                 cause,
-             }| match cause {
-                EnvFileCause::Path(source) => {
-                    self.interpolation_error(Site::EnvFilePath { index }, &entry.path, source)
-                }
-                EnvFileCause::Load(source) => Error::EnvFile {
-                    service: self.service.clone(),
-                    index,
-                    span: entry.path.span.into(),
-                    source,
-                },
-                EnvFileCause::Value { path, key, source } => {
-                    let site = Site::EnvFileValue {
-                        index,
-                        path: path.into_boxed_path(),
-                        key,
-                    };
-                    self.interpolation_error(site, &entry.path, source)
-                }
-            },
-        )
-    }
-}
-
-/// The session-wide `env_file`, loaded the way every service loads its own and layered beneath
-/// each service's.
-///
-/// Paths and values see `supervisor_environment` with the session's `pinned` variables on top,
-/// and each file also sees the files before it and its own earlier lines.
-/// A line `pinned` names is dropped, so the pinned value is what later lines see.
-/// Every `optional` entry that was not loaded is appended to `skipped`.
-///
-/// # Errors
-///
-/// Returns [`Error::SessionInterpolation`] when a path or value references a variable that
-/// cannot be substituted, and [`Error::SessionEnvFile`] when a file cannot be loaded.
-pub(crate) fn load_session_env_files(
-    config_dir: &Path,
-    entries: &[config::EnvFile],
-    supervisor_environment: &HashMap<String, String>,
-    pinned: &SessionEnvironment,
-    skipped: &mut Vec<SkippedEnvFile>,
-) -> Result<env::EnvMap, Error> {
-    let environment = pinned.layered_over(supervisor_environment);
-    let skip = |index: usize, entry: &config::EnvFile, reason: SkipReason| {
-        tracing::info!(index, %reason, "skipping optional top-level env file");
-        skipped.push(SkippedEnvFile {
-            service: None,
-            index,
-            span: entry.path.span.into(),
-            reason,
-        });
-    };
-    load_env_files(
-        config_dir,
-        entries,
-        &environment,
-        &environment,
-        pinned,
-        skip,
-    )
-    .map_err(
-        |EnvFileFailure {
-             index,
-             entry,
-             cause,
-         }| {
-            let span = entry.path.span.into();
-            match cause {
-                EnvFileCause::Path(source) => Error::SessionInterpolation {
-                    site: SessionSite::EnvFilePath { index },
-                    span,
-                    source,
-                },
-                EnvFileCause::Load(source) => Error::SessionEnvFile {
-                    index,
-                    span,
-                    source,
-                },
-                EnvFileCause::Value { path, key, source } => Error::SessionInterpolation {
-                    site: SessionSite::EnvFileValue {
-                        index,
-                        path: path.into_boxed_path(),
-                        key,
-                    },
-                    span,
-                    source,
-                },
-            }
-        },
-    )
-}
-
-/// Why the `env_file` entry at `index` could not be loaded, before the caller says whose list
-/// it belongs to.
-struct EnvFileFailure<'a> {
-    index: usize,
-    entry: &'a config::EnvFile,
-    cause: EnvFileCause,
-}
-
-/// What went wrong with one `env_file` entry.
-enum EnvFileCause {
-    /// The path references a variable that cannot be substituted.
-    Path(env::InterpolationError),
-    /// The file could not be read or parsed.
-    Load(env::Error),
-    /// The value of `key` in the file at `path` references a variable that cannot be substituted.
-    Value {
-        path: PathBuf,
-        key: String,
-        source: env::InterpolationError,
-    },
-}
-
-/// Load one `env_file` list in order, the way every list loads: the session-wide one and each
-/// service's own.
-///
-/// Each path resolves against `paths`.
-/// Each file's values expand over `base`, the files before it, and its own earlier lines.
-/// A line `pinned` names is dropped, so the pinned value `base` holds is what later lines see.
-/// An `optional` entry whose path references an unset variable, or that does not point at a
-/// file, goes to `skip` instead of being loaded; a present optional file participates fully,
-/// including parse errors.
-fn load_env_files<'a>(
-    config_dir: &Path,
-    entries: &'a [config::EnvFile],
-    paths: &HashMap<String, String>,
-    base: &HashMap<String, String>,
-    pinned: &SessionEnvironment,
-    mut skip: impl FnMut(usize, &config::EnvFile, SkipReason),
-) -> Result<env::EnvMap, EnvFileFailure<'a>> {
-    let mut loaded = env::EnvMap::new();
-    let mut current = base.clone();
-    for (index, entry) in entries.iter().enumerate() {
-        let failure = |cause| EnvFileFailure {
-            index,
-            entry,
-            cause,
-        };
-        let path = match env::resolve_path(config_dir, entry.path.as_ref(), paths) {
-            Ok(path) => path,
-            Err(env::InterpolationError::Unset { variable }) if entry.optional => {
-                skip(index, entry, SkipReason::UnsetVariable { variable });
-                continue;
-            }
-            Err(source) => return Err(failure(EnvFileCause::Path(source))),
-        };
-        if entry.optional && !path.is_file() {
-            skip(index, entry, SkipReason::NotAFile { path });
-            continue;
-        }
-        let parsed = env::load_env_files_sync(std::slice::from_ref(&path))
-            .map_err(|source| failure(EnvFileCause::Load(source)))?;
-        let expanded = env::expand_env_values(&parsed, &current, &|key| pinned.pins(key)).map_err(
-            |env::ValueError { key, source }| {
-                failure(EnvFileCause::Value {
-                    path: path.clone(),
-                    key,
-                    source,
-                })
-            },
-        )?;
-        current.extend(expanded.clone());
-        loaded.extend(expanded);
-    }
-    Ok(loaded)
 }

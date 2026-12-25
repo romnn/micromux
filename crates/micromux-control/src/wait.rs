@@ -207,6 +207,134 @@ impl ChangeWaker {
     }
 }
 
+/// How a wait for a reservation ended.
+#[derive(Debug)]
+pub enum ReservationWait {
+    /// The session holds the resource.
+    Granted(Box<ReservationReply>),
+    /// The request can no longer be granted: it is gone, released, or replaced by a newer one,
+    /// the session hands the resource over, or the session stopped or was replaced by another
+    /// instance; carries why.
+    Ended(String),
+    /// The deadline passed while the request waits; carries the last answer, if any, with the
+    /// request's position and the holder.
+    TimedOut(Option<Box<ReservationReply>>),
+}
+
+/// Waits until the session at `endpoint` holds `resource` or `deadline` passes, looking at its
+/// request every two seconds.
+///
+/// It only looks: the session keeps its queued request from lapsing by itself, and a grant is
+/// confirmed without extending it.
+/// It connects with [`connect_identified`] from `cwd`, and pins the session instance that answers
+/// and the request it first reports.
+/// Only a confirmed loss ends the wait: the request is gone, released, or replaced, the session
+/// hands the resource over, or the session's endpoint is gone or answers as another instance.
+/// A failed store, a timeout, or a broken connection is retried on a fresh connection until the
+/// deadline.
+///
+/// # Errors
+///
+/// Returns an error when the first connection fails, or [`ControlError::Refused`] when the
+/// session refuses the request.
+pub async fn wait_for_reservation(
+    endpoint: &ControlEndpoint,
+    cwd: &Path,
+    resource: &str,
+    deadline: tokio::time::Instant,
+) -> Result<ReservationWait, ControlError> {
+    let mut last = None;
+    let waited = tokio::time::timeout_at(
+        deadline,
+        look_until_granted(endpoint, cwd, resource, &mut last),
+    )
+    .await;
+    waited.unwrap_or(Ok(ReservationWait::TimedOut(last)))
+}
+
+/// The loop of [`wait_for_reservation`], which keeps its latest answer in `last`.
+async fn look_until_granted(
+    endpoint: &ControlEndpoint,
+    cwd: &Path,
+    resource: &str,
+    last: &mut Option<Box<ReservationReply>>,
+) -> Result<ReservationWait, ControlError> {
+    let IdentifiedConnection { client, session } = connect_identified(endpoint, cwd).await?;
+    let mut connection = Some(client);
+    let mut claim = None;
+    loop {
+        let Some(client) = connection.as_mut() else {
+            tokio::time::sleep(RESERVATION_POLL).await;
+            match connect_identified(endpoint, cwd).await {
+                Ok(reconnected) if reconnected.session.is_same_instance(&session) => {
+                    connection = Some(reconnected.client);
+                }
+                // A session of another protocol line answers only as a replacement.
+                Ok(_) | Err(ControlError::ProtocolMismatch { .. }) => {
+                    return Ok(ReservationWait::Ended(
+                        "the session was replaced by another instance".to_string(),
+                    ));
+                }
+                Err(_) => {
+                    if matches!(
+                        probe_endpoint(endpoint).await.result,
+                        EndpointProbeResult::Absent(_)
+                    ) {
+                        return Ok(ReservationWait::Ended("the session stopped".to_string()));
+                    }
+                }
+            }
+            continue;
+        };
+        let request = Request::ReservationStatus {
+            resource: resource.to_string(),
+        };
+        // A connection whose exchange failed or timed out may still deliver that late response,
+        // so it is never asked again.
+        let Ok(response) = client.request(request).await else {
+            connection = None;
+            continue;
+        };
+        match response {
+            Response::Reservation(reply) => {
+                if claim.is_some() && reply.claim.is_some() && reply.claim != claim {
+                    return Ok(ReservationWait::Ended(format!(
+                        "the session's request for resource `{resource}` was replaced by a newer \
+                         one"
+                    )));
+                }
+                claim = claim.or_else(|| reply.claim.clone());
+                match reply.state {
+                    ReservationState::Granted => return Ok(ReservationWait::Granted(reply)),
+                    ReservationState::Waiting { .. } => {
+                        *last = Some(reply);
+                        tokio::time::sleep(RESERVATION_POLL).await;
+                    }
+                    ReservationState::Releasing => {
+                        return Ok(ReservationWait::Ended(format!(
+                            "the session hands resource `{resource}` over to a waiting session"
+                        )));
+                    }
+                    ReservationState::Released => {
+                        return Ok(ReservationWait::Ended(format!(
+                            "the session has no request for resource `{resource}`; queue with \
+                             `micromux ctl reserve {resource}` or by enabling a service that \
+                             needs it"
+                        )));
+                    }
+                }
+            }
+            // The store or the scheduler failed for now.
+            Response::Error {
+                code: ErrorCode::Internal | ErrorCode::Timeout | ErrorCode::SchedulerStopped,
+                ..
+            } => tokio::time::sleep(RESERVATION_POLL).await,
+            Response::Error { message, .. } => return Err(ControlError::Refused(message)),
+            other => return Err(ControlError::Unexpected(format!("{other:?}"))),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -420,133 +548,5 @@ mod tests {
              code 1 and will not restart, so it cannot complete successfully; fix it and restart \
              `seed`"
         );
-    }
-}
-
-/// How a wait for a reservation ended.
-#[derive(Debug)]
-pub enum ReservationWait {
-    /// The session holds the resource.
-    Granted(Box<ReservationReply>),
-    /// The request can no longer be granted: it is gone, released, or replaced by a newer one,
-    /// the session hands the resource over, or the session stopped or was replaced by another
-    /// instance; carries why.
-    Ended(String),
-    /// The deadline passed while the request waits; carries the last answer, if any, with the
-    /// request's position and the holder.
-    TimedOut(Option<Box<ReservationReply>>),
-}
-
-/// Waits until the session at `endpoint` holds `resource` or `deadline` passes, looking at its
-/// request every two seconds.
-///
-/// It only looks: the session keeps its queued request from lapsing by itself, and a grant is
-/// confirmed without extending it.
-/// It connects with [`connect_identified`] from `cwd`, and pins the session instance that answers
-/// and the request it first reports.
-/// Only a confirmed loss ends the wait: the request is gone, released, or replaced, the session
-/// hands the resource over, or the session's endpoint is gone or answers as another instance.
-/// A failed store, a timeout, or a broken connection is retried on a fresh connection until the
-/// deadline.
-///
-/// # Errors
-///
-/// Returns an error when the first connection fails, or [`ControlError::Refused`] when the
-/// session refuses the request.
-pub async fn wait_for_reservation(
-    endpoint: &ControlEndpoint,
-    cwd: &Path,
-    resource: &str,
-    deadline: tokio::time::Instant,
-) -> Result<ReservationWait, ControlError> {
-    let mut last = None;
-    let waited = tokio::time::timeout_at(
-        deadline,
-        look_until_granted(endpoint, cwd, resource, &mut last),
-    )
-    .await;
-    waited.unwrap_or(Ok(ReservationWait::TimedOut(last)))
-}
-
-/// The loop of [`wait_for_reservation`], which keeps its latest answer in `last`.
-async fn look_until_granted(
-    endpoint: &ControlEndpoint,
-    cwd: &Path,
-    resource: &str,
-    last: &mut Option<Box<ReservationReply>>,
-) -> Result<ReservationWait, ControlError> {
-    let IdentifiedConnection { client, session } = connect_identified(endpoint, cwd).await?;
-    let mut connection = Some(client);
-    let mut claim = None;
-    loop {
-        let Some(client) = connection.as_mut() else {
-            tokio::time::sleep(RESERVATION_POLL).await;
-            match connect_identified(endpoint, cwd).await {
-                Ok(reconnected) if reconnected.session.is_same_instance(&session) => {
-                    connection = Some(reconnected.client);
-                }
-                // A session of another protocol line answers only as a replacement.
-                Ok(_) | Err(ControlError::ProtocolMismatch { .. }) => {
-                    return Ok(ReservationWait::Ended(
-                        "the session was replaced by another instance".to_string(),
-                    ));
-                }
-                Err(_) => {
-                    if matches!(
-                        probe_endpoint(endpoint).await.result,
-                        EndpointProbeResult::Absent(_)
-                    ) {
-                        return Ok(ReservationWait::Ended("the session stopped".to_string()));
-                    }
-                }
-            }
-            continue;
-        };
-        let request = Request::ReservationStatus {
-            resource: resource.to_string(),
-        };
-        // A connection whose exchange failed or timed out may still deliver that late response,
-        // so it is never asked again.
-        let Ok(response) = client.request(request).await else {
-            connection = None;
-            continue;
-        };
-        match response {
-            Response::Reservation(reply) => {
-                if claim.is_some() && reply.claim.is_some() && reply.claim != claim {
-                    return Ok(ReservationWait::Ended(format!(
-                        "the session's request for resource `{resource}` was replaced by a newer \
-                         one"
-                    )));
-                }
-                claim = claim.or_else(|| reply.claim.clone());
-                match reply.state {
-                    ReservationState::Granted => return Ok(ReservationWait::Granted(reply)),
-                    ReservationState::Waiting { .. } => {
-                        *last = Some(reply);
-                        tokio::time::sleep(RESERVATION_POLL).await;
-                    }
-                    ReservationState::Releasing => {
-                        return Ok(ReservationWait::Ended(format!(
-                            "the session hands resource `{resource}` over to a waiting session"
-                        )));
-                    }
-                    ReservationState::Released => {
-                        return Ok(ReservationWait::Ended(format!(
-                            "the session has no request for resource `{resource}`; queue with \
-                             `micromux ctl reserve {resource}` or by enabling a service that \
-                             needs it"
-                        )));
-                    }
-                }
-            }
-            // The store or the scheduler failed for now.
-            Response::Error {
-                code: ErrorCode::Internal | ErrorCode::Timeout | ErrorCode::SchedulerStopped,
-                ..
-            } => tokio::time::sleep(RESERVATION_POLL).await,
-            Response::Error { message, .. } => return Err(ControlError::Refused(message)),
-            other => return Err(ControlError::Unexpected(format!("{other:?}"))),
-        }
     }
 }
