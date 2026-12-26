@@ -60,7 +60,7 @@ async fn wait_until_stopped(pid: u32, timeout: Duration) -> bool {
 pub(crate) fn spawn_detached_serve(config_path: &Path) -> std::io::Result<SpawnedServe> {
     use std::process::Stdio;
 
-    let exe = std::env::current_exe()?;
+    let exe = micromux::child_process::own_executable()?;
     let project_dir = config_path.parent().unwrap_or(config_path);
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

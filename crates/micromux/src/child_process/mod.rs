@@ -38,6 +38,7 @@
 //! after it would leave the child without an owner.
 
 use std::ffi::OsStr;
+use std::path::PathBuf;
 use std::process::Command;
 
 cfg_select! {
@@ -68,4 +69,22 @@ cfg_select! {
 /// An async caller wraps it as `tokio::process::Command::from(command(program))`.
 pub fn command(program: impl AsRef<OsStr>) -> Command {
     platform::command(program.as_ref())
+}
+
+/// The program with which micromux starts itself, such as the containment shim, the shared proxy
+/// or a headless session.
+///
+/// On Linux it is `/proc/self/exe`, which each child resolves before it execs, so it names the
+/// running image even after an upgrade moved, replaced or deleted the installed binary.
+/// A process that ran since before the upgrade therefore starts the version it was built as.
+///
+/// # Errors
+///
+/// Returns an error when the path of the running executable cannot be told.
+pub fn own_executable() -> std::io::Result<PathBuf> {
+    if cfg!(target_os = "linux") {
+        Ok(PathBuf::from("/proc/self/exe"))
+    } else {
+        std::env::current_exe()
+    }
 }

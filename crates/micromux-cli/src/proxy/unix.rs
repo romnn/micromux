@@ -153,7 +153,7 @@ fn route_targets(routes: &[micromux::Route]) -> Vec<micromux_proxy::protocol::Ro
 /// Starts this same binary's `proxy` subcommand.
 fn launcher() -> Result<micromux_proxy::ProxyLauncher, Error> {
     Ok(micromux_proxy::ProxyLauncher::new(
-        std::env::current_exe()?,
+        micromux::child_process::own_executable()?,
         ["proxy"],
         env!("CARGO_PKG_VERSION"),
     ))
