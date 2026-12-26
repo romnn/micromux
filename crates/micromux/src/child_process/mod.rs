@@ -45,7 +45,7 @@ cfg_select! {
         mod unix;
         use unix as platform;
         pub(crate) use unix::{
-            ChildExits, OwnedChild, ShimChild, close_inherited_fds, has_exited, pass_fd,
+            ChildExits, OwnedChild, ShimChild, close_inherited_fds, exit_code, has_exited, pass_fd,
         };
     }
     windows => {

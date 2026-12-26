@@ -19,8 +19,8 @@
 
 use std::ffi::OsStr;
 use std::io;
-use std::os::unix::process::CommandExt as _;
-use std::process::Command;
+use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
+use std::process::{Command, ExitStatus};
 
 use nix::libc;
 
@@ -103,6 +103,15 @@ pub(crate) fn has_exited(pid: u32) -> io::Result<bool> {
             | rustix::process::WaitIdOptions::NOHANG,
     )?;
     Ok(status.is_some())
+}
+
+/// The exit code of a child that ended with `status`, where a signal's death reads as 128 plus the
+/// signal's number, as shells report it.
+pub(crate) fn exit_code(status: ExitStatus) -> i32 {
+    status
+        .code()
+        .or_else(|| status.signal().map(|signal| 128 + signal))
+        .unwrap_or(1)
 }
 
 /// Sets the close-on-exec flag of `fd`, succeeding for an fd that is not open.

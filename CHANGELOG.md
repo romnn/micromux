@@ -9,6 +9,11 @@
 - **The proxy lists the live sessions only on `localhost` and the names under it, on a loopback
   address, and on a live session's domain and the names under it.** Any other hostname gets a plain
   404.
+- **A service killed by a signal now reports 128 plus the signal's number as its exit code, as
+  shells do.** A segfault reads as 139 and an out-of-memory kill as 137, both of which read as 1
+  before. On Windows, a code such as -1 or an access violation is no longer reported as 2147483647.
+- **An automatic restart is no longer lost when the session is busy as its backoff ends.**
+- **A cleanup that prints megabytes at once no longer holds up the service's restart.**
 
 ## v0.5.4
 

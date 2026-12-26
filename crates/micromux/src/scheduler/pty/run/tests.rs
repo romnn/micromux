@@ -1546,6 +1546,20 @@ async fn a_leader_that_exits_on_its_own_has_only_its_group_killed() -> eyre::Res
     Ok(())
 }
 
+/// A run whose process died of a signal ends with 128 plus the signal's number, contained or not.
+#[tokio::test]
+async fn a_signals_death_ends_the_run_with_the_code_a_shell_reports() -> eyre::Result<()> {
+    let dies = "kill -SEGV $$";
+    for (contained, shim) in [(false, SHIM), (true, dies)] {
+        let fixture = Fixture::with_shim(shim)?;
+        let mut service = fixture.service("segfaults", dies, "none")?;
+        service.spec.cleanup = None;
+        let (_, end) = until_end(&mut run(service, contained)).await?;
+        assert_eq!(end.exit_code, Some(139), "contained: {contained}");
+    }
+    Ok(())
+}
+
 /// The terminal of a direct run hangs up only once the owner force-killed the process tree, so
 /// a stop that a slow walk of the process table holds up past the grace period still reaches the
 /// service before the hangup does.

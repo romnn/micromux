@@ -397,7 +397,7 @@ fn group_stop_in_a_group_the_shim_leads() -> eyre::Result<()> {
     let ended = stop_group(workload, Signal::SIGTERM, Duration::from_millis(200), None);
 
     assert!(
-        matches!(ended, Some(Ended::Signaled(signal)) if signal == Signal::SIGKILL as i32),
+        ended.and_then(|ended| ended.signal()) == Some(Signal::SIGKILL as i32),
         "{ended:?}"
     );
     Ok(())
@@ -532,7 +532,7 @@ fn reap_the_children_beside_a_command() -> eyre::Result<()> {
         "a wait reaped the command: {command_waitable:?}"
     );
     assert!(
-        matches!(ended, Some(Ended::Signaled(signal)) if signal == Signal::SIGKILL as i32),
+        ended.and_then(|ended| ended.signal()) == Some(Signal::SIGKILL as i32),
         "{ended:?}"
     );
     assert!(reaped(command_pid), "the finish left the command unreaped");
@@ -576,7 +576,7 @@ fn stop_a_finished_command_in_the_shims_group() -> eyre::Result<()> {
 
     let ended = stop_group(workload, Signal::SIGTERM, Duration::ZERO, None);
 
-    assert!(matches!(ended, Some(Ended::Exited(0))), "{ended:?}");
+    assert!(ended.and_then(|ended| ended.code()) == Some(0), "{ended:?}");
     Ok(())
 }
 
@@ -681,7 +681,7 @@ fn stop_a_group_whose_command_exits_first() -> eyre::Result<()> {
 /// the command was reaped only by its finish, once its group's member was gone.
 fn stop_watched_command(
     sweep: &str,
-    stop: impl FnOnce(Workload) -> Option<Ended>,
+    stop: impl FnOnce(Workload) -> Option<ExitStatus>,
 ) -> eyre::Result<()> {
     let directory = tempfile::tempdir()?;
     let mut command = std::process::Command::new("sh");
@@ -707,7 +707,7 @@ fn stop_watched_command(
     // reaped it: a wait that reaped it before would have left the finish without its status,
     // however soon the group's kill followed.
     assert!(
-        matches!(ended, Some(Ended::Signaled(signal)) if signal == Signal::SIGTERM as i32),
+        ended.and_then(|ended| ended.signal()) == Some(Signal::SIGTERM as i32),
         "{sweep}: {ended:?}"
     );
     Ok(())
@@ -761,7 +761,7 @@ fn stop_a_group_whose_member_stops_slowly() -> eyre::Result<()> {
     );
     assert!(member_gone, "the member outlived the stop");
     assert!(
-        matches!(ended, Some(Ended::Signaled(signal)) if signal == Signal::SIGTERM as i32),
+        ended.and_then(|ended| ended.signal()) == Some(Signal::SIGTERM as i32),
         "{ended:?}"
     );
     Ok(())
@@ -858,7 +858,7 @@ fn watch_a_command_exit_on_its_own() -> eyre::Result<()> {
         daemon_alive,
         "the kill reached the session the command made for itself"
     );
-    assert!(matches!(ended, Some(Ended::Exited(3))), "{ended:?}");
+    assert!(ended.and_then(|ended| ended.code()) == Some(3), "{ended:?}");
     assert!(reaped(command_pid), "the command was left unreaped");
     Ok(())
 }
@@ -928,7 +928,7 @@ fn stop_beside_a_process_in_a_descendants_group() -> eyre::Result<()> {
         "the stop killed a process that only the descendant's group reached"
     );
     assert!(
-        matches!(ended, Some(Ended::Signaled(signal)) if signal == Signal::SIGTERM as i32),
+        ended.and_then(|ended| ended.signal()) == Some(Signal::SIGTERM as i32),
         "{ended:?}"
     );
     Ok(())

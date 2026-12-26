@@ -263,7 +263,7 @@ impl Owner {
         let exit_code = loop {
             if exited(child.as_ref()) {
                 break match child.wait() {
-                    Ok(status) => i32::try_from(status.exit_code()).unwrap_or(i32::MAX),
+                    Ok(status) => status.exit_code().cast_signed(),
                     Err(err) => {
                         tracing::error!(
                             ?err,

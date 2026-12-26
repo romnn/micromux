@@ -177,7 +177,7 @@ fn exit_signal(snapshot: &ServiceSnapshot) -> Option<Signal> {
     }
     let exit_code = snapshot.last_exit_code?;
     let meaning = match exit_code {
-        137 => " (SIGKILL; often OOM)",
+        137 => " (SIGKILL; out of memory, or a stop past its grace period)",
         143 => " (SIGTERM)",
         139 => " (SIGSEGV)",
         127 => " (command not found)",
@@ -739,7 +739,10 @@ mod tests {
     #[test]
     fn exit_signal_interprets_only_portable_exit_conventions() {
         let cases = [
-            (137, "SIGKILL; often OOM"),
+            (
+                137,
+                "SIGKILL; out of memory, or a stop past its grace period",
+            ),
             (143, "SIGTERM"),
             (139, "SIGSEGV"),
             (127, "command not found"),

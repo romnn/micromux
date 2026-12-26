@@ -269,10 +269,7 @@ fn should_consider_start(
     if runtime.running.is_some() || !has_pending_start(service, runtime) {
         return StartCheck::Skip;
     }
-    if !runtime.start_requested
-        && let Some(until) = runtime.restart.backoff_until
-        && tokio::time::Instant::now() < until
-    {
+    if !runtime.start_requested && runtime.restart.backoff_until.is_some() {
         return StartCheck::Skip;
     }
     let exited_code = match runtime.state {

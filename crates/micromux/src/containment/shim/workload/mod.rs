@@ -9,13 +9,11 @@
 //! leave the command waitable.
 
 use std::io;
-use std::os::unix::process::ExitStatusExt as _;
-use std::process::Command;
+use std::process::{Command, ExitStatus};
 use std::time::{Duration, Instant};
 
 use nix::sys::signal::Signal;
 
-use super::Ended;
 use crate::child_process::OwnedChild;
 use crate::process_tree::{self, ProcessStamp};
 
@@ -150,14 +148,14 @@ impl Workload {
     /// Either way it then reaps the shim's other children that exited, which a command that
     /// exited hid from [`Self::reap_others`] on Linux: zombies the process table leaves out, which
     /// the shim must not leave to a reaper above it.
-    pub(super) fn finish(self) -> Option<Ended> {
+    pub(super) fn finish(self) -> Option<ExitStatus> {
         let ended = self.reap_command();
         reap_children();
         ended
     }
 
     /// Reaps the command once it exited, see [`Self::finish`].
-    fn reap_command(mut self) -> Option<Ended> {
+    fn reap_command(mut self) -> Option<ExitStatus> {
         let deadline = Instant::now() + FINISH_WAIT;
         while !self.has_exited() {
             if Instant::now() >= deadline {
@@ -166,16 +164,12 @@ impl Workload {
             self.reap_others();
             std::thread::sleep(Duration::from_millis(10));
         }
-        let status = if self.leads_group {
+        if self.leads_group {
             self.child.finish()
         } else {
             self.child.reap()
         }
-        .ok()?;
-        status
-            .code()
-            .map(Ended::Exited)
-            .or_else(|| status.signal().map(Ended::Signaled))
+        .ok()
     }
 
     /// The process group that a stop of the command reaches: the one it leads, while it is

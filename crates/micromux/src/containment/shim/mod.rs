@@ -5,8 +5,9 @@ use std::ffi::OsString;
 use std::fs::File;
 use std::io::{IsTerminal as _, Read as _, Write as _};
 use std::os::fd::{AsFd as _, BorrowedFd};
+use std::os::unix::process::ExitStatusExt as _;
 use std::path::PathBuf;
-use std::process::Stdio;
+use std::process::{ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -15,6 +16,7 @@ use rustix::process::Pid;
 
 use super::lifecycle::{self, Request, ShimEnd};
 use super::{CLEANUP_VARIABLE_PREFIX, COMMAND_VARIABLE_PREFIX};
+use crate::child_process::exit_code;
 use crate::cleanup::{CLEANUP_STOP_GRACE, EXIT_TIMED_OUT, Ending};
 use crate::process_tree::{self, ProcessStamp};
 
@@ -286,13 +288,6 @@ fn numbered(
         .into_iter()
         .map(|(_, name, value)| (value, name))
         .unzip())
-}
-
-/// How the main command ended, with the raw signal number so real-time signals survive.
-#[derive(Debug, Clone, Copy)]
-enum Ended {
-    Exited(i32),
-    Signaled(i32),
 }
 
 /// A signal the shim received, and the process that sent it, when the system says.
@@ -594,7 +589,7 @@ fn stop(
     supervisor: &Supervisor,
     supervisor_gone: bool,
     workload: Workload,
-) -> Option<Ended> {
+) -> Option<ExitStatus> {
     // Claim the cleanup's lock before the teardown, so a restarted session waits for all of
     // it, not just for the cleanup command.
     let lock = args.cleanup.as_ref().and_then(|cleanup| {
@@ -661,7 +656,7 @@ fn finish_owned(
         crate::cleanup::record_deadline(lock, args.grace + cleanup.timeout);
     }
     let ended = clean_up(args.stop_signal, args.grace, None, workload);
-    lifecycle.report_service_ended(exit_code(ended));
+    lifecycle.report_service_ended(ended.map_or(1, exit_code));
     wait_for_the_end_of_requests(lifecycle, args.supervisor);
     if let Some(lock) = lock {
         crate::cleanup::record_deadline(lock, cleanup.timeout);
@@ -693,15 +688,6 @@ fn finish_owned(
 fn wait_for_the_end_of_requests(lifecycle: &mut ShimEnd, supervisor: u32) {
     while lifecycle.next_request() != Some(Request::Closed) && supervisor_alive(supervisor) {
         lifecycle.wait(POLL_INTERVAL);
-    }
-}
-
-/// The exit code that a supervisor reads from a shim that exits as its command did, where a
-/// signal's death reads as 1.
-fn exit_code(ended: Option<Ended>) -> i32 {
-    match ended {
-        Some(Ended::Exited(code)) => code,
-        Some(Ended::Signaled(_)) | None => 1,
     }
 }
 
@@ -880,14 +866,7 @@ fn wait_for_cleanup(
 
     match ended {
         _ if timed_out => (Ending::TimedOut(timeout), EXIT_TIMED_OUT),
-        Some(Ended::Exited(code)) => (Ending::Exited(code), code),
-        Some(Ended::Signaled(signal)) => {
-            let name = Signal::try_from(signal).map_or_else(
-                |_| format!("signal {signal}"),
-                |signal| signal.as_str().to_string(),
-            );
-            (Ending::Signaled(name), 128 + signal)
-        }
+        Some(ended) => (crate::cleanup::ending_of(ended), exit_code(ended)),
         None => (
             Ending::CannotRun("it could not be waited for".to_string()),
             1,
@@ -958,7 +937,7 @@ fn hung_up(fd: BorrowedFd<'_>) -> bool {
 /// so a process that left the group, such as one in a session of its own, is left alone.
 /// The command shares the group the shim leads, whose number the live shim keeps, and the members
 /// are found in the process table, which spares the shim; without one nothing is killed.
-fn kill_group_members(workload: Workload) -> Option<Ended> {
+fn kill_group_members(workload: Workload) -> Option<ExitStatus> {
     for _ in 0..1000 {
         let members = workload.group_members();
         if members.is_empty() {
@@ -994,7 +973,7 @@ fn clean_up(
     grace: Duration,
     stop_signalled: Option<Instant>,
     workload: Workload,
-) -> Option<Ended> {
+) -> Option<ExitStatus> {
     let Some(own) = process_tree::stamp(std::process::id()) else {
         return stop_group(workload, stop_signal, grace, stop_signalled);
     };
@@ -1109,7 +1088,7 @@ fn stop_group(
     stop_signal: Signal,
     grace: Duration,
     stop_signalled: Option<Instant>,
-) -> Option<Ended> {
+) -> Option<ExitStatus> {
     let deadline = match stop_signalled {
         Some(signalled) if signalled.elapsed() < grace => signalled + grace,
         _ => {
@@ -1169,14 +1148,10 @@ fn stop_group(
 }
 
 /// The shim's own exit status for how the command ended.
-fn status(ended: Option<Ended>) -> i32 {
-    match ended {
-        Some(Ended::Exited(code)) => code,
-        Some(Ended::Signaled(signal)) => {
-            // Die of the same signal, so the supervisor sees what the command saw.
-            let _ = signal_hook::low_level::emulate_default_handler(signal);
-            128 + signal
-        }
-        None => 1,
+fn status(ended: Option<ExitStatus>) -> i32 {
+    if let Some(signal) = ended.and_then(|ended| ended.signal()) {
+        // Die of the same signal, so the supervisor sees what the command saw.
+        let _ = signal_hook::low_level::emulate_default_handler(signal);
     }
+    ended.map_or(1, exit_code)
 }
