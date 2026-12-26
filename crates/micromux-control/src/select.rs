@@ -8,7 +8,7 @@ use serde::Serialize;
 use crate::{
     CanonicalConfigPath, ControlEndpoint, ControlError, EndpointProbe, EndpointProbeResult,
     PROTOCOL_VERSION, ProtocolVersion, RuntimeDirStatus, SessionInfo, endpoint_for,
-    endpoint_from_hash, endpoint_hash, probe_endpoints, probe_runtime_dirs, runtime_dir_statuses,
+    endpoint_from_hash, probe_endpoints, probe_runtime_dirs, runtime_dir_statuses,
     unique_answering_session_probes, usable_runtime_dirs,
 };
 
@@ -317,7 +317,7 @@ async fn resolve_current(
         .iter()
         .map(|runtime_dir| endpoint_for(runtime_dir, &config_path))
         .collect();
-    match verify_any(endpoints, "the current config", |socket_probes| {
+    verify_any(endpoints, "the current config", |socket_probes| {
         let dir = config_path.parent().unwrap_or(config_path.as_path());
         probe_report(
             format!(
@@ -331,111 +331,6 @@ async fn resolve_current(
         )
     })
     .await
-    {
-        Ok(resolved) => Ok(resolved),
-        Err(error @ SelectError::Busy(_)) => {
-            match resolve_current_config_by_scanning(runtime_dirs, &config_path).await? {
-                Some(resolved) => Ok(resolved),
-                None => Err(error),
-            }
-        }
-        Err(error @ SelectError::NoSession(_)) => {
-            let scanned = if config_override.is_some() {
-                resolve_current_config_by_scanning(runtime_dirs, &config_path).await?
-            } else {
-                resolve_current_project_by_scanning(runtime_dirs, cwd, &config_path).await?
-            };
-            match scanned {
-                Some(resolved) => Ok(resolved),
-                None => Err(error),
-            }
-        }
-        Err(error) => Err(error),
-    }
-}
-
-async fn resolve_current_config_by_scanning(
-    runtime_dirs: &[PathBuf],
-    config_path: &CanonicalConfigPath,
-) -> Result<Option<ResolvedSession>, SelectError> {
-    let probes = probe_runtime_dirs(runtime_dirs).await?;
-    resolve_current_config_matches(&probes, config_path)
-}
-
-async fn resolve_current_project_by_scanning(
-    runtime_dirs: &[PathBuf],
-    cwd: &Path,
-    config_path: &CanonicalConfigPath,
-) -> Result<Option<ResolvedSession>, SelectError> {
-    let probes = probe_runtime_dirs(runtime_dirs).await?;
-    if let Some(resolved) = resolve_current_config_matches(&probes, config_path)? {
-        return Ok(Some(resolved));
-    }
-    let project_matches =
-        current_scan_matches(&probes, |info| session_config_path_is_under(info, cwd));
-    resolve_unique_current_scan_matches(project_matches, "a config under the current directory")
-}
-
-fn resolve_current_config_matches(
-    probes: &[EndpointProbe],
-    config_path: &CanonicalConfigPath,
-) -> Result<Option<ResolvedSession>, SelectError> {
-    let config_matches = current_scan_matches(probes, |info| {
-        session_matches_config_path(info, config_path)
-    });
-    resolve_unique_current_scan_matches(config_matches, "the current config")
-}
-
-fn current_scan_matches(
-    probes: &[EndpointProbe],
-    matches_session: impl Fn(&SessionInfo) -> bool,
-) -> Vec<ResolvedSession> {
-    unique_answering_session_probes(probes)
-        .into_iter()
-        .filter(|(_endpoint, info)| matches_session(info))
-        .map(|(endpoint, info)| ResolvedSession { endpoint, info })
-        .collect()
-}
-
-fn resolve_unique_current_scan_matches(
-    matches: Vec<ResolvedSession>,
-    describe: &str,
-) -> Result<Option<ResolvedSession>, SelectError> {
-    if matches.len() > 1 {
-        return Err(ambiguous_selection(
-            format!(
-                "{describe} matched {} live sessions; use pid: or name: to disambiguate",
-                matches.len()
-            ),
-            &matches,
-        ));
-    }
-    Ok(matches.into_iter().next())
-}
-
-/// Return whether a session's identity hash matches a canonical config path.
-#[must_use]
-pub fn session_matches_config_path(info: &SessionInfo, config_path: &CanonicalConfigPath) -> bool {
-    info.id == endpoint_hash(config_path)
-}
-
-/// Return whether a session's canonical config path is inside a directory.
-///
-/// Deliberately takes a raw [`Path`], not [`CanonicalConfigPath`]: `directory` is an arbitrary
-/// user directory (not a config file), and the session side must keep best-effort fallback
-/// semantics when its advertised config file no longer exists on disk.
-#[must_use]
-pub fn session_config_path_is_under(info: &SessionInfo, directory: &Path) -> bool {
-    if info.config_path.is_empty() {
-        return false;
-    }
-    let session_config_path = canonicalize_for_match(Path::new(&info.config_path));
-    let directory = canonicalize_for_match(directory);
-    session_config_path.starts_with(&directory)
-}
-
-fn canonicalize_for_match(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 async fn resolve_hash(

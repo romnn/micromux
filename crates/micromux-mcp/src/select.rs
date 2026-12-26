@@ -354,8 +354,7 @@ mod tests {
     use micromux_control::{
         CanonicalConfigPath, ControlEndpoint, ControlServer, ProtocolVersion, SessionIdentity,
         SocketProbeStatus, bind, endpoint_for, endpoint_from_hash, endpoint_hash, probe_detail,
-        resolve_selector_in_runtime_dirs, session_config_path_is_under,
-        session_matches_config_path,
+        resolve_selector_in_runtime_dirs,
     };
     use similar_asserts::assert_eq;
     use tokio::io::AsyncWriteExt;
@@ -461,18 +460,11 @@ mod tests {
         name: &str,
         config_path: &CanonicalConfigPath,
     ) -> eyre::Result<Running> {
-        boot_at_endpoint(&endpoint_for(runtime_dir, config_path), name, config_path)
+        let endpoint = endpoint_for(runtime_dir, config_path);
+        boot_with_working_dir(&endpoint, name, config_path, Path::new("."))
     }
 
-    fn boot_at_endpoint(
-        endpoint: &ControlEndpoint,
-        name: &str,
-        config_path: &CanonicalConfigPath,
-    ) -> eyre::Result<Running> {
-        boot_at_endpoint_with_working_dir(endpoint, name, config_path, Path::new("."))
-    }
-
-    fn boot_at_endpoint_with_working_dir(
+    fn boot_with_working_dir(
         endpoint: &ControlEndpoint,
         name: &str,
         config_path: &CanonicalConfigPath,
@@ -612,63 +604,11 @@ mod tests {
         Ok(())
     }
 
+    /// The session of a config below the current directory belongs to another project, such as a
+    /// worktree inside the main checkout, and never answers for the current one.
     #[tokio::test]
-    async fn current_selector_scans_for_unique_session_when_direct_endpoint_is_unusable()
-    -> eyre::Result<()> {
-        let runtime_dir = temp_dir("current-scan-fallback")?;
-        let project_dir = temp_dir("current-scan-fallback-project")?;
-        std::fs::write(
-            project_dir.path().join("micromux.yaml"),
-            indoc::indoc! {r#"
-                version: 1
-                services:
-                  svc:
-                    command: ["sh", "-c", "sleep 60"]
-            "#},
-        )?;
-        let config_path = CanonicalConfigPath::new(project_dir.path().join("micromux.yaml"))?;
-
-        let ControlEndpoint::Unix(direct_path) = endpoint_for(runtime_dir.path(), &config_path)
-        else {
-            eyre::bail!("expected unix endpoint");
-        };
-        let listener = tokio::net::UnixListener::bind(&direct_path)?;
-        let garbage = tokio::spawn(async move {
-            while let Ok((mut stream, _)) = listener.accept().await {
-                let _ = stream.write_all(b"not json\n").await;
-                let _ = stream.flush().await;
-            }
-        });
-
-        // Discovery only probes sockets named after an endpoint hash.
-        let alias_endpoint =
-            ControlEndpoint::Unix(runtime_dir.path().join(format!("{:016x}.sock", 1)));
-        let session = boot_at_endpoint(&alias_endpoint, "live", &config_path)?;
-        let runtime_dirs = vec![runtime_dir.path().to_path_buf()];
-        let dir_statuses = runtime_dirs
-            .iter()
-            .cloned()
-            .map(|path| RuntimeDirStatus {
-                path,
-                usable: true,
-                error: None,
-            })
-            .collect::<Vec<_>>();
-
-        let resolved =
-            resolve_in_dirs(&runtime_dirs, &dir_statuses, project_dir.path(), None).await?;
-        assert_eq!(resolved.info.name, "live");
-        assert_eq!(Path::new(&resolved.info.config_path), config_path.as_path());
-
-        garbage.abort();
-        session.shutdown.cancel();
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn current_selector_scans_for_unique_subconfig_when_current_config_is_absent()
-    -> eyre::Result<()> {
-        let runtime_dir = temp_dir("current-subconfig-fallback")?;
+    async fn current_selector_ignores_the_session_of_a_config_below() -> eyre::Result<()> {
+        let runtime_dir = temp_dir("current-subconfig")?;
         let project_dir = temp_dir("current-subconfig-project")?;
         std::fs::create_dir(project_dir.path().join("tools"))?;
         std::fs::write(
@@ -676,7 +616,7 @@ mod tests {
             indoc::indoc! {r#"
                 version: 1
                 services:
-                  stale:
+                  main:
                     command: ["sh", "-c", "sleep 60"]
             "#},
         )?;
@@ -691,11 +631,8 @@ mod tests {
         )?;
         let live_config = CanonicalConfigPath::new(project_dir.path().join("tools/micromux.yaml"))?;
 
-        // Discovery only probes sockets named after an endpoint hash.
-        let alias_endpoint =
-            ControlEndpoint::Unix(runtime_dir.path().join(format!("{:016x}.sock", 1)));
-        let session = boot_at_endpoint_with_working_dir(
-            &alias_endpoint,
+        let session = boot_with_working_dir(
+            &endpoint_for(runtime_dir.path(), &live_config),
             "live",
             &live_config,
             project_dir.path(),
@@ -712,20 +649,20 @@ mod tests {
             .collect::<Vec<_>>();
 
         let resolved =
-            resolve_in_dirs(&runtime_dirs, &dir_statuses, project_dir.path(), None).await?;
-        assert_eq!(resolved.info.name, "live");
-        assert_eq!(Path::new(&resolved.info.config_path), live_config.as_path());
-
+            resolve_in_dirs(&runtime_dirs, &dir_statuses, project_dir.path(), None).await;
         session.shutdown.cancel();
+
+        let Err(ToolError::NoSession(_)) = resolved else {
+            eyre::bail!("expected no session for the config above the live one");
+        };
         Ok(())
     }
 
     #[tokio::test]
     async fn current_selector_rejects_malformed_current_config_protocol_version() -> eyre::Result<()>
     {
-        let runtime_dir = temp_dir("current-malformed-protocol-no-subconfig-fallback")?;
+        let runtime_dir = temp_dir("current-malformed-protocol")?;
         let project_dir = temp_dir("current-malformed-protocol-project")?;
-        std::fs::create_dir(project_dir.path().join("tools"))?;
         std::fs::write(
             project_dir.path().join("micromux.yaml"),
             indoc::indoc! {r#"
@@ -735,17 +672,7 @@ mod tests {
                     command: ["sh", "-c", "sleep 60"]
             "#},
         )?;
-        std::fs::write(
-            project_dir.path().join("tools/micromux.yaml"),
-            indoc::indoc! {r#"
-                version: 1
-                services:
-                  live:
-                    command: ["sh", "-c", "sleep 60"]
-            "#},
-        )?;
         let current_config = CanonicalConfigPath::new(project_dir.path().join("micromux.yaml"))?;
-        let live_config = CanonicalConfigPath::new(project_dir.path().join("tools/micromux.yaml"))?;
 
         let ControlEndpoint::Unix(direct_path) = endpoint_for(runtime_dir.path(), &current_config)
         else {
@@ -773,15 +700,6 @@ mod tests {
             }
         });
 
-        // Discovery only probes sockets named after an endpoint hash.
-        let alias_endpoint =
-            ControlEndpoint::Unix(runtime_dir.path().join(format!("{:016x}.sock", 1)));
-        let session = boot_at_endpoint_with_working_dir(
-            &alias_endpoint,
-            "live",
-            &live_config,
-            project_dir.path(),
-        )?;
         let runtime_dirs = vec![runtime_dir.path().to_path_buf()];
         let dir_statuses = runtime_dirs
             .iter()
@@ -796,22 +714,19 @@ mod tests {
         let resolved =
             resolve_in_dirs(&runtime_dirs, &dir_statuses, project_dir.path(), None).await;
         let Err(ToolError::Busy(message)) = resolved else {
-            eyre::bail!("expected malformed current config socket to block fallback");
+            eyre::bail!("expected malformed current config socket to answer as busy");
         };
         assert!(message.contains("the current config"));
         assert!(message.contains("invalid type"));
 
         malformed_socket.abort();
-        session.shutdown.cancel();
         Ok(())
     }
 
     #[tokio::test]
-    async fn current_selector_does_not_retarget_on_current_config_protocol_mismatch()
-    -> eyre::Result<()> {
-        let runtime_dir = temp_dir("current-protocol-mismatch-no-subconfig-fallback")?;
+    async fn current_selector_reports_a_protocol_mismatch_as_busy() -> eyre::Result<()> {
+        let runtime_dir = temp_dir("current-protocol-mismatch")?;
         let project_dir = temp_dir("current-protocol-mismatch-project")?;
-        std::fs::create_dir(project_dir.path().join("tools"))?;
         std::fs::write(
             project_dir.path().join("micromux.yaml"),
             indoc::indoc! {r#"
@@ -821,17 +736,7 @@ mod tests {
                     command: ["sh", "-c", "sleep 60"]
             "#},
         )?;
-        std::fs::write(
-            project_dir.path().join("tools/micromux.yaml"),
-            indoc::indoc! {r#"
-                version: 1
-                services:
-                  live:
-                    command: ["sh", "-c", "sleep 60"]
-            "#},
-        )?;
         let current_config = CanonicalConfigPath::new(project_dir.path().join("micromux.yaml"))?;
-        let live_config = CanonicalConfigPath::new(project_dir.path().join("tools/micromux.yaml"))?;
 
         let ControlEndpoint::Unix(direct_path) = endpoint_for(runtime_dir.path(), &current_config)
         else {
@@ -859,15 +764,6 @@ mod tests {
             }
         });
 
-        // Discovery only probes sockets named after an endpoint hash.
-        let alias_endpoint =
-            ControlEndpoint::Unix(runtime_dir.path().join(format!("{:016x}.sock", 1)));
-        let session = boot_at_endpoint_with_working_dir(
-            &alias_endpoint,
-            "live",
-            &live_config,
-            project_dir.path(),
-        )?;
         let runtime_dirs = vec![runtime_dir.path().to_path_buf()];
         let dir_statuses = runtime_dirs
             .iter()
@@ -882,84 +778,12 @@ mod tests {
         let resolved =
             resolve_in_dirs(&runtime_dirs, &dir_statuses, project_dir.path(), None).await;
         let Err(ToolError::Busy(message)) = resolved else {
-            eyre::bail!("expected protocol mismatch to block fallback");
+            eyre::bail!("expected protocol mismatch to answer as busy");
         };
         assert!(message.contains("the current config"));
         assert!(message.contains("protocol mismatch"));
 
         mismatched_socket.abort();
-        session.shutdown.cancel();
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn current_selector_does_not_retarget_to_subconfig_when_current_config_is_busy()
-    -> eyre::Result<()> {
-        let runtime_dir = temp_dir("current-busy-no-subconfig-fallback")?;
-        let project_dir = temp_dir("current-busy-project")?;
-        std::fs::create_dir(project_dir.path().join("tools"))?;
-        std::fs::write(
-            project_dir.path().join("micromux.yaml"),
-            indoc::indoc! {r#"
-                version: 1
-                services:
-                  stale:
-                    command: ["sh", "-c", "sleep 60"]
-            "#},
-        )?;
-        std::fs::write(
-            project_dir.path().join("tools/micromux.yaml"),
-            indoc::indoc! {r#"
-                version: 1
-                services:
-                  live:
-                    command: ["sh", "-c", "sleep 60"]
-            "#},
-        )?;
-        let current_config = CanonicalConfigPath::new(project_dir.path().join("micromux.yaml"))?;
-        let live_config = CanonicalConfigPath::new(project_dir.path().join("tools/micromux.yaml"))?;
-
-        let ControlEndpoint::Unix(direct_path) = endpoint_for(runtime_dir.path(), &current_config)
-        else {
-            eyre::bail!("expected unix endpoint");
-        };
-        let listener = tokio::net::UnixListener::bind(&direct_path)?;
-        let garbage = tokio::spawn(async move {
-            while let Ok((mut stream, _)) = listener.accept().await {
-                let _ = stream.write_all(b"not json\n").await;
-                let _ = stream.flush().await;
-            }
-        });
-
-        // Discovery only probes sockets named after an endpoint hash.
-        let alias_endpoint =
-            ControlEndpoint::Unix(runtime_dir.path().join(format!("{:016x}.sock", 1)));
-        let session = boot_at_endpoint_with_working_dir(
-            &alias_endpoint,
-            "live",
-            &live_config,
-            project_dir.path(),
-        )?;
-        let runtime_dirs = vec![runtime_dir.path().to_path_buf()];
-        let dir_statuses = runtime_dirs
-            .iter()
-            .cloned()
-            .map(|path| RuntimeDirStatus {
-                path,
-                usable: true,
-                error: None,
-            })
-            .collect::<Vec<_>>();
-
-        let resolved =
-            resolve_in_dirs(&runtime_dirs, &dir_statuses, project_dir.path(), None).await;
-        let Err(ToolError::Busy(message)) = resolved else {
-            eyre::bail!("expected busy current config");
-        };
-        assert!(message.contains("the current config"));
-
-        garbage.abort();
-        session.shutdown.cancel();
         Ok(())
     }
 
@@ -1113,116 +937,6 @@ mod tests {
             .map(|session| session.name.as_str())
             .collect::<Vec<_>>();
         assert_eq!(names, vec!["live", "other"]);
-    }
-
-    #[test]
-    fn session_config_match_uses_identity_hash_not_display_path() -> eyre::Result<()> {
-        let project_dir = tempfile::tempdir()?;
-        let config_path = write_config(&project_dir.path().join("micromux.yaml"))?;
-        let info = SessionInfo {
-            session: None,
-            protocol_version: micromux_control::PROTOCOL_VERSION,
-            id: endpoint_hash(&config_path),
-            pid: 42,
-            start_time: 99,
-            name: "live".to_string(),
-            working_dir: "/workspace".to_string(),
-            // The advertised display path deliberately diverges: matching must key on the
-            // identity hash, never on this string.
-            config_path: "/different/display/path.yaml".to_string(),
-            services: Vec::new(),
-            services_truncated: false,
-            reservations_truncated: false,
-            micromux_version: env!("CARGO_PKG_VERSION").to_string(),
-            capabilities: None,
-        };
-
-        assert!(session_matches_config_path(&info, &config_path));
-        Ok(())
-    }
-
-    #[test]
-    fn session_config_path_match_accepts_current_dir_descendant_configs() -> eyre::Result<()> {
-        let project_dir = tempfile::tempdir()?;
-        let nested_dir = project_dir.path().join("tools");
-        std::fs::create_dir(&nested_dir)?;
-        // The config file must exist on disk: `session_config_path_is_under` canonicalizes the
-        // session's config path, and a real session always has one. Without it the canonicalize
-        // falls back to the raw path while the directory side still resolves, so the `starts_with`
-        // check breaks where the temp dir sits behind a symlink (macOS `/var` -> `/private/var`).
-        std::fs::write(
-            nested_dir.join("micromux.yaml"),
-            indoc::indoc! {r"
-                version: 1
-                services: {}
-            "},
-        )?;
-        let info = SessionInfo {
-            session: None,
-            protocol_version: micromux_control::PROTOCOL_VERSION,
-            id: "live".to_string(),
-            pid: 42,
-            start_time: 99,
-            name: "live".to_string(),
-            working_dir: project_dir.path().display().to_string(),
-            config_path: project_dir
-                .path()
-                .join("tools/micromux.yaml")
-                .display()
-                .to_string(),
-            services: Vec::new(),
-            services_truncated: false,
-            reservations_truncated: false,
-            micromux_version: env!("CARGO_PKG_VERSION").to_string(),
-            capabilities: None,
-        };
-
-        assert!(session_config_path_is_under(&info, project_dir.path()));
-        assert!(session_config_path_is_under(&info, &nested_dir));
-        Ok(())
-    }
-
-    /// A session advertises its *canonical* config path; asking whether it lives under a
-    /// symlinked alias of the project must still match, because both sides canonicalize.
-    /// This is the deterministic form of macOS's `/var` -> `/private/var` divergence.
-    #[test]
-    fn session_config_path_match_accepts_a_symlinked_directory() -> eyre::Result<()> {
-        let root = tempfile::tempdir()?;
-        let project = root.path().join("project");
-        std::fs::create_dir(&project)?;
-        std::fs::write(
-            project.join("micromux.yaml"),
-            indoc::indoc! {r"
-            version: 1
-            services: {}
-        "},
-        )?;
-        let alias = root.path().join("alias");
-        std::os::unix::fs::symlink(&project, &alias)?;
-        let unrelated = root.path().join("unrelated");
-        std::fs::create_dir(&unrelated)?;
-
-        let info = SessionInfo {
-            session: None,
-            protocol_version: micromux_control::PROTOCOL_VERSION,
-            id: "live".to_string(),
-            pid: 42,
-            start_time: 99,
-            name: "live".to_string(),
-            working_dir: project.display().to_string(),
-            config_path: std::fs::canonicalize(project.join("micromux.yaml"))?
-                .display()
-                .to_string(),
-            services: Vec::new(),
-            services_truncated: false,
-            reservations_truncated: false,
-            micromux_version: env!("CARGO_PKG_VERSION").to_string(),
-            capabilities: None,
-        };
-
-        assert!(session_config_path_is_under(&info, &alias));
-        assert!(!session_config_path_is_under(&info, &unrelated));
-        Ok(())
     }
 
     #[test]

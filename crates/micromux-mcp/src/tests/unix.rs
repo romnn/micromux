@@ -1262,6 +1262,21 @@ async fn ensure_ready_enables_waits_short_circuits_and_enriches_misses() -> eyre
     assert!(already_ready.actions.is_empty());
     assert!(matches!(already_ready.outcome.status, WaitStatus::Healthy));
 
+    // A client in another directory reaches the session of the project it names.
+    let elsewhere = tempfile::tempdir()?;
+    server.cwd = elsewhere.path().to_path_buf();
+    let Json(named_by_path) = server
+        .ensure_service_ready(Parameters(EnsureReadyArgs {
+            service: "disabled".to_string(),
+            session: None,
+            path: Some(project.path().display().to_string()),
+            timeout_secs: Some(5),
+            log_limit: Some(2),
+        }))
+        .await
+        .map_err(|err| eyre::eyre!(err.message))?;
+    assert!(named_by_path.actions.is_empty());
+
     let missing = server
         .ensure_service_ready(Parameters(EnsureReadyArgs {
             service: "missing".to_string(),

@@ -15,16 +15,20 @@ pub(super) fn session_runtime_dirs() -> Vec<PathBuf> {
     xdg_runtime_directory().into_iter().chain(systemd).collect()
 }
 
-pub(super) fn per_user_fallback_dir() -> PathBuf {
+/// The user's fixed directory, which holds the control sockets where the login session provides no
+/// runtime directory, as on macOS.
+///
+/// It deliberately ignores `$TMPDIR`, which differs between shells, agents, and services of the
+/// same user, and stays short enough for socket paths on macOS.
+pub(super) fn per_user_dir() -> PathBuf {
     let uid = nix::unistd::Uid::current();
-    std::env::temp_dir().join(format!("micromux-{uid}"))
+    Path::new("/tmp").join(format!("micromux-{uid}"))
 }
 
 /// The fixed, private per-user directory for files every micromux process of the user must agree
 /// on, such as session locks and the shared proxy's socket.
 ///
-/// It deliberately ignores `$TMPDIR` and `$XDG_RUNTIME_DIR`, which differ between shells, agents,
-/// and services of the same user, and stays short enough for socket paths on macOS.
+/// It is [`per_user_dir`] whatever `$XDG_RUNTIME_DIR` says, which can differ like `$TMPDIR`.
 /// [`micromux::STATE_DIR_VARIABLE`] replaces it explicitly (see [`coordination_dir_in`]), so a
 /// test or an isolated setup never joins the user's real sessions or shared proxy.
 ///
@@ -33,13 +37,8 @@ pub(super) fn per_user_fallback_dir() -> PathBuf {
 /// Returns an error when the directory cannot be created, is not a directory, or is owned by
 /// another user.
 pub fn coordination_dir() -> std::io::Result<PathBuf> {
-    let directory = micromux::state_directory_override().map_or_else(
-        || {
-            let uid = nix::unistd::Uid::current();
-            Path::new("/tmp").join(format!("micromux-{uid}"))
-        },
-        |state| coordination_dir_in(&state),
-    );
+    let directory = micromux::state_directory_override()
+        .map_or_else(per_user_dir, |state| coordination_dir_in(&state));
     ensure_private_dir(&directory)?;
     Ok(directory)
 }
@@ -129,9 +128,7 @@ mod tests {
         CanonicalConfigPath, ControlEndpoint, endpoint_for, endpoint_from_hash, endpoint_hash,
         hash_path,
     };
-    use super::{
-        ensure_private_dir, per_user_fallback_dir, session_socket_hash, systemd_runtime_directory,
-    };
+    use super::{ensure_private_dir, per_user_dir, session_socket_hash, systemd_runtime_directory};
 
     /// Only sockets named after an endpoint hash count as sessions, so the proxy's socket and any
     /// other file sharing the directory are never probed.
@@ -190,45 +187,26 @@ mod tests {
         Ok(())
     }
 
+    /// Every client finds the directory whatever its `$TMPDIR`, and its sockets fit a `sockaddr_un`.
     #[test]
-    fn per_user_fallback_socket_path_fits_the_darwin_sun_path_budget() -> eyre::Result<()> {
+    fn the_users_directory_is_fixed_and_short() -> eyre::Result<()> {
         use std::os::unix::ffi::OsStrExt;
 
-        // macOS has the tightest `sockaddr_un` budget of the supported platforms: `sun_path` is
-        // 104 bytes including the NUL terminator. The whole endpoint design (fixed 16-hex hash,
-        // short per-user runtime dirs) exists to stay under it, so a regression here — a longer
-        // hash, a longer dir name — must fail on every platform, not only once macOS CI runs.
+        // macOS has the tightest `sun_path` of the supported platforms: 104 bytes including the
+        // NUL terminator.
         const DARWIN_SUN_PATH_LEN: usize = 104;
-        // The observed shape of a real macOS per-user temp dir (`$TMPDIR`), the longest runtime
-        // dir base among the supported platforms.
-        let representative_macos_tmp =
-            Path::new("/var/folders/8j/sfr9qqcj73j4p6nhwcfpr0th0000gn/T");
 
-        // Worst-case the variable part of the production fallback dir name: the largest uid.
+        let directory = per_user_dir();
+        assert!(directory.starts_with("/tmp"), "{}", directory.display());
+
+        // The user's id is the only part that varies, and a config path's hash has a fixed length.
         let uid = nix::unistd::Uid::current().to_string();
-        let fallback_name = per_user_fallback_dir()
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .ok_or_else(|| eyre::eyre!("fallback runtime dir has no final component"))?;
-        assert!(
-            fallback_name.contains(&uid),
-            "fallback dir name {fallback_name:?} no longer embeds the uid; update this test"
-        );
-        let worst_case_name = fallback_name.replace(&uid, &u32::MAX.to_string());
-
-        let worst_case_dir = representative_macos_tmp.join(worst_case_name);
         let hash = hash_path(Path::new("/any/project/micromux.yaml"));
-        let ControlEndpoint::Unix(socket_path) = endpoint_from_hash(&worst_case_dir, &hash) else {
+        let ControlEndpoint::Unix(socket) = endpoint_from_hash(&directory, &hash) else {
             eyre::bail!("a unix build must derive unix socket endpoints");
         };
-
-        let len = socket_path.as_os_str().as_bytes().len();
-        assert!(
-            len < DARWIN_SUN_PATH_LEN,
-            "worst-case fallback socket path is {len} bytes, over the {DARWIN_SUN_PATH_LEN}-byte \
-             macOS sun_path budget: {}",
-            socket_path.display()
-        );
+        let longest = socket.as_os_str().as_bytes().len() - uid.len() + u32::MAX.to_string().len();
+        assert!(longest < DARWIN_SUN_PATH_LEN, "{longest} bytes");
         Ok(())
     }
 
