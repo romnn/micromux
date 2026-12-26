@@ -65,6 +65,17 @@ fn default_log_directive(level: tracing::metadata::Level) -> String {
         .join(",")
 }
 
+/// Opens the log file that `--log-file` or `MICROMUX_LOG_FILE` names.
+///
+/// Every process that got the name adds to the file, such as a session and the proxy it starts,
+/// so none of them may remove or truncate it.
+fn open_log_file(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+}
+
 /// Setup logging
 ///
 /// # Errors
@@ -81,24 +92,7 @@ pub fn setup(
                 RollingFileAppender::new(Rotation::DAILY, cache_dir, "micromux.log");
             tracing_appender::non_blocking(file_appender)
         }
-        LogFile::LogFile { path } => {
-            // Start each run with a fresh log file.
-            // Removing + recreating avoids any surprising "append" behavior caused by
-            // existing file handles or file metadata in edge cases.
-            let _ = std::fs::remove_file(path);
-            let log_file = std::fs::OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(path)
-                .or_else(|_| {
-                    std::fs::OpenOptions::new()
-                        .create(true)
-                        .write(true)
-                        .truncate(true)
-                        .open(path)
-                })?;
-            tracing_appender::non_blocking(log_file)
-        }
+        LogFile::LogFile { path } => tracing_appender::non_blocking(open_log_file(path)?),
     };
 
     let default_log_level = log_level.unwrap_or(tracing::metadata::Level::WARN);
@@ -140,8 +134,35 @@ pub fn setup(
 
 #[cfg(test)]
 mod tests {
-    use super::default_log_directive;
+    use std::io::Write as _;
+
+    use color_eyre::eyre;
+    use similar_asserts::assert_eq;
     use tracing::metadata::Level;
+
+    use super::{default_log_directive, open_log_file};
+
+    /// A process that opens a log file another one still writes to loses neither's lines.
+    #[test]
+    fn processes_share_a_log_file() -> eyre::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("micromux.log");
+        let mut session = open_log_file(&path)?;
+        writeln!(session, "session started")?;
+        let mut proxy = open_log_file(&path)?;
+        writeln!(proxy, "proxy started")?;
+        writeln!(session, "session stopped")?;
+
+        assert_eq!(
+            std::fs::read_to_string(&path)?,
+            indoc::indoc! {"
+                session started
+                proxy started
+                session stopped
+            "}
+        );
+        Ok(())
+    }
 
     /// Verbose levels raise micromux's own targets but never let `rmcp` record tool results.
     #[test]

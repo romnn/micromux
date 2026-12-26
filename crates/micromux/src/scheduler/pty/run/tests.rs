@@ -1212,8 +1212,8 @@ async fn a_lost_run_closes_its_channel_while_its_launch_is_stuck() -> eyre::Resu
 const ESCAPING_SCRIPT: &str = indoc::indoc! {r#"
     set -m
     bash -c 'trap "" TERM; echo $$ > escapee-pid; exec sleep 60' &
-    echo $$ > leader-pid
     trap 'exit 0' TERM
+    echo $$ > leader-pid
     while :; do sleep 0.1; done
 "#};
 

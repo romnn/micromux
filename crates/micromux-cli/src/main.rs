@@ -14,6 +14,7 @@ mod mcp;
 mod options;
 mod proxy;
 mod session_env;
+mod stdout;
 mod ui_settings;
 mod user_config;
 
@@ -222,19 +223,6 @@ fn build_supervisor(
     Err(Error::DiagnosticsEmitted)
 }
 
-/// The executable that runs the containment shim: this very binary.
-///
-/// On Linux `/proc/self/exe`, resolved by each child before it execs, names the running image
-/// even after the installed binary was moved or replaced by an upgrade, so a long-running
-/// session keeps starting the shim it was built with.
-fn shim_executable() -> Result<std::path::PathBuf, Error> {
-    if cfg!(target_os = "linux") {
-        Ok(std::path::PathBuf::from("/proc/self/exe"))
-    } else {
-        Ok(std::env::current_exe()?)
-    }
-}
-
 /// A supervisor whose session is established and whose routes are registered, ready to start
 /// services.
 struct Supervisor {
@@ -267,7 +255,7 @@ async fn start_supervisor(
     let git_metadata = user_config::git_metadata(config.config.git_metadata, printer).await?;
     // Every service and healthcheck runs under the containment shim, so their process trees die
     // with this supervisor even when it is SIGKILLed.
-    micromux::containment::enable(shim_executable()?);
+    micromux::containment::enable(micromux::child_process::own_executable()?);
     // Claim the config before waiting for anything, so a second start for it fails at once
     // instead of waiting alongside this one and starting the same services.
     // A stopping session releases its claim as it starts stopping, so its cleanups are waited

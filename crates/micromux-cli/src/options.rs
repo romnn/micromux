@@ -70,7 +70,11 @@ pub struct Options {
     )]
     pub log_level: Option<tracing::metadata::Level>,
 
-    #[arg(long = "log-file", env = "MICROMUX_LOG_FILE", help = "Log file")]
+    #[arg(
+        long = "log-file",
+        env = "MICROMUX_LOG_FILE",
+        help = "Append logs to this file"
+    )]
     pub log_file: Option<PathBuf>,
 
     #[arg(

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **On Linux, an MCP server that was already running before an upgrade can still start sessions, and a
+  running session can still start the proxy.** Both start the version they run themselves. Processes
+  started this way are named `exe`, not `micromux`, in `pgrep`, `killall` and `top`.
+- **`--log-file` and `MICROMUX_LOG_FILE` append to the file.** A session's log is no longer deleted
+  by the proxy or another micromux process that logs to the same file.
+- **`micromux ctl … | head` ends quietly instead of with a crash report.**
 - **`env_file` reads escaped dollars, multi-line values and comments after an empty value.**
   `"pa\$word"` is `pa$word`, a quoted value may span lines, and a file that `micromux env --file`
   wrote reads back unchanged. Some values now read differently: `KEY= # note` and `KEY= #fff` are
