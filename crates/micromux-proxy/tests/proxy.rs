@@ -706,6 +706,32 @@ async fn upgrades_become_tunnels() -> eyre::Result<()> {
     Ok(())
 }
 
+/// A server told to listen on `localhost` may take the IPv6 loopback address alone.
+#[tokio::test]
+async fn a_route_reaches_a_server_on_the_ipv6_loopback() -> eyre::Result<()> {
+    let proxy = start_proxy(Duration::from_secs(60)).await?;
+    let held = test_ports::hold_port()?;
+    let upstream = TcpListener::bind(("::1", held.port)).await?;
+    let server = answer_once(upstream, "ipv6");
+    let _registrar = Registrar::start(
+        proxy.paths.clone(),
+        registration("one", &[("app", held.port, None)]),
+        proxy.port,
+        None,
+        &CancellationToken::new(),
+    )
+    .await?;
+
+    let response = get(proxy.port, "app.one.localhost").await?;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert!(response.ends_with("ipv6"), "{response}");
+
+    server.await??;
+    proxy.shutdown.cancel();
+    proxy.task.await??;
+    Ok(())
+}
+
 /// Unknown local hosts list the live sessions, other hostnames get a page without them, and a
 /// route whose upstream is down names its session and service.
 #[tokio::test]

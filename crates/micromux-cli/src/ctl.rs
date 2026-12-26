@@ -238,7 +238,7 @@ fn print_session(out: &mut impl Write, session: &micromux::SessionSummary) -> st
             };
             writeln!(
                 out,
-                "    - {} -> 127.0.0.1:{}{stripped}{service}",
+                "    - {} -> localhost:{}{stripped}{service}",
                 route.url, route.port
             )?;
         }

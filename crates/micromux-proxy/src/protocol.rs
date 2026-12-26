@@ -236,7 +236,7 @@ pub struct RouteTarget {
     /// path always starts with `/`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub strip_prefix: bool,
-    /// Upstream port on 127.0.0.1.
+    /// Upstream port on `127.0.0.1` or `[::1]`.
     pub port: u16,
     /// The service listening on the port, named on error pages.
     #[serde(default, skip_serializing_if = "Option::is_none")]

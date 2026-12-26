@@ -28,6 +28,8 @@
   socket moved to `/tmp/micromux-<uid>/`, where this version does not find a session that an older
   one started. Stop such sessions before you upgrade, or end them afterwards by the pid that a new
   start names, and restart running MCP servers.
+- **A route reaches a server that listens only on `[::1]`**, as a dev server told to listen on
+  `localhost` may do on macOS.
 
 ## v0.5.4
 

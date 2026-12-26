@@ -6,7 +6,8 @@
 //! byte tunnel once the upstream answers `101 Switching Protocols`.
 
 use std::convert::Infallible;
-use std::net::Ipv4Addr;
+use std::io;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -71,12 +72,8 @@ async fn handle(mut request: Request<Incoming>, port: u16, shared: &Shared) -> R
     };
 
     // Connect upstream
-    let stream = match tokio::time::timeout(
-        CONNECT_TIMEOUT,
-        TcpStream::connect((Ipv4Addr::LOCALHOST, target.port)),
-    )
-    .await
-    {
+    let connect = connect_to_localhost(target.port);
+    let stream = match tokio::time::timeout(CONNECT_TIMEOUT, connect).await {
         Ok(Ok(stream)) => stream,
         Ok(Err(err)) => return bad_gateway(&err.to_string()),
         Err(_) => return bad_gateway("the connection timed out"),
@@ -155,6 +152,20 @@ async fn no_route(host: &str, path: &str, port: u16, shared: &Shared) -> Respons
         StatusCode::NOT_FOUND,
         pages::not_found(host, path, &sessions, &shared.facts()),
     )
+}
+
+/// Connects to whichever loopback address the server on `port` took for `localhost`.
+///
+/// # Errors
+///
+/// Returns why the IPv4 address refused when neither accepts, since a host may have no IPv6.
+async fn connect_to_localhost(port: u16) -> io::Result<TcpStream> {
+    match TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await {
+        Err(err) => TcpStream::connect((Ipv6Addr::LOCALHOST, port))
+            .await
+            .map_err(|_| err),
+        connected => connected,
+    }
 }
 
 /// The origin-form target the upstream receives for `uri`: its path and query, with `strip`
