@@ -168,7 +168,7 @@ dotenv:
 
 - The session owns the file. It lives in a private directory next to the session's control socket, readable by your user only, and goes away when the session stops.
 - Every call rewrites the same path with the environment as it is now, replacing the file in one step, so a reader never sees half of it.
-- Each value is double-quoted, with quotes, backslashes, newlines, and `$` written as `\"`, `\\`, `\n`, and `\$`, so godotenv (go-task), Docker Compose, and dotenvy all read it back literally and expand nothing. godotenv misreads a double-quoted value that ends in `"`, so such a value is single-quoted instead.
+- Each value is double-quoted, with quotes, backslashes, newlines, and `$` written as `\"`, `\\`, `\n`, and `\$`, so godotenv (go-task), Docker Compose, dotenvy, and micromux's own `env_file` all read it back literally and expand nothing. godotenv misreads a double-quoted value that ends in `"`, so such a value is single-quoted instead.
 - An environment the file cannot carry exactly fails the command, which names the variables but never their values, and leaves the file as it was: a key that is not a shell variable name, or a value no quoting carries through all three readers, one that ends in a backslash, or ends in `"` and contains `'` or a carriage return before a line feed. Leaving such a variable out would let the tool take its value from the next file it loads instead.
 - It needs a session started by this micromux or a later one, protocol 3.20.
 

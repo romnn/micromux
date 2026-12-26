@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **`env_file` reads escaped dollars, multi-line values and comments after an empty value.**
+  `"pa\$word"` is `pa$word`, a quoted value may span lines, and a file that `micromux env --file`
+  wrote reads back unchanged. Some values now read differently: `KEY= # note` and `KEY= #fff` are
+  empty, `"\$5"` is `$5`, and `\"` never closes a value, so write `"C:\data\\"` or `'C:\data\'`.
 - **The proxy lists the live sessions only on `localhost` and the names under it, on a loopback
   address, and on a live session's domain and the names under it.** Any other hostname gets a plain
   404.
