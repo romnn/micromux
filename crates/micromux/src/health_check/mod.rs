@@ -681,15 +681,17 @@ mod tests {
         // `bash` runs this stand-in for the shim as `__shim` from the probe's working directory:
         // it reports the start over its channel, records its pid once the report went out, and
         // exits on its channel's end of file.
-        // It writes down each step on the channel that succeeded, so a shim that never had a
-        // working channel cannot pass for one that stopped on its end.
+        // It writes down that its report succeeded, so a shim that never had a working channel cannot
+        // pass for one that stopped on its end.
+        // A failed read is an end too, as for the shim: a report that nobody read resets the channel.
         std::fs::write(
             dir.0.join("__shim"),
             indoc::indoc! {r#"
                 for fd; do :; done
                 printf '\001\000\000\000\000' >&"$fd" && echo reported > channel
                 echo $$ > shim-pid
-                cat <&"$fd" > /dev/null && echo closed >> channel
+                cat <&"$fd" > /dev/null
+                echo closed >> channel
             "#},
         )?;
 
