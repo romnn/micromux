@@ -502,12 +502,8 @@ async fn run() -> Result<(), Error> {
         printer,
     } = load_config(&options, color_choice).await?;
     // Settle the TUI's settings before any service starts, so a broken user config stops nothing.
-    let mouse = ui_settings::mouse_options(
-        options.ui_setting_flags(),
-        Some(&config.config.ui_config),
-        &printer,
-    )
-    .await?;
+    let view_options =
+        ui_settings::view_options(&options, Some(&config.config.ui_config), &printer).await?;
 
     let Supervisor { mux, routes, claim } = start_supervisor(
         &project,
@@ -537,10 +533,7 @@ async fn run() -> Result<(), Error> {
         micromux_tui::SessionSource::Local(source),
         Some(input),
         shutdown.clone(),
-        micromux_tui::ViewOptions {
-            pretty_json: config.config.ui_config.pretty_json_logs && !options.no_pretty_json_logs,
-            mouse,
-        },
+        view_options,
     );
 
     let tui_handle = tokio::task::spawn(async move { tui.render().await });

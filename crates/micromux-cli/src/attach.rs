@@ -34,12 +34,8 @@ pub(crate) async fn run(options: &Options, raw_session: Option<&str>) -> Result<
     let printer = crate::DiagnosticsPrinter::new(
         options.color_choice.unwrap_or(termcolor::ColorChoice::Auto),
     );
-    let mouse = crate::ui_settings::mouse_options(
-        options.ui_setting_flags(),
-        project_ui.as_ref(),
-        &printer,
-    )
-    .await?;
+    let view_options =
+        crate::ui_settings::view_options(options, project_ui.as_ref(), &printer).await?;
 
     let shutdown = micromux::CancellationToken::new();
     crate::spawn_shutdown_handler(shutdown.clone());
@@ -48,10 +44,7 @@ pub(crate) async fn run(options: &Options, raw_session: Option<&str>) -> Result<
         micromux_tui::SessionSource::Remote(remote),
         Some(terminal),
         shutdown,
-        micromux_tui::ViewOptions {
-            pretty_json: !options.no_pretty_json_logs,
-            mouse,
-        },
+        view_options,
     );
     Ok(app.render().await?)
 }

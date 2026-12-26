@@ -23,7 +23,6 @@ use crate::source::AttachmentStatus;
 use crate::timeline::Timeline;
 
 const CHANGE_CHANNEL_CAPACITY: usize = 1024;
-const REMOTE_LOG_TAIL: usize = 200;
 const INITIAL_RECONNECT_DELAY: Duration = Duration::from_millis(250);
 const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(5);
 /// Connected lifetime after which a reconnect is stable enough to reset its backoff.
@@ -276,7 +275,7 @@ impl RemoteSource {
             lines: entry
                 .logs
                 .iter()
-                .filter(|line| line.seq > after)
+                .skip(entry.logs.partition_point(|line| line.seq <= after))
                 .cloned()
                 .collect(),
         })
@@ -386,7 +385,14 @@ impl RemoteSource {
     /// Mirrors `lines` as the newest log records of service `id`, as a refresh would.
     pub(crate) fn mirror_logs(&self, id: &str, lines: Vec<LogLine>) {
         if let Some(entry) = self.store.write().services.get_mut(id) {
-            append_log_page(entry, lines);
+            let first = lines.first().map(|line| line.seq);
+            let after = first.map_or(entry.next_log_seq, |seq| seq.saturating_sub(1));
+            let page = LogPage {
+                lines,
+                truncated: false,
+                first_retained_seq: entry.first_retained_seq.or(first),
+            };
+            apply_log_page(entry, after, page);
         }
     }
 
@@ -895,7 +901,9 @@ fn reconcile_services(
                 .clear_logs_after_generation
                 .is_some_and(|generation| snapshot.run_generation > generation)
             {
-                replace_log_tail(&mut entry, Vec::new());
+                entry.logs.clear();
+                entry.next_log_seq = 0;
+                entry.first_retained_seq = None;
                 entry.clear_logs_after_generation = None;
                 needs_hydration.push(id.clone());
             }
@@ -933,69 +941,53 @@ async fn refresh_logs<C: RequestConnection>(
     else {
         return Ok(());
     };
-    let after = (cursor > 0).then(|| cursor.saturating_sub(1));
-    let Some((mut lines, mut truncated, first_retained_seq)) =
-        request_log_page(request, service_id, after).await?
-    else {
-        store.write().services.shift_remove(service_id);
-        return Ok(());
-    };
-
-    let must_retail = cursor > 0
-        && first_retained_seq.is_some_and(|first| {
-            first > cursor.saturating_add(1) || (lines.is_empty() && first > cursor)
-        });
-    if must_retail {
-        let Some((tail, _, _)) = request_log_page(request, service_id, None).await? else {
-            store.write().services.shift_remove(service_id);
-            return Ok(());
-        };
-        if let Some(entry) = store.write().services.get_mut(service_id) {
-            replace_log_tail(entry, tail);
-        }
-        return Ok(());
-    }
-
+    // The newest record is read again, since the session may have redrawn it in place.
+    let mut after = cursor.saturating_sub(1);
     loop {
-        if let Some(entry) = store.write().services.get_mut(service_id) {
-            append_log_page(entry, lines);
-        } else {
-            return Ok(());
-        }
-        if !truncated {
-            return Ok(());
-        }
-        let next = store
-            .read()
-            .services
-            .get(service_id)
-            .map_or(0, |entry| entry.next_log_seq);
-        let Some((next_lines, next_truncated, _)) =
-            request_log_page(request, service_id, Some(next)).await?
-        else {
+        let Some(page) = request_log_page(request, service_id, after).await? else {
             store.write().services.shift_remove(service_id);
             return Ok(());
         };
-        if next_lines.is_empty() && next_truncated {
+        if page.truncated && page.lines.is_empty() {
             return Err(ControlError::Unexpected(
                 "truncated FollowLogs response did not advance its cursor".to_string(),
             ));
         }
-        lines = next_lines;
-        truncated = next_truncated;
+        let truncated = page.truncated;
+        let read_to = {
+            let mut store = store.write();
+            let Some(entry) = store.services.get_mut(service_id) else {
+                return Ok(());
+            };
+            apply_log_page(entry, after, page);
+            entry.next_log_seq
+        };
+        if !truncated {
+            return Ok(());
+        }
+        after = read_to;
     }
+}
+
+/// What the session retains of a service's log after a sequence, or the oldest part of it.
+struct LogPage {
+    lines: Vec<LogLine>,
+    /// Whether more records follow `lines`.
+    truncated: bool,
+    /// The oldest sequence the session retains, or `None` while its log is empty.
+    first_retained_seq: Option<u64>,
 }
 
 async fn request_log_page<C: RequestConnection>(
     request: &mut C,
     service_id: &str,
-    after: Option<u64>,
-) -> Result<Option<(Vec<LogLine>, bool, Option<u64>)>, ControlError> {
+    after: u64,
+) -> Result<Option<LogPage>, ControlError> {
     match request
         .request(Request::FollowLogs {
             service: service_id.to_string(),
             run_generation: None,
-            after,
+            after: Some(after),
         })
         .await?
     {
@@ -1003,7 +995,11 @@ async fn request_log_page<C: RequestConnection>(
             lines,
             truncated,
             first_retained_seq,
-        } => Ok(Some((lines, truncated, first_retained_seq))),
+        } => Ok(Some(LogPage {
+            lines,
+            truncated,
+            first_retained_seq,
+        })),
         Response::Error {
             code: ErrorCode::UnknownService,
             ..
@@ -1012,37 +1008,29 @@ async fn request_log_page<C: RequestConnection>(
     }
 }
 
-fn append_log_page(entry: &mut MirrorEntry, lines: Vec<LogLine>) {
+/// Adds `page`, which replaces the newest record when it was read again, and drops the records
+/// that the session dropped.
+fn apply_log_page(entry: &mut MirrorEntry, after: u64, page: LogPage) {
+    let LogPage {
+        lines,
+        first_retained_seq,
+        ..
+    } = page;
+    let newest = entry.logs.pop_back_if(|line| line.seq > after);
     for mut line in lines {
-        if entry
-            .logs
-            .back()
-            .is_some_and(|current| current.seq == line.seq)
-        {
-            // A live screen redrawn in place stays at the time of its first frame, even from a
-            // session too old to keep that time itself.
-            if let Some(first_frame) = entry.logs.pop_back() {
-                line.timestamp_unix_ms = first_frame.timestamp_unix_ms;
-            }
-            entry.logs.push_back(line);
-        } else if line.seq > entry.next_log_seq {
-            entry.logs.push_back(line);
+        // A live screen redrawn in place stays at the time of its first frame, even from a
+        // session too old to keep that time itself.
+        if let Some(first_frame) = newest.as_ref().filter(|newest| newest.seq == line.seq) {
+            line.timestamp_unix_ms = first_frame.timestamp_unix_ms;
         }
-        if let Some(last) = entry.logs.back() {
-            entry.next_log_seq = entry.next_log_seq.max(last.seq);
-        }
+        entry.next_log_seq = entry.next_log_seq.max(line.seq);
+        entry.logs.push_back(line);
     }
-    while entry.logs.len() > REMOTE_LOG_TAIL {
-        entry.logs.pop_front();
-    }
-    entry.first_retained_seq = entry.logs.front().map(|line| line.seq);
-}
-
-fn replace_log_tail(entry: &mut MirrorEntry, lines: Vec<LogLine>) {
-    entry.logs.clear();
-    entry.next_log_seq = 0;
-    entry.first_retained_seq = None;
-    append_log_page(entry, lines);
+    let dropped = entry
+        .logs
+        .partition_point(|line| first_retained_seq.is_none_or(|first| line.seq < first));
+    entry.logs.drain(..dropped);
+    entry.first_retained_seq = first_retained_seq;
 }
 
 async fn refresh_health<C: RequestConnection>(
@@ -1573,13 +1561,15 @@ mod tests {
         let mut entry = entry_with_log(1, "frame one");
         let first = entry.logs.front().map(|line| line.timestamp_unix_ms);
 
-        append_log_page(
-            &mut entry,
-            vec![LogLine {
+        let page = LogPage {
+            lines: vec![LogLine {
                 timestamp_unix_ms: first.unwrap_or_default() + 1_000,
                 ..line(1, "frame two")
             }],
-        );
+            truncated: false,
+            first_retained_seq: Some(1),
+        };
+        apply_log_page(&mut entry, 0, page);
 
         let lines = entry.logs.iter().collect::<Vec<_>>();
         assert_eq!(lines.len(), 1);
@@ -1630,80 +1620,49 @@ mod tests {
         }
     }
 
+    /// The mirror holds every record the session retains, read page by page from the oldest one,
+    /// and drops the ones the session dropped.
     #[tokio::test]
-    async fn discontinuity_clears_the_cache_and_retails() -> eyre::Result<()> {
-        let store = store_with(entry_with_log(10, "old"));
+    async fn the_mirror_holds_what_the_session_retains() -> eyre::Result<()> {
+        let logs = |seqs: std::ops::RangeInclusive<u64>, truncated, first| Response::Logs {
+            lines: seqs.map(|seq| line(seq, "text")).collect(),
+            truncated,
+            first_retained_seq: Some(first),
+        };
+        let mut entry = entry_with_log(1, "text");
+        entry.logs.clear();
+        entry.next_log_seq = 0;
+        let store = store_with(entry);
         let mut request = ScriptedConnection::new([
-            Response::Logs {
-                lines: vec![line(15, "first retained"), line(16, "incremental")],
-                truncated: false,
-                first_retained_seq: Some(15),
-            },
-            Response::Logs {
-                lines: vec![line(20, "tail"), line(21, "latest")],
-                truncated: false,
-                first_retained_seq: Some(20),
-            },
+            logs(1..=2000, true, 1),
+            logs(2001..=2500, false, 1),
+            logs(2500..=2600, false, 1601),
+            // The mirror fell behind: the session dropped records it never saw.
+            logs(3001..=3100, false, 3001),
         ]);
+        let mirrored = || {
+            let store = store.read();
+            let logs = &store.services["svc"].logs;
+            let [oldest, newest] =
+                [logs.front(), logs.back()].map(|line| line.map(|line| line.seq));
+            (oldest, newest, logs.len())
+        };
 
         refresh_logs(&mut request, &store, "svc").await?;
-
-        let source = source_for(store);
-        let logs = source
-            .logs_since("svc", 10)
-            .ok_or_eyre("the service is mirrored")?;
-        assert_eq!(logs.first_retained_seq, Some(20));
-        assert_eq!(
-            logs.lines
-                .iter()
-                .map(|line| (line.seq, line.line.as_str()))
-                .collect::<Vec<_>>(),
-            vec![(20, "tail"), (21, "latest")]
-        );
-        assert!(matches!(
-            request.requests.get(1),
-            Some(Request::FollowLogs { after: None, .. })
-        ));
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn empty_incremental_page_clears_the_cache_and_retails() -> eyre::Result<()> {
-        let store = store_with(entry_with_log(10, "old incarnation"));
-        let mut request = ScriptedConnection::new([
-            Response::Logs {
-                lines: Vec::new(),
-                truncated: false,
-                first_retained_seq: Some(11),
-            },
-            Response::Logs {
-                lines: vec![line(11, "new line")],
-                truncated: false,
-                first_retained_seq: Some(11),
-            },
-        ]);
-
+        assert_eq!(mirrored(), (Some(1), Some(2500), 2500));
         refresh_logs(&mut request, &store, "svc").await?;
+        assert_eq!(mirrored(), (Some(1601), Some(2600), 1000));
+        refresh_logs(&mut request, &store, "svc").await?;
+        assert_eq!(mirrored(), (Some(3001), Some(3100), 100));
 
-        let source = source_for(store);
-        let logs = source
-            .logs_since("svc", 0)
-            .ok_or_eyre("the service is mirrored")?;
-        assert_eq!(logs.first_retained_seq, Some(11));
+        let after = request.requests.iter().map(|request| match request {
+            Request::FollowLogs { after, .. } => *after,
+            _ => None,
+        });
         assert_eq!(
-            logs.lines
-                .iter()
-                .map(|line| (line.seq, line.line.as_str()))
-                .collect::<Vec<_>>(),
-            vec![(11, "new line")]
+            after.collect::<Vec<_>>(),
+            [Some(0), Some(2000), Some(2499), Some(2599)]
         );
-        assert!(matches!(
-            request.requests.as_slice(),
-            [
-                Request::FollowLogs { after: Some(9), .. },
-                Request::FollowLogs { after: None, .. }
-            ]
-        ));
         Ok(())
     }
 

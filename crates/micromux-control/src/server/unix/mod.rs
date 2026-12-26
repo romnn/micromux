@@ -1198,7 +1198,7 @@ fn follow_logs(
             first_retained_seq,
             lines,
             ..
-        }) = reader.logs_since(service, cursor)
+        }) = reader.logs_since(service, cursor, Some(MAX_LOG_TAIL + 1))
         else {
             return unknown_service(service);
         };

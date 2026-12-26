@@ -262,8 +262,8 @@ pub fn parse_ui_section(raw: &str) -> Result<UiConfig, ConfigError> {
 /// User-interface related configuration.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct UiConfig {
-    /// Optional desired UI width.
-    pub width: Option<Spanned<usize>>,
+    /// The width the TUI's sidebar starts with, in columns.
+    pub width: Option<Spanned<u16>>,
     /// Render structured JSON logs as compact colored log lines in the TUI.
     pub pretty_json_logs: bool,
     /// What the TUI may do with the mouse; the parts this config leaves open come from the user

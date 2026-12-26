@@ -13,6 +13,7 @@ use micromux::LogStreamId;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 
+use crate::cells::str_cells;
 use crate::render::log_view::RenderedLineIndex;
 
 /// Which record a line comes from, which stays the same however the records around it change.
@@ -654,16 +655,42 @@ fn write_color(out: &mut String, color: Color, base: u8) {
 /// The character [`parse_carried`] reads the style a record leaves set from.
 const CARRY_PROBE: &str = "x";
 
-/// `text` with its ANSI colors parsed, or stripped of them when it cannot be parsed.
-fn parse_ansi(text: &str) -> Text<'static> {
-    text.into_text().unwrap_or_else(|err| {
+/// `text` with its ANSI colors parsed, or stripped of them when it cannot be parsed, and its tabs
+/// expanded.
+pub(crate) fn parse_ansi(text: &str) -> Text<'static> {
+    let mut parsed = text.into_text().unwrap_or_else(|err| {
         tracing::error!(
             ?err,
             input_bytes = text.len(),
-            "failed to sanitize log buffer"
+            "failed to sanitize output of a service"
         );
         strip_ansi_escapes::strip_str(text).into()
-    })
+    });
+    if text.contains('\t') {
+        parsed.lines.iter_mut().for_each(expand_tabs);
+    }
+    parsed
+}
+
+/// Turns each tab of `line` into the spaces up to the next multiple of eight columns, as a
+/// terminal draws it; ratatui draws no control character.
+fn expand_tabs(line: &mut Line<'static>) {
+    const TAB_COLUMNS: usize = 8;
+
+    let mut column = 0;
+    for span in &mut line.spans {
+        let mut expanded = String::with_capacity(span.content.len());
+        for (index, text) in span.content.split('\t').enumerate() {
+            if index > 0 {
+                let spaces = TAB_COLUMNS - column % TAB_COLUMNS;
+                expanded.extend(std::iter::repeat_n(' ', spaces));
+                column += spaces;
+            }
+            expanded.push_str(text);
+            column += str_cells(text);
+        }
+        span.content = expanded.into();
+    }
 }
 
 #[cfg(test)]
@@ -691,6 +718,30 @@ mod tests {
         assert_eq!(left_set.fg, None);
         let (lines, _) = parse_carried("", Style::default());
         assert_eq!(lines, vec![Line::default()]);
+    }
+
+    /// Tabs reach the next multiple of eight columns, whatever the colors and the width of the
+    /// characters before them, on every line of a record.
+    #[test]
+    fn tabs_reach_the_next_tab_stop() {
+        let text = |line: &Line<'_>| {
+            let spans = line.spans.iter().map(|span| span.content.as_ref());
+            spans.collect::<String>()
+        };
+        for (record, drawn) in [
+            ("ok  \tpkg/one\t0.012s", "ok      pkg/one 0.012s"),
+            ("\tat main.go:7", "        at main.go:7"),
+            ("12345678\tx", "12345678        x"),
+            ("\x1b[32mok\x1b[0m\t界\tx", "ok      界      x"),
+        ] {
+            let (lines, _) = parse_carried(record, Style::default());
+            assert_eq!(lines.iter().map(text).collect::<Vec<_>>(), [drawn]);
+        }
+        let (lines, _) = parse_carried("a\tb\nc\td", Style::default());
+        assert_eq!(
+            lines.iter().map(text).collect::<Vec<_>>(),
+            ["a       b", "c       d"]
+        );
     }
 
     /// Records parsed one after another draw what parsing them as one text draws, as a terminal
