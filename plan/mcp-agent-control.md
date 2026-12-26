@@ -556,8 +556,8 @@ no domain reducer remains in `micromux-tui`.
 
 - **Linux:** `directories::ProjectDirs::runtime_dir()` → `$XDG_RUNTIME_DIR/micromux/`
   (already on `directories = "6"`).
-- **macOS / Windows:** `runtime_dir()` is `None`. Fall back to a per-user dir
-  (`std::env::temp_dir()/micromux-<uid>/`).
+- **macOS:** `runtime_dir()` is `None`. Fall back to a fixed per-user dir
+  (`/tmp/micromux-<uid>/`, whatever `TMPDIR` says).
 - If none resolvable — or the platform's transport is not yet implemented (e.g.
   Windows before **M1-Windows**) — warn and run with the control plane **disabled**
   (TUI still works). The binary is never half-working: control is either fully

@@ -52,7 +52,7 @@ pub use select::{
     AmbiguousSelection, LISTED_ABSENT_PROBES, ProbeReport, ResolvedSession, RuntimeDirDetail,
     SelectError, SessionSelector, SocketProbeDetail, SocketProbeDetails, SocketProbeStatus,
     config_for_target, probe_detail, resolve_selector, resolve_selector_in_runtime_dirs,
-    resolve_selector_with_statuses, session_config_path_is_under, session_matches_config_path,
+    resolve_selector_with_statuses,
 };
 pub use server::{
     ClaimError, ControlServer, EndpointGuard, ProjectClaim, SESSION_ALREADY_STARTING,

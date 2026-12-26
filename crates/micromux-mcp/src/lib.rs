@@ -370,7 +370,8 @@ struct EnsureReadyArgs {
     /// Optional session selector; omit for the current project.
     #[serde(default)]
     session: Option<String>,
-    /// Project directory or config file to start if no session is running.
+    /// Project directory or config file whose session to use, started if none is running; omit for
+    /// the current project.
     #[serde(default)]
     path: Option<String>,
     /// Maximum seconds to wait (default 60, capped at 600).
@@ -3317,11 +3318,15 @@ impl McpServer {
             .unwrap_or(DEFAULT_DIAGNOSE_TAIL)
             .clamp(1, MAX_DIAGNOSE_TAIL);
         let mut actions = Vec::new();
-        // Auto-start only for the ambient (cwd-derived) session: with an explicit selector a
-        // NoSession must propagate, or the tool could silently start and then drive a session
-        // for a different project than the one the caller named.
+        // Auto-start only without an explicit selector: with one, a NoSession must propagate, or
+        // the tool could silently start and then drive a session for a different project than the
+        // one the caller named.
         let explicit_selector = args.session.is_some();
-        let resolved = match self.discovery.resolve(&self.cwd, args.session).await {
+        let resolution = match (args.session, &args.path) {
+            (None, Some(path)) => self.discovery.resolve_project(Path::new(path)).await,
+            (session, _) => self.discovery.resolve(&self.cwd, session).await,
+        };
+        let resolved = match resolution {
             Ok(resolved) => resolved,
             Err(ToolError::NoSession(diagnostics)) if explicit_selector => {
                 return Err(error_data(ToolError::NoSession(diagnostics)));

@@ -10,7 +10,7 @@ pub(super) fn session_runtime_dirs() -> Vec<PathBuf> {
     Vec::new()
 }
 
-pub(super) fn per_user_fallback_dir() -> PathBuf {
+pub(super) fn per_user_dir() -> PathBuf {
     std::env::temp_dir().join("micromux")
 }
 

@@ -11,7 +11,7 @@ micromux exposes an **MCP server** so coding agents — Claude Code, Codex — c
 
 ## How it fits together
 
-Every running `micromux` opens a local, per-project **control endpoint** — a Unix domain socket under `$XDG_RUNTIME_DIR/micromux/`, same-user only, no network. Three clients speak to it:
+Every running `micromux` opens a local, per-project **control endpoint** — a Unix domain socket under `$XDG_RUNTIME_DIR/micromux/`, or `/tmp/micromux-<uid>/` where the system has no such directory, as on macOS; same-user only, no network. Three clients speak to it:
 
 - the **TUI**, on your keypresses;
 - the **`micromux ctl`** command, for the shell, and `micromux env` and `micromux exec`, which hand a session's environment to your own commands — see [The control plane]({{< ref "control-plane.md" >}});

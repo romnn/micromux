@@ -14,6 +14,14 @@
   before. On Windows, a code such as -1 or an access violation is no longer reported as 2147483647.
 - **An automatic restart is no longer lost when the session is busy as its backoff ends.**
 - **A cleanup that prints megabytes at once no longer holds up the service's restart.**
+- **The MCP tools and `micromux attach` no longer fall back to the session of another config in or
+  below the current directory**, such as that of a git worktree inside the main checkout. Name such
+  a session with `session` or a selector. `ensure_service_ready` with a `path` uses that project's
+  session.
+- **On macOS, a session is reachable from shells and agents with another `$TMPDIR`.** Its control
+  socket moved to `/tmp/micromux-<uid>/`, where this version does not find a session that an older
+  one started. Stop such sessions before you upgrade, or end them afterwards by the pid that a new
+  start names, and restart running MCP servers.
 
 ## v0.5.4
 

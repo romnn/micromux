@@ -181,7 +181,7 @@ fn runtime_dir_candidates() -> Vec<PathBuf> {
         push_unique(&mut candidates, directory);
     }
 
-    push_unique(&mut candidates, platform::per_user_fallback_dir());
+    push_unique(&mut candidates, platform::per_user_dir());
     candidates
 }
 
