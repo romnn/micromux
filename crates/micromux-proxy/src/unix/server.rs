@@ -12,6 +12,7 @@ use tokio_util::codec::{Framed, LinesCodec};
 use tokio_util::sync::CancellationToken;
 
 use super::listen::{self, Acquired, BindError, Bound, PortPreference};
+use super::machines;
 use super::pages::{ListedSession, ProxyFacts};
 use super::paths::ProxyPaths;
 use crate::protocol::{
@@ -35,6 +36,9 @@ pub struct ServeOptions {
     pub preference: PortPreference,
     /// How long the proxy keeps running without any registered session.
     pub idle_timeout: Duration,
+    /// Where the user config is, whose `machine` lets the proxy pass requests for other machines
+    /// on to them.
+    pub user_config: Option<PathBuf>,
 }
 
 /// Why the proxy could not run.
@@ -79,6 +83,7 @@ pub async fn serve(
         paths,
         preference,
         idle_timeout,
+        user_config,
     } = options;
     let io = |path: &PathBuf| {
         let path = path.clone();
@@ -101,7 +106,7 @@ pub async fn serve(
     let registrations = UnixListener::bind(&paths.socket).map_err(io(&paths.socket))?;
 
     let stop = shutdown.child_token();
-    let shared = Arc::new(Shared::new(port, stop.clone()));
+    let shared = Arc::new(Shared::new(port, user_config, stop.clone()));
     shared.open(&mut *shared.ports.lock().await, bound)?;
     let registration_acceptor = tokio::spawn(accept_registrations(
         registrations,
@@ -180,6 +185,7 @@ pub(crate) struct Shared {
     started_port: u16,
     /// When the proxy started, for its uptime.
     started_at: tokio::time::Instant,
+    user_config: Option<PathBuf>,
     state: Mutex<State>,
     /// The HTTP listeners by port.
     ///
@@ -290,10 +296,11 @@ fn best_route<'a>(
 }
 
 impl Shared {
-    fn new(started_port: u16, stop: CancellationToken) -> Self {
+    fn new(started_port: u16, user_config: Option<PathBuf>, stop: CancellationToken) -> Self {
         Self {
             started_port,
             started_at: tokio::time::Instant::now(),
+            user_config,
             state: Mutex::new(State {
                 sessions: HashMap::new(),
                 next_generation: 0,
@@ -453,6 +460,16 @@ impl Shared {
                 tracing::info!(port, "no session uses the port; stopped listening");
             }
         }
+    }
+
+    /// This machine's name on the user's tailnet, when the user config sets one.
+    pub(crate) async fn machine(&self) -> Option<String> {
+        machines::own_name(self.user_config.as_deref()?).await
+    }
+
+    /// Cancelled when the proxy stops.
+    pub(crate) fn stop(&self) -> CancellationToken {
+        self.stop.clone()
     }
 
     /// Finds the route serving `path` on `host`, among the sessions registered on `port`.
@@ -930,7 +947,7 @@ pub(crate) mod tests {
     }
 
     fn shared() -> Shared {
-        Shared::new(80, CancellationToken::new())
+        Shared::new(80, None, CancellationToken::new())
     }
 
     #[tokio::test]

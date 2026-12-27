@@ -193,6 +193,7 @@ pub(crate) async fn run(
                 fallback_port,
             },
             idle_timeout,
+            user_config: micromux::user_config_path(),
         },
         shutdown,
         |port| {
@@ -298,6 +299,7 @@ mod tests {
                     fallback_port: None,
                 },
                 idle_timeout: Duration::from_secs(60),
+                user_config: None,
             },
             shutdown.clone(),
             move |port| {

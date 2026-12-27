@@ -252,7 +252,12 @@ async fn start_supervisor(
     claim_policy: ClaimPolicy,
     proxy_port: Option<std::num::NonZeroU16>,
 ) -> Result<Supervisor, Error> {
-    let git_metadata = user_config::git_metadata(config.config.git_metadata, printer).await?;
+    let user = user_config::load(printer).await?;
+    let git_metadata = config
+        .config
+        .git_metadata
+        .or(user.git_metadata)
+        .unwrap_or(true);
     // Every service and healthcheck runs under the containment shim, so their process trees die
     // with this supervisor even when it is SIGKILLed.
     micromux::containment::enable(micromux::child_process::own_executable()?);
@@ -275,10 +280,13 @@ async fn start_supervisor(
     // The MCP `start_session` tool reads this line from a headless session's stderr to give the
     // session the time the wait needs.
     micromux::wait_for_previous_cleanups(config, shutdown, |wait| eprintln!("{wait}")).await?;
-    let mut session = micromux::Session::establish_with_proxy_port(
+    let mut session = micromux::Session::establish_with(
         config,
         &micromux::PortRegistry::user(),
-        proxy_port,
+        &micromux::SessionOverrides {
+            proxy_port,
+            machine: user.machine,
+        },
     )?;
     proxy::latch_port(&mut session).await?;
     let mux = build_supervisor(config, printer, session)?.with_git_metadata(git_metadata);

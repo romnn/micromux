@@ -196,9 +196,12 @@ Settings that are about you rather than a project live in your user config, `con
 | Linux and macOS | `$XDG_CONFIG_HOME/micromux/config.yaml`, by default `~/.config/micromux/config.yaml` |
 | Windows | `%APPDATA%\romnn\micromux\config\config.yaml` |
 
-It uses the same keys as a project's `micromux.yaml`, and holds only the mouse settings for now:
+It uses the same keys as a project's `micromux.yaml`, except for `machine`, which [names this machine in every hostname]({{< ref "configuration/sessions.md#several-machines" >}}):
 
 ```yaml
+machine: desktop
+git:
+  metadata: true
 ui:
   mouse: true
   copy_on_select: false

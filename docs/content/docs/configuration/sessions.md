@@ -11,7 +11,7 @@ Several checkouts of one project, such as git worktrees, can each run their own 
 ```yaml
 session:
   name: luup2          # optional; defaults to the config directory's name, slugified
-  domain: localhost    # optional; defaults to "localhost"
+  domain: localhost    # optional; defaults to "localhost", or to "<machine>.localhost" (see "Several machines")
   port_range: { start: 30000, end: 32767 }   # optional; defaults to 20000-32767
 
 allocate_ports:
@@ -127,6 +127,32 @@ routes:
 - `strip_prefix: true` removes the matched `path` before forwarding and keeps the query: `/auth/v1/token?x=1` reaches the upstream as `/token?x=1`. What remains always starts with `/`, so `/auth/v1/` arrives as `/`. The `Host` header still reaches the service unchanged. It needs a `path`.
 - A host may appear once without a path and once per distinct path. Each route has its own URL, such as `http://api.<session>.<domain>/rest/`, and its own service on error pages, in `ctl describe`, `get_session_urls`, and the TUI.
 - Path routes carry every kind of traffic the proxy forwards: plain requests, WebSocket upgrades, server-sent events, and streamed bodies. The proxy does not rewrite headers, redirects, or response bodies; a service behind a stripped prefix that builds absolute links has to know its public prefix itself.
+
+### Several machines
+
+If you work on several machines of one [Tailscale](https://tailscale.com) network, you can open a session of one machine in the browser of another. Name each machine in its [user config]({{< ref "../tui.md" >}}#user-config), after its name on the tailnet:
+
+```yaml
+# ~/.config/micromux/config.yaml on desktop
+machine: desktop
+```
+
+and let the machine's proxy take connections from the tailnet, once:
+
+```sh
+tailscale serve --bg --proxy-protocol=2 --tcp=80 tcp://localhost:80
+```
+
+Sessions on desktop then live under `<session>.desktop.localhost`, and `http://app.shop.desktop.localhost` opens there in the browser of every machine set up this way, next to that machine's own `http://app.shop.laptop.localhost`.
+
+- The services on desktop are told the long name in `MICROMUX_SESSION_DOMAIN` and `MICROMUX_HOST_SUFFIX`, so a project needs no change when it builds its URLs, allowed origins and callbacks from those. A project with fixed `*.localhost` URLs keeps calling the machine the browser runs on.
+- On desktop itself, the short `http://app.shop.localhost` redirects to the long name. A client that does not follow redirects, such as `curl` without `-L` or a WebSocket, needs the long name.
+- The machine you browse from needs its own `machine` and a running proxy, which any session with routes starts. Without a session, `micromux proxy --idle-timeout-secs 86400` keeps one running for a day.
+- The proxy asks the system's resolver for the machine and connects only over Tailscale's own network interface, on the port the request arrived on. On Linux this needs kernel 5.7 or newer. MagicDNS must be on, both proxies must use the same port, and Tailscale needs its default IPv4 and IPv6 addresses, so neither may be turned off on the machine or the tailnet.
+- Whoever your tailnet's policy lets reach the port can open every route of the machine, such as a database dashboard. `--proxy-protocol=2` marks these connections, so that nobody reaches a third machine through this one. Where `tailscaled` runs with `--tun=userspace-networking`, the policy must also deny the proxy's other ports, which reach it without the mark. It needs micromux 0.5.5 or newer.
+- Do not name a session after one of your machines: on its own machine, that session's short names win over the other machine's names.
+- A project's own `session.domain` wins over `machine`. Without `machine`, nothing changes, so teammates who share a `micromux.yaml` do not notice.
+- A running session keeps its name until you restart it.
 
 ### The proxy
 

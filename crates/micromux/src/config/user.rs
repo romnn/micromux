@@ -3,6 +3,7 @@
 //! It lives at [`user_config_path`] and uses the same keys as a project's `micromux.yaml`, so a
 //! setting reads the same in both files.
 //! A project's own value takes precedence over the user's.
+//! Only `machine` has no counterpart there, because a project is shared between machines.
 
 use std::path::PathBuf;
 
@@ -18,6 +19,10 @@ pub const USER_CONFIG_FILE_NAME: &str = "config.yaml";
 /// Settings from the user config.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UserConfig {
+    /// `machine`: this machine's name on the user's tailnet, a validated hostname label.
+    ///
+    /// Sessions whose project sets no `session.domain` get hostnames under `<machine>.localhost`.
+    pub machine: Option<String>,
     /// `git.metadata`: whether sessions fetch Git context, or `None` for the enabled default.
     pub git_metadata: Option<bool>,
     /// `ui.mouse`: what the TUI may do with the mouse, each part `None` where the file does not
@@ -70,7 +75,7 @@ fn xdg_user_config_path(
 /// # Errors
 ///
 /// Returns an error when the text is not YAML, when its root, `ui`, or `git` is not a mapping,
-/// or when a known key has a value of the wrong type.
+/// when a known key has a value of the wrong type, or when `machine` is not a hostname label.
 pub fn parse_user_config<F: Copy>(
     raw: &str,
     file_id: F,
@@ -83,12 +88,25 @@ pub fn parse_user_config<F: Copy>(
     let (_span, mapping) = expect_mapping(&root, Some("the user config must be a mapping"))?;
     super::v1::warn_unknown_keys(
         mapping,
-        &["ui", "git"],
+        &["machine", "ui", "git"],
         "user config",
         file_id,
         false,
         diagnostics,
     );
+    let machine = parse_optional::<String>(mapping.get("machine"))?;
+    if let Some(machine) = &machine
+        && !crate::session::is_hostname_label(machine)
+    {
+        return Err(ConfigError::InvalidValue {
+            message: format!(
+                "machine `{}` must be a lowercase hostname label (a-z, 0-9, inner hyphens, at most \
+                 63 characters)",
+                machine.inner
+            ),
+            span: machine.span.into(),
+        });
+    }
     let ui = mapping
         .get("ui")
         .map(|ui| expect_mapping(ui, Some("ui config must be a mapping")))
@@ -113,6 +131,7 @@ pub fn parse_user_config<F: Copy>(
     let copy_on_select = parse_optional::<bool>(ui.and_then(|ui| ui.get("copy_on_select")))?
         .map(Spanned::into_inner);
     Ok(UserConfig {
+        machine: machine.map(Spanned::into_inner),
         git_metadata: super::v1::parse_git_metadata(&root, file_id, false, diagnostics)?,
         mouse,
         copy_on_select,
@@ -186,6 +205,7 @@ mod tests {
         assert_eq!(
             config,
             UserConfig {
+                machine: None,
                 git_metadata: None,
                 mouse: MouseConfig::all(false),
                 copy_on_select: Some(true),
@@ -223,6 +243,24 @@ mod tests {
         Ok(())
     }
 
+    /// The machine name becomes part of hostnames, so only a hostname label is accepted.
+    #[test]
+    fn reads_the_machine_name() -> eyre::Result<()> {
+        let mut diagnostics = Vec::new();
+        let config = parse_user_config("machine: desktop\n", 0usize, &mut diagnostics)?;
+        assert_eq!(config.machine.as_deref(), Some("desktop"));
+        assert_eq!(diagnostics, Vec::new());
+
+        for invalid in ["Desktop", "desktop.example", "-desktop", "''", "[desktop]"] {
+            let raw = format!("machine: {invalid}\n");
+            assert!(
+                parse_user_config(&raw, 0usize, &mut diagnostics).is_err(),
+                "{raw:?}"
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn empty_files_and_sections_leave_every_setting_unset() -> eyre::Result<()> {
         let mut diagnostics = Vec::new();
@@ -252,6 +290,7 @@ mod tests {
         assert_eq!(
             config,
             UserConfig {
+                machine: None,
                 git_metadata: None,
                 mouse: MouseConfig::all(true),
                 copy_on_select: None,

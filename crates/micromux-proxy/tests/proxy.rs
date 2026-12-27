@@ -24,6 +24,13 @@ struct Proxy {
 }
 
 async fn start_proxy(idle_timeout: Duration) -> eyre::Result<Proxy> {
+    start_proxy_with_user_config(idle_timeout, None).await
+}
+
+async fn start_proxy_with_user_config(
+    idle_timeout: Duration,
+    user_config: Option<std::path::PathBuf>,
+) -> eyre::Result<Proxy> {
     let directory = tempfile::tempdir()?;
     let paths = ProxyPaths::in_dir(directory.path());
     // The kernel picks a free IPv4 port, which a parallel test may hold over IPv6; another port
@@ -41,6 +48,7 @@ async fn start_proxy(idle_timeout: Duration) -> eyre::Result<Proxy> {
                     fallback_port: None,
                 },
                 idle_timeout,
+                user_config: user_config.clone(),
             },
             shutdown.clone(),
             move |port| {
@@ -1462,6 +1470,7 @@ async fn a_stopped_proxy_frees_its_port_immediately() -> eyre::Result<()> {
             fallback_port: None,
         },
         idle_timeout: Duration::from_secs(60),
+        user_config: None,
     };
 
     // The first proxy comes up on the port and stops at once.
@@ -1493,5 +1502,82 @@ async fn a_stopped_proxy_frees_its_port_immediately() -> eyre::Result<()> {
         ),
         "{refused:?}"
     );
+    Ok(())
+}
+
+/// On a machine with a name, sessions carry it in their hostnames, and the short name without it
+/// leads there, so the page and the services it calls agree on their origins.
+#[tokio::test]
+async fn short_names_lead_to_the_names_with_the_machine() -> eyre::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let user_config = directory.path().join("config.yaml");
+    let proxy =
+        start_proxy_with_user_config(Duration::from_secs(60), Some(user_config.clone())).await?;
+    let upstream = TcpListener::bind("127.0.0.1:0").await?;
+    let _registrar = Registrar::start(
+        proxy.paths.clone(),
+        Registration {
+            session_domain: "one.desktop.localhost".to_string(),
+            ..registration("one", &[("app", upstream.local_addr()?.port(), None)])
+        },
+        proxy.port,
+        None,
+        &proxy.shutdown,
+    )
+    .await?;
+
+    // Without a machine name in the user config, the short name is unknown.
+    let response = get_target(proxy.port, "app.one.localhost", "/login?next=/a").await?;
+    assert_that!(response, starts_with("HTTP/1.1 404"));
+
+    // The proxy keeps running while the user names the machine.
+    std::fs::write(&user_config, "machine: desktop\n")?;
+    let response = get_target(proxy.port, "app.one.localhost", "/login?next=/a").await?;
+    assert_that!(response, starts_with("HTTP/1.1 307"));
+    assert_that!(
+        response,
+        contains_substring(format!(
+            "location: http://app.one.desktop.localhost:{}/login?next=/a\r\n",
+            proxy.port
+        ))
+    );
+
+    // The long name is served, and a short name without a route stays unknown.
+    let answer = answer_once(upstream, "hello");
+    let response = get(proxy.port, "app.one.desktop.localhost").await?;
+    assert_that!(response, ends_with("hello"));
+    answer.await??;
+    let response = get(proxy.port, "api.one.localhost").await?;
+    assert_that!(response, starts_with("HTTP/1.1 404"));
+    Ok(())
+}
+
+/// `tailscale serve --proxy-protocol=2` puts a header in front of a request from another machine,
+/// which the upstream never sees.
+#[tokio::test]
+async fn requests_from_other_machines_reach_the_routes() -> eyre::Result<()> {
+    let proxy = start_proxy(Duration::from_secs(60)).await?;
+    let upstream = TcpListener::bind("127.0.0.1:0").await?;
+    let _registrar = Registrar::start(
+        proxy.paths.clone(),
+        registration("one", &[("app", upstream.local_addr()?.port(), None)]),
+        proxy.port,
+        None,
+        &proxy.shutdown,
+    )
+    .await?;
+    let answer = answer_once(upstream, "hello");
+
+    // TCP over IPv4 from 100.64.0.1:50000 to 100.64.0.2:80
+    let mut request = b"\r\n\r\n\0\r\nQUIT\n\x21\x11\x00\x0c".to_vec();
+    request.extend([100, 64, 0, 1, 100, 64, 0, 2, 0xc3, 0x50, 0, 80]);
+    request.extend(b"GET / HTTP/1.1\r\nHost: app.one.localhost\r\nConnection: close\r\n\r\n");
+    let mut stream = TcpStream::connect(("127.0.0.1", proxy.port)).await?;
+    stream.write_all(&request).await?;
+    let mut response = String::new();
+    tokio::time::timeout(Duration::from_secs(5), stream.read_to_string(&mut response)).await??;
+
+    assert_that!(response, ends_with("hello"));
+    assert_that!(answer.await??, starts_with("GET / HTTP/1.1\r\n"));
     Ok(())
 }

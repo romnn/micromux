@@ -19,8 +19,10 @@ use hyper_util::rt::TokioIo;
 use tokio::net::TcpStream;
 use tokio_util::sync::CancellationToken;
 
+use super::machines::{self, Machine};
 use super::pages;
-use super::server::Shared;
+use super::proxy_protocol;
+use super::server::{Shared, Target};
 
 /// How long the proxy waits for a local upstream to accept a connection.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -28,11 +30,18 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 type Body = BoxBody<Bytes, hyper::Error>;
 
 /// Serves one downstream connection, accepted on proxy port `port`, until the client closes it.
-pub(crate) async fn serve_connection(stream: TcpStream, port: u16, shared: Arc<Shared>) {
+pub(crate) async fn serve_connection(mut stream: TcpStream, port: u16, shared: Arc<Shared>) {
     let _ = stream.set_nodelay(true);
+    let from_another_machine = match proxy_protocol::is_from_another_machine(&mut stream).await {
+        Ok(from_another_machine) => from_another_machine,
+        Err(err) => {
+            tracing::debug!(%err, "dropping a connection with an unreadable start");
+            return;
+        }
+    };
     let service = hyper::service::service_fn(move |request| {
         let shared = shared.clone();
-        async move { Ok::<_, Infallible>(handle(request, port, &shared).await) }
+        async move { Ok::<_, Infallible>(handle(request, port, from_another_machine, &shared).await) }
     });
     if let Err(err) = hyper::server::conn::http1::Builder::new()
         .serve_connection(TokioIo::new(stream), service)
@@ -43,37 +52,115 @@ pub(crate) async fn serve_connection(stream: TcpStream, port: u16, shared: Arc<S
     }
 }
 
-async fn handle(mut request: Request<Incoming>, port: u16, shared: &Shared) -> Response<Body> {
+/// Where a request is forwarded to.
+enum Upstream {
+    /// A route of a session on this machine.
+    Route(Target),
+    /// The proxy of another machine, on the port the request arrived on.
+    Machine {
+        machine: Machine,
+        port: u16,
+        /// Cancelled when this proxy stops.
+        stop: CancellationToken,
+    },
+}
+
+impl Upstream {
+    async fn connect(&self) -> io::Result<TcpStream> {
+        match self {
+            Self::Route(target) => connect_to_localhost(target.port).await,
+            Self::Machine { machine, port, .. } => machine.connect(*port).await,
+        }
+    }
+
+    /// The path prefix to remove from the request path.
+    fn stripped_prefix(&self) -> Option<&str> {
+        match self {
+            Self::Route(target) => target.path.as_deref().filter(|_| target.strip_prefix),
+            Self::Machine { .. } => None,
+        }
+    }
+
+    /// Cancelled when the connections to this upstream have to end.
+    fn cancel(&self) -> &CancellationToken {
+        match self {
+            Self::Route(target) => &target.cancel,
+            Self::Machine { stop, .. } => stop,
+        }
+    }
+
+    /// The answer when the upstream serves no response because of `error`.
+    fn bad_gateway(&self, host: &str, error: &str) -> Response<Body> {
+        match self {
+            Self::Route(target) => {
+                let route = format!("{host}{}", target.path.as_deref().unwrap_or_default());
+                html(
+                    StatusCode::BAD_GATEWAY,
+                    pages::bad_gateway(
+                        &target.session,
+                        target.service.as_deref(),
+                        &route,
+                        target.port,
+                        error,
+                    ),
+                )
+            }
+            Self::Machine { machine, port, .. } => text(
+                StatusCode::BAD_GATEWAY,
+                &format!(
+                    "the micromux proxy of {} does not answer on port {port}: {error}. Check that a \
+                     session runs there and that `tailscale serve` shares the port",
+                    machine.name,
+                ),
+            ),
+        }
+    }
+}
+
+async fn handle(
+    request: Request<Incoming>,
+    port: u16,
+    from_another_machine: bool,
+    shared: &Shared,
+) -> Response<Body> {
     let Some(host) = request_host(&request) else {
         return text(StatusCode::BAD_REQUEST, "the request names no host");
     };
-    let Some(target) = shared.lookup(port, &host, request.uri().path()) else {
-        return no_route(&host, request.uri().path(), port, shared).await;
-    };
-    let route = format!("{host}{}", target.path.as_deref().unwrap_or_default());
-    let bad_gateway = |error: &str| {
-        html(
-            StatusCode::BAD_GATEWAY,
-            pages::bad_gateway(
-                &target.session,
-                target.service.as_deref(),
-                &route,
-                target.port,
-                error,
-            ),
-        )
-    };
-    let origin_form = upstream_target(
-        request.uri(),
-        target.path.as_deref().filter(|_| target.strip_prefix),
-    );
+    let path = request.uri().path();
+    if let Some(target) = shared.lookup(port, &host, path) {
+        return forward(request, &host, Upstream::Route(target)).await;
+    }
+    if let Some(own) = shared.machine().await {
+        // A short name leaves out this machine, but its services only know the long one
+        if let Some(long) = machines::with_machine(&host, &own)
+            && shared.lookup(port, &long, path).is_some()
+        {
+            return redirect(&long, port, request.uri());
+        }
+        // A name of another machine, unless the request already came from one: a machine that may
+        // reach this one must not reach others through it.
+        if !from_another_machine && let Some(machine) = machines::find(&host, &own).await {
+            let stop = shared.stop();
+            let upstream = Upstream::Machine {
+                machine,
+                port,
+                stop,
+            };
+            return forward(request, &host, upstream).await;
+        }
+    }
+    no_route(&host, request.uri().path(), port, shared).await
+}
+
+async fn forward(mut request: Request<Incoming>, host: &str, upstream: Upstream) -> Response<Body> {
+    let bad_gateway = |error: &str| upstream.bad_gateway(host, error);
+    let origin_form = upstream_target(request.uri(), upstream.stripped_prefix());
     let Ok(origin_form) = origin_form.parse() else {
         return text(StatusCode::BAD_REQUEST, "the request target is invalid");
     };
 
     // Connect upstream
-    let connect = connect_to_localhost(target.port);
-    let stream = match tokio::time::timeout(CONNECT_TIMEOUT, connect).await {
+    let stream = match tokio::time::timeout(CONNECT_TIMEOUT, upstream.connect()).await {
         Ok(Ok(stream)) => stream,
         Ok(Err(err)) => return bad_gateway(&err.to_string()),
         Err(_) => return bad_gateway("the connection timed out"),
@@ -87,11 +174,11 @@ async fn handle(mut request: Request<Incoming>, port: u16, shared: &Shared) -> R
         Err(err) => return bad_gateway(&err.to_string()),
     };
     // The upstream connection carries the response body after this function returns; it ends
-    // with the session's registration.
-    let registration = target.cancel.clone();
+    // with the session's registration, or with this proxy for another machine.
+    let cancel = upstream.cancel().clone();
     tokio::spawn(async move {
         tokio::select! {
-            () = registration.cancelled() => {}
+            () = cancel.cancelled() => {}
             result = connection.with_upgrades() => {
                 if let Err(err) = result {
                     tracing::debug!(%err, "upstream connection ended with an error");
@@ -104,7 +191,7 @@ async fn handle(mut request: Request<Incoming>, port: u16, shared: &Shared) -> R
     let upgrade = requested_upgrade(request.headers());
     let downstream_upgrade = upgrade.is_some().then(|| hyper::upgrade::on(&mut request));
     if !request.headers().contains_key(header::HOST)
-        && let Ok(value) = HeaderValue::from_str(&host)
+        && let Ok(value) = HeaderValue::from_str(host)
     {
         request.headers_mut().insert(header::HOST, value);
     }
@@ -124,8 +211,8 @@ async fn handle(mut request: Request<Incoming>, port: u16, shared: &Shared) -> R
         && let Some(downstream) = downstream_upgrade
     {
         let protocol = response.headers().get(header::UPGRADE).cloned();
-        let upstream = hyper::upgrade::on(&mut response);
-        tokio::spawn(tunnel(downstream, upstream, target.cancel.clone()));
+        let upgraded = hyper::upgrade::on(&mut response);
+        tokio::spawn(tunnel(downstream, upgraded, upstream.cancel().clone()));
         strip_hop_by_hop(response.headers_mut());
         if let Some(protocol) = protocol {
             mark_upgrade(response.headers_mut(), protocol);
@@ -135,6 +222,27 @@ async fn handle(mut request: Request<Incoming>, port: u16, shared: &Shared) -> R
 
     strip_hop_by_hop(response.headers_mut());
     response.map(BodyExt::boxed)
+}
+
+/// Sends the browser to the same `uri` on `host`.
+///
+/// `307` keeps the method and the body, and is not cached, unlike `308`.
+fn redirect(host: &str, port: u16, uri: &hyper::Uri) -> Response<Body> {
+    let authority = if port == 80 {
+        host.to_string()
+    } else {
+        format!("{host}:{port}")
+    };
+    let location = format!("http://{authority}{}", upstream_target(uri, None));
+    let Ok(location) = HeaderValue::from_str(&location) else {
+        return text(StatusCode::BAD_REQUEST, "the request target is invalid");
+    };
+    let mut response = text(
+        StatusCode::TEMPORARY_REDIRECT,
+        &format!("this session is served at {host}"),
+    );
+    response.headers_mut().insert(header::LOCATION, location);
+    response
 }
 
 /// The answer for a hostname and path no route serves.
@@ -186,12 +294,11 @@ fn upstream_target(uri: &hyper::Uri, strip: Option<&str>) -> String {
     }
 }
 
-/// Splices an upgraded connection to its upstream until either side closes or the session's
-/// registration ends.
+/// Splices an upgraded connection to its upstream until either side closes or `cancel` fires.
 async fn tunnel(
     downstream: hyper::upgrade::OnUpgrade,
     upstream: hyper::upgrade::OnUpgrade,
-    registration: CancellationToken,
+    cancel: CancellationToken,
 ) {
     let (downstream, upstream) = match tokio::try_join!(downstream, upstream) {
         Ok(upgraded) => upgraded,
@@ -203,7 +310,7 @@ async fn tunnel(
     let mut downstream = TokioIo::new(downstream);
     let mut upstream = TokioIo::new(upstream);
     tokio::select! {
-        () = registration.cancelled() => {}
+        () = cancel.cancelled() => {}
         result = tokio::io::copy_bidirectional(&mut downstream, &mut upstream) => {
             if let Err(err) = result {
                 tracing::debug!(%err, "upgraded connection ended with an error");
@@ -323,7 +430,10 @@ fn with_body(status: StatusCode, content_type: &'static str, body: String) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+    use color_eyre::eyre;
     use similar_asserts::assert_eq;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
 
     #[test]
     fn hosts_are_normalized() {
@@ -337,6 +447,97 @@ mod tests {
         );
         assert_eq!(normalize_host("[::1]:80"), "[::1]");
         assert_eq!(normalize_host("localhost"), "localhost");
+    }
+
+    /// Serves one request by forwarding it to `machine` on `port`, and returns the response.
+    async fn forwarded_to(machine: Machine, port: u16) -> eyre::Result<String> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let mut client = TcpStream::connect(listener.local_addr()?).await?;
+        let (server, _) = listener.accept().await?;
+        let service = hyper::service::service_fn(move |request| {
+            let upstream = Upstream::Machine {
+                machine: machine.clone(),
+                port,
+                stop: CancellationToken::new(),
+            };
+            async move {
+                Ok::<_, Infallible>(forward(request, "app.one.desktop.localhost", upstream).await)
+            }
+        });
+        tokio::spawn(
+            hyper::server::conn::http1::Builder::new()
+                .serve_connection(TokioIo::new(server), service),
+        );
+        client
+            .write_all(
+                b"GET /a?b HTTP/1.1\r\nHost: app.one.desktop.localhost\r\nConnection: close\r\n\r\n",
+            )
+            .await?;
+        let mut response = String::new();
+        tokio::time::timeout(Duration::from_secs(5), client.read_to_string(&mut response))
+            .await??;
+        Ok(response)
+    }
+
+    /// The other machine's proxy receives the request as the browser sent it, since the name is
+    /// what it routes by.
+    #[tokio::test]
+    async fn another_machine_receives_the_original_host() -> eyre::Result<()> {
+        let peer = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let port = peer.local_addr()?.port();
+        let received = tokio::spawn(async move {
+            let (mut stream, _) = peer.accept().await?;
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(stream.read_u8().await?);
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello")
+                .await?;
+            Ok::<_, eyre::Report>(String::from_utf8(head)?)
+        });
+
+        let response = forwarded_to(desktop()?, port).await?;
+
+        assert!(response.ends_with("hello"), "{response}");
+        let head = received.await??.to_ascii_lowercase();
+        assert!(head.starts_with("get /a?b http/1.1\r\n"), "{head}");
+        assert!(
+            head.contains("host: app.one.desktop.localhost\r\n"),
+            "{head}"
+        );
+        Ok(())
+    }
+
+    /// The error names the machine and the port, so the user knows where to look.
+    #[tokio::test]
+    async fn an_unreachable_machine_is_a_bad_gateway() -> eyre::Result<()> {
+        // Bound but not listening, so the port refuses connections and nobody else can take it.
+        let refusing = tokio::net::TcpSocket::new_v4()?;
+        refusing.bind((Ipv4Addr::LOCALHOST, 0).into())?;
+        let port = refusing.local_addr()?.port();
+
+        let response = forwarded_to(desktop()?, port).await?;
+
+        assert!(response.starts_with("HTTP/1.1 502"), "{response}");
+        assert!(response.contains("proxy of desktop"), "{response}");
+        assert!(response.contains(&format!("port {port}")), "{response}");
+        Ok(())
+    }
+
+    /// A machine whose tailnet is this machine's loopback interface.
+    fn desktop() -> eyre::Result<Machine> {
+        let loopback = if cfg!(target_os = "macos") {
+            "lo0"
+        } else {
+            "lo"
+        };
+        let interface = nix::net::if_::if_nametoindex(loopback)?;
+        Ok(Machine {
+            name: "desktop".to_string(),
+            address: Ipv4Addr::LOCALHOST,
+            interface: interface.try_into()?,
+        })
     }
 
     /// Fields a client names in `Connection` describe its hop only and never reach the upstream.

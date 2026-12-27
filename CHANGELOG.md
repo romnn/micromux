@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **Open the sessions of your other machines in the browser.** With `machine: desktop` in the user
+  config, a session's hostnames read `app.<session>.desktop.localhost`, and the proxy passes the names
+  of another machine on to it over Tailscale.
 - **In input mode, arrow keys and pastes reach the service in the form it asked its terminal for.**
   The arrow keys work in `less` and curses programs, and a shell inserts several pasted lines as one
   block.

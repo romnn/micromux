@@ -181,9 +181,10 @@ pub struct SessionIdentity {
 
 impl SessionIdentity {
     /// Resolves the identity from the config, defaulting the name to the slugified basename of
-    /// the config directory.
+    /// the config directory and the domain to `<machine>.localhost`, or to [`DEFAULT_DOMAIN`]
+    /// without a `machine`.
     #[must_use]
-    pub fn resolve(settings: &SessionConfig, config_dir: &Path) -> Self {
+    pub fn resolve(settings: &SessionConfig, machine: Option<&str>, config_dir: &Path) -> Self {
         let name = settings.name.as_ref().map_or_else(
             || {
                 let directory =
@@ -196,10 +197,11 @@ impl SessionIdentity {
             },
             |name| name.inner.clone(),
         );
-        let domain = settings
-            .domain
-            .as_ref()
-            .map_or_else(|| DEFAULT_DOMAIN.to_string(), |domain| domain.inner.clone());
+        let domain = match (&settings.domain, machine) {
+            (Some(domain), _) => domain.inner.clone(),
+            (None, Some(machine)) => format!("{machine}.{DEFAULT_DOMAIN}"),
+            (None, None) => DEFAULT_DOMAIN.to_string(),
+        };
         Self { name, domain }
     }
 
@@ -288,6 +290,15 @@ pub struct Session {
     resources: Option<ResourceStore>,
 }
 
+/// What the user, rather than the project, decides about a session.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionOverrides {
+    /// Preferred proxy port, replacing the project's `proxy.port`.
+    pub proxy_port: Option<std::num::NonZeroU16>,
+    /// The user config's [`machine`](crate::UserConfig::machine).
+    pub machine: Option<String>,
+}
+
 impl Session {
     /// Resolves the session for `config`, registers it as live, and reserves its allocated ports.
     ///
@@ -310,26 +321,29 @@ impl Session {
         config: &ConfigFile<F>,
         registry: &PortRegistry,
     ) -> Result<Self, SessionError> {
-        Self::establish_with_proxy_port(config, registry, None)
+        Self::establish_with(config, registry, &SessionOverrides::default())
     }
 
-    /// Establishes a session with an optional preferred proxy port override.
+    /// Establishes a session with the user's `overrides`.
     ///
-    /// The override replaces `proxy.port` for port allocation and proxy startup.
+    /// A proxy port override replaces `proxy.port` for port allocation and proxy startup.
     /// The configured fallback still applies, and reloads compare the original config settings.
     ///
     /// # Errors
     ///
-    /// Returns the same errors as [`Self::establish`], with the override excluded from allocation.
-    pub fn establish_with_proxy_port<F>(
+    /// Returns the same errors as [`Self::establish`], with a proxy port override excluded from
+    /// allocation.
+    pub fn establish_with<F>(
         config: &ConfigFile<F>,
         registry: &PortRegistry,
-        proxy_port: Option<std::num::NonZeroU16>,
+        overrides: &SessionOverrides,
     ) -> Result<Self, SessionError> {
         let settings = config.config.session.clone();
-        let identity = SessionIdentity::resolve(&settings, &config.config_dir);
-        let proxy_port =
-            proxy_port.map_or_else(|| settings.proxy.port(), std::num::NonZeroU16::get);
+        let machine = overrides.machine.as_deref();
+        let identity = SessionIdentity::resolve(&settings, machine, &config.config_dir);
+        let proxy_port = overrides
+            .proxy_port
+            .map_or_else(|| settings.proxy.port(), std::num::NonZeroU16::get);
         let Some(config_path) = config.config_path.as_deref() else {
             let has_resource = config
                 .config
@@ -390,10 +404,11 @@ impl Session {
     /// A name whose persisted port is not its preferred one is provisional too, showing the
     /// preferred port the next start tries first; other sessions' records are not consulted.
     /// Every other provisional port comes from the port range.
+    /// The user's [`SessionOverrides`] are left out, since validation judges the project's config.
     /// Crate-private because a preview holds no reservation and must never run services.
     pub(crate) fn preview<F>(config: &ConfigFile<F>, registry: &PortRegistry) -> Self {
         let settings = config.config.session.clone();
-        let identity = SessionIdentity::resolve(&settings, &config.config_dir);
+        let identity = SessionIdentity::resolve(&settings, None, &config.config_dir);
         let persisted = config
             .config_path
             .as_deref()
@@ -762,11 +777,11 @@ mod tests {
         let config = session_config(indoc::indoc! {r"
                 session: { port_range: { start: 40000, end: 40999 } }
                 allocate_ports: [WEB]"})?;
-        let mut session = Session::establish_with_proxy_port(
-            &config,
-            &registry,
-            std::num::NonZeroU16::new(40000),
-        )?;
+        let overrides = SessionOverrides {
+            proxy_port: std::num::NonZeroU16::new(40000),
+            machine: None,
+        };
+        let mut session = Session::establish_with(&config, &registry, &overrides)?;
 
         assert!(session.ports().values().all(|port| *port != 40000));
         assert_eq!(session.proxy_preference(), (40000, None));
@@ -778,6 +793,37 @@ mod tests {
         assert_eq!(
             session.environment().variables.get(PROXY_PORT_VARIABLE),
             Some(&"8181".to_string())
+        );
+        Ok(())
+    }
+
+    /// The user's machine name reaches every hostname the services are told, unless the project
+    /// picks its own domain, and nothing changes without it.
+    #[test]
+    fn the_machine_name_extends_the_default_domain() -> eyre::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let registry = PortRegistry::at(directory.path());
+        let variables = |yaml: &str, machine: Option<&str>| -> eyre::Result<Vec<Option<String>>> {
+            let overrides = SessionOverrides {
+                proxy_port: None,
+                machine: machine.map(ToString::to_string),
+            };
+            let session = Session::establish_with(&session_config(yaml)?, &registry, &overrides)?;
+            let variables = session.environment().variables;
+            Ok([SESSION_DOMAIN_VARIABLE, HOST_SUFFIX_VARIABLE]
+                .map(|name| variables.get(name).cloned())
+                .to_vec())
+        };
+        let both = |domain: &str| vec![Some(domain.to_string()), Some(domain.to_string())];
+
+        assert_eq!(variables("", None)?, both("one.localhost"));
+        assert_eq!(
+            variables("", Some("desktop"))?,
+            both("one.desktop.localhost")
+        );
+        assert_eq!(
+            variables("session: { domain: dev.test }", Some("desktop"))?,
+            both("one.dev.test")
         );
         Ok(())
     }
