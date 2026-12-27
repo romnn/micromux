@@ -66,7 +66,7 @@ impl PtyWriter {
         self.endpoint.writer.flush()
     }
 
-    pub(super) fn write_terminal_response(&mut self, data: &[u8]) -> io::Result<()> {
+    pub(super) fn write_sequence(&mut self, data: &[u8]) -> io::Result<()> {
         self.endpoint.writer.write_all(data)?;
         self.endpoint.writer.flush()
     }

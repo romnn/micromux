@@ -1,4 +1,5 @@
-use super::{LogUpdateKind, OutputStream, ProcessEvent, RunId, ServiceID, input::PreparedPtyInput};
+use super::input::{PreparedPtyInput, PtyInputKind};
+use super::{LogUpdateKind, OutputStream, ProcessEvent, RunId, ServiceID};
 use crate::{model::RunSink, service::Service};
 use parking_lot::Mutex;
 use std::collections::HashMap;
@@ -202,6 +203,22 @@ struct PtyWriter {
     events_tx: mpsc::UnboundedSender<ProcessEvent>,
     cancellation: PtyCancellation,
     endpoint: WriterEndpoint,
+    mode: SharedTermMode,
+}
+
+/// The bits of the [`TermMode`] the service put its terminal into, as the reader's emulator last
+/// saw them.
+type SharedTermMode = Arc<AtomicU32>;
+
+/// Turns the cursor keys in `keys` from their normal form into that of application cursor keys.
+fn use_application_cursor_keys(keys: &mut [u8]) {
+    for start in 0..keys.len() {
+        if let Some([0x1b, form @ b'[', b'A'..=b'D' | b'F' | b'H']) =
+            keys.get_mut(start..start.saturating_add(3))
+        {
+            *form = b'O';
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -241,6 +258,7 @@ impl PtyHandles {
         master: Box<dyn portable_pty::MasterPty + Send>,
         writer: Box<dyn Write + Send>,
         size: Arc<AtomicU32>,
+        mode: SharedTermMode,
         log_reader: &LogReaderHandle,
     ) -> Result<(Self, Terminal), Error> {
         let InputDrops {
@@ -260,6 +278,7 @@ impl PtyHandles {
                 events_tx,
                 cancellation: writer_cancellation.clone(),
                 endpoint,
+                mode,
             },
             writer_rx,
         );
@@ -366,6 +385,7 @@ fn connect(connect: Connect) -> Result<Connected, Error> {
     let (reader, log_reader) = PtyOutputReader::new(master.as_ref())?;
     let writer = open_pty_writer(master.as_ref())?;
     let size = Arc::new(AtomicU32::new(packed_size(pty_size)));
+    let mode = SharedTermMode::default();
     let (handles, terminal) = PtyHandles::new(
         InputDrops {
             service_id: service_id.clone(),
@@ -375,6 +395,7 @@ fn connect(connect: Connect) -> Result<Connected, Error> {
         master,
         writer,
         Arc::clone(&size),
+        Arc::clone(&mode),
         &log_reader,
     )?;
     spawn_log_reader_thread(LogReaderArgs {
@@ -387,6 +408,7 @@ fn connect(connect: Connect) -> Result<Connected, Error> {
         pty_rows: pty_size.rows,
         pty_cols: pty_size.cols,
         pty_size: size,
+        mode,
     });
     Ok(Connected {
         terminal,
@@ -406,8 +428,26 @@ impl PtyWriter {
             }
             match message {
                 PtyWrite::Input(input) => {
-                    let (data, kind, permit) = input.into_parts();
-                    let result = self.write_input(&data);
+                    let (mut data, kind, permit) = input.into_parts();
+                    let mode = TermMode::from_bits_truncate(self.mode.load(Ordering::Relaxed));
+                    // A paste goes between the markers that tell it from typing.
+                    let mut in_paste = false;
+                    let result = match kind {
+                        PtyInputKind::Input if mode.contains(TermMode::APP_CURSOR) => {
+                            use_application_cursor_keys(&mut data);
+                            self.write_input(&data)
+                        }
+                        PtyInputKind::Paste if mode.contains(TermMode::BRACKETED_PASTE) => {
+                            // Left out as terminals do: an Escape could begin the end marker, and
+                            // some shells take Ctrl+C as the end of the paste.
+                            data.retain(|byte| !matches!(byte, 0x1b | 0x03));
+                            self.write_input(b"\x1b[200~").and_then(|()| {
+                                in_paste = true;
+                                self.write_input(&data)
+                            })
+                        }
+                        PtyInputKind::Input | PtyInputKind::Paste => self.write_input(&data),
+                    };
                     if let Err(err) = result
                         && !self.cancellation.is_cancelled()
                     {
@@ -432,9 +472,14 @@ impl PtyWriter {
                     drop(data);
                     // ast-grep-ignore: no-explicit-drop
                     drop(permit);
+                    if in_paste {
+                        // The service would take every later key for pasted text without the end,
+                        // so this waits until it reads again, with any loss reported by now.
+                        let _ = self.write_sequence(b"\x1b[201~");
+                    }
                 }
                 PtyWrite::TerminalResponse(data) => {
-                    let _ = self.write_terminal_response(&data);
+                    let _ = self.write_sequence(&data);
                 }
             }
         }
@@ -877,6 +922,7 @@ struct LogReaderArgs {
     pty_rows: u16,
     pty_cols: u16,
     pty_size: Arc<AtomicU32>,
+    mode: SharedTermMode,
 }
 
 struct LogReaderFinishedGuard<'a> {
@@ -1030,6 +1076,7 @@ fn spawn_log_reader_thread(args: LogReaderArgs) {
             pty_rows,
             pty_cols,
             pty_size,
+            mode,
         } = args;
 
         // The scheduler reserves this run ID until acknowledgement, so every thread exit path must
@@ -1185,6 +1232,7 @@ fn spawn_log_reader_thread(args: LogReaderArgs) {
                 // The final byte of an alt-screen transition completes that sequence; switching
                 // capture first would strand the line-mode ANSI filter in its intermediate state.
                 processor.advance(&mut term, std::slice::from_ref(&b));
+                mode.store(term.mode().bits(), Ordering::Relaxed);
                 let alt_screen = term.mode().contains(TermMode::ALT_SCREEN);
                 if alt_screen != last_alt_screen {
                     last_alt_screen = alt_screen;
@@ -1332,6 +1380,17 @@ mod tests {
             }
             assert_eq!(output, b"visible");
         }
+    }
+
+    /// Every cursor key of a batch changes its form, and no other key does.
+    #[test]
+    fn application_cursor_keys_leave_other_keys_alone() {
+        let mut keys = b"\x1b[Ax\x1b[H\x1b[1;5C\x1b[3~".to_vec();
+        use_application_cursor_keys(&mut keys);
+        assert_eq!(
+            String::from_utf8_lossy(&keys),
+            "\x1bOAx\x1bOH\x1b[1;5C\x1b[3~"
+        );
     }
 
     /// Colors and spaces alone, such as a reset after the last line, are no unfinished line.

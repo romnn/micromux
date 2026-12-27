@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **In input mode, arrow keys and pastes reach the service in the form it asked its terminal for.**
+  The arrow keys work in `less` and curses programs, and a shell inserts several pasted lines as one
+  block.
 - **A prompt or another line without its newline shows within a quarter of a second**, in the TUI,
   `ctl logs` and the MCP log tools, and so does the last frame of a full-screen program. The
   finished line then takes its place.

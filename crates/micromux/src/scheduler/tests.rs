@@ -5511,6 +5511,41 @@ async fn send_input_reaches_process() -> eyre::Result<()> {
     Ok(())
 }
 
+/// A service that switched its terminal to application cursor keys and bracketed paste reads both
+/// in that form.
+#[tokio::test]
+async fn input_reaches_a_service_in_the_form_it_asked_for() -> eyre::Result<()> {
+    let mut services: ServiceMap = ServiceMap::new();
+    let read = r"stty raw -echo; printf '\033[?1h\033[?2004hready\r\n'; head -c 18 | od -An -v -tx1 | tr -d ' \n'; echo";
+    services.insert(
+        "svc".to_string(),
+        Service::new(
+            "svc",
+            Path::new("."),
+            service_config("svc", ("sh", &["-c", read])),
+        )?,
+    );
+    let harness = spawn_harness(services, None);
+    wait_for_log(&harness.reader, "svc", "ready").await;
+
+    let terminal = &harness.terminal;
+    let up = terminal.prepare_input("svc".to_string(), b"\x1b[A".to_vec())?;
+    terminal.try_send(up)?;
+    let paste = terminal.prepare_paste("svc".to_string(), b"a\nb".to_vec())?;
+    terminal.try_send(paste)?;
+    // Escape O A, then the paste between its markers
+    wait_for_log(
+        &harness.reader,
+        "svc",
+        "1b4f411b5b3230307e610a621b5b3230317e",
+    )
+    .await;
+
+    harness.shutdown.cancel();
+    harness.handle.await??;
+    Ok(())
+}
+
 /// Input bound to a run never reaches the run that replaced it; it is dropped with an event.
 #[tokio::test]
 async fn input_for_a_replaced_run_is_discarded() -> eyre::Result<()> {
