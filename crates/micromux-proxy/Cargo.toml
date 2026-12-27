@@ -44,8 +44,8 @@ hyper = { version = "1", features = ["http1", "server", "client"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
 bytes = "1"
-socket2 = "0.6"
-nix = { workspace = true, features = ["signal", "user"] }
+socket2 = { version = "0.6", features = ["all"] }
+nix = { workspace = true, features = ["net", "signal", "user"] }
 parking_lot.workspace = true
 semver.workspace = true
 

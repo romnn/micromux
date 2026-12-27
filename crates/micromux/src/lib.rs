@@ -96,7 +96,7 @@ pub use service::{
 pub use session::{
     Claim, Owner, PortRegistry, ReservationReply, ReservationState, ResourceView, Route,
     RouteError, RoutingStatus, STATE_DIR_VARIABLE, Session, SessionEnvironment, SessionError,
-    SessionIdentity, SessionStatus, SessionSummary, state_directory_override,
+    SessionIdentity, SessionOverrides, SessionStatus, SessionSummary, state_directory_override,
 };
 pub use shell::shell_join;
 pub use spec::{

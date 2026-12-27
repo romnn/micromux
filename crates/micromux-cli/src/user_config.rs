@@ -1,4 +1,4 @@
-//! Shared user configuration loading for the TUI and session metadata policy.
+//! Loading the user config, for the TUI, sessions and the proxy.
 
 use crate::{DiagnosticsPrinter, Error};
 
@@ -29,15 +29,4 @@ pub(crate) async fn load(printer: &DiagnosticsPrinter) -> Result<micromux::UserC
         printer.emit(diagnostic)?;
     }
     parsed.map_err(|_| Error::DiagnosticsEmitted)
-}
-
-/// Resolves the project override before consulting the user's default.
-pub(crate) async fn git_metadata(
-    project: Option<bool>,
-    printer: &DiagnosticsPrinter,
-) -> Result<bool, Error> {
-    match project {
-        Some(enabled) => Ok(enabled),
-        None => Ok(load(printer).await?.git_metadata.unwrap_or(true)),
-    }
 }
