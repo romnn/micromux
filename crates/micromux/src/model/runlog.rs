@@ -78,11 +78,21 @@ impl RunLogReadIndex {
     }
 }
 
+/// A record that a later update of the same thing replaces.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LiveRecord {
+    /// A line the service has not finished.
+    Line,
+    /// The live screen snapshot with this identifier.
+    Snapshot(u64),
+}
+
 pub(super) struct RunLogEntry {
     pub(super) run_generation: u64,
     pub(super) path: Option<PathBuf>,
     pub(super) last_seq: Option<u64>,
-    pub(super) live_snapshot_id: Option<u64>,
+    /// What the newest record is, while a later update may still replace it.
+    pub(super) live: Option<LiveRecord>,
     pub(super) read_index: std::sync::Arc<Mutex<RunLogReadIndex>>,
     pub(super) disk_metadata: SharedDiskRunMetadata,
 }
@@ -107,7 +117,7 @@ impl RunLogEntry {
             run_generation,
             path,
             last_seq: None,
-            live_snapshot_id: None,
+            live: None,
             read_index: std::sync::Arc::new(Mutex::new(RunLogReadIndex::default())),
             disk_metadata,
         }
@@ -121,19 +131,7 @@ impl RunLogEntry {
             path: self.path.as_ref().map(|path| path.display().to_string()),
             line_count: metadata.line_count,
             first_seq: metadata.first_seq,
-            last_seq: metadata.last_seq,
-        }
-    }
-
-    pub(super) fn append_metadata(&mut self, seq: u64) {
-        self.last_seq = Some(seq);
-    }
-
-    pub(super) fn replace_metadata(&mut self, seq: u64) {
-        if self.last_seq.is_none() {
-            self.append_metadata(seq);
-        } else {
-            self.last_seq = Some(seq);
+            last_seq: self.last_seq,
         }
     }
 
@@ -260,12 +258,12 @@ fn start_offset_for_read(
     file_len: u64,
 ) -> u64 {
     if let Some(tail) = tail {
-        let Some(last) = index.last_append_seq else {
-            return 0;
-        };
-        let tail = u64::try_from(tail).unwrap_or(u64::MAX);
-        let target = last.saturating_sub(tail);
-        return index.offset_at_or_before(target).unwrap_or(0).min(file_len);
+        // Counted in records, since the unfinished forms of a line leave gaps in the sequences.
+        let first = index.append_offsets.len().checked_sub(tail.max(1));
+        return first
+            .and_then(|first| index.append_offsets.get(first))
+            .map_or(0, |(_seq, offset)| *offset)
+            .min(file_len);
     }
     let Some(after) = after else {
         return 0;

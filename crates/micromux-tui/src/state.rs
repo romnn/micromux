@@ -210,7 +210,7 @@ impl ServiceLog {
     /// The sequence to read log records after.
     ///
     /// It re-reads the newest record seen, because the model replaces that record in place while
-    /// a terminal frame is still being drawn.
+    /// a terminal frame or a line is still being written.
     pub(crate) fn read_cursor(&self) -> u64 {
         self.cursor.saturating_sub(1)
     }
@@ -221,20 +221,21 @@ impl ServiceLog {
         if !self.dirty {
             return;
         }
-        let after = self.read_cursor();
+        let mut after = self.read_cursor();
         let mut logs = source.logs_since(id, after);
         let stream = logs.as_ref().map(|logs| logs.stream);
         if stream != self.stream {
             // The cursor counts in another stream, whose records share nothing with those read.
             self.start_afresh();
             if after > 0 {
-                logs = source.logs_since(id, 0);
+                after = 0;
+                logs = source.logs_since(id, after);
             }
         }
         self.stream = logs.as_ref().map(|logs| logs.stream);
         let first_retained = logs.as_ref().and_then(|logs| logs.first_retained_seq);
         let records = logs.map(|logs| logs.lines).unwrap_or_default();
-        self.apply_records(first_retained, &records, format);
+        self.apply_records(first_retained, after, &records, format);
     }
 
     /// Drops every line read, for the next read to take the source's records from the start.
@@ -245,13 +246,14 @@ impl ServiceLog {
         self.restarted = true;
     }
 
-    /// Merges records read after [`Self::read_cursor`] into the rendered lines.
+    /// Merges the records after sequence `after` into the rendered lines.
     ///
     /// `first_retained` is the source's oldest retained sequence, or `None` once the log is empty;
     /// lines older than it are evicted.
     fn apply_records(
         &mut self,
         first_retained: Option<u64>,
+        after: u64,
         records: &[LogLine],
         format: &LineFormat,
     ) {
@@ -268,6 +270,16 @@ impl ServiceLog {
                     self.lines.pop_front();
                 }
             }
+        }
+        // A newest record that was asked for again and did not come back was an unfinished line,
+        // whose next form comes instead.
+        if let (Some(newest), Some(next)) = (self.lines.back(), records.first())
+            && after < newest.seq
+            && newest.seq < next.seq
+        {
+            let replaced_seq = newest.seq;
+            self.lines.pop_back();
+            self.changed(replaced_seq);
         }
         for record in records {
             self.cursor = self.cursor.max(record.seq);
@@ -665,8 +677,8 @@ impl ServiceLog {
         self.changed(0);
     }
 
-    /// Merges `records` as [`Self::apply_records`] does, read from the stream read before or else
-    /// a new one.
+    /// Merges `records` as [`Self::apply_records`] does, read after the newest one read, from the
+    /// stream read before or else a new one.
     pub(crate) fn read_records(
         &mut self,
         first_retained: Option<u64>,
@@ -674,7 +686,7 @@ impl ServiceLog {
         format: &LineFormat,
     ) {
         self.stream.get_or_insert_with(LogStreamId::fresh);
-        self.apply_records(first_retained, records, format);
+        self.apply_records(first_retained, self.cursor, records, format);
     }
 }
 
@@ -720,6 +732,37 @@ mod tests {
             .iter()
             .map(|cached| (cached.seq, cached.text.as_str()))
             .collect()
+    }
+
+    /// The finished form of the newest line, an unfinished one, takes its place.
+    #[test]
+    fn a_finished_line_takes_the_place_of_its_unfinished_form() {
+        let format = LineFormat {
+            pretty_json: false,
+            timestamps: false,
+            min_level: None,
+            hidden_fields: Vec::new(),
+        };
+        let mut log = ServiceLog::default();
+        log.use_format(&format);
+        log.changed_from = None;
+
+        log.read_records(
+            Some(1),
+            &[record(1, "starting"), record(2, "name?")],
+            &format,
+        );
+        assert_eq!(cached(&log), vec![(1, "starting"), (2, "name?")]);
+        assert_eq!(log.changed_from, None);
+
+        let after = log.read_cursor();
+        let next = [record(3, "name? ada"), record(4, "hi")];
+        log.apply_records(Some(1), after, &next, &format);
+        assert_eq!(
+            cached(&log),
+            vec![(1, "starting"), (3, "name? ada"), (4, "hi")]
+        );
+        assert_eq!(log.changed_from, Some(2));
     }
 
     #[test]

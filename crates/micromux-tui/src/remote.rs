@@ -1782,6 +1782,31 @@ mod tests {
         Ok(())
     }
 
+    /// The finished form of the newest line, an unfinished one, takes its place in the mirror.
+    #[tokio::test]
+    async fn a_finished_line_replaces_its_unfinished_form_in_the_mirror() -> eyre::Result<()> {
+        let store = store_with(entry_with_log(7, "name?"));
+        let mut request = ScriptedConnection::new([Response::Logs {
+            lines: vec![line(8, "name? ada"), line(9, "hi")],
+            truncated: false,
+            first_retained_seq: Some(7),
+        }]);
+
+        refresh_logs(&mut request, &store, "svc").await?;
+
+        let logs = source_for(store)
+            .logs_since("svc", 0)
+            .ok_or_eyre("the service is mirrored")?;
+        assert_eq!(
+            logs.lines
+                .iter()
+                .map(|line| (line.seq, line.line.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(8, "name? ada"), (9, "hi")]
+        );
+        Ok(())
+    }
+
     /// Forwarded input names its service and kind, and a refusal shows in the header until the
     /// next input succeeds.
     #[tokio::test]

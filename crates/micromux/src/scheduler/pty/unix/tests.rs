@@ -1097,7 +1097,7 @@ fn hanging_up_the_terminal_closes_its_handles_and_wakes_the_reader() -> eyre::Re
     // Its cancellation signal must also become readable.
     assert!(terminal.master.is_none());
     assert!(handles.write_queue.lock().is_none());
-    assert_eq!(reader.read(&mut [0; 1])?, None);
+    assert_eq!(reader.read(&mut [0; PTY_READ_BYTES], None)?, PtyRead::Ended);
     Ok(())
 }
 

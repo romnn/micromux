@@ -222,6 +222,16 @@ pub(crate) enum Event {
 pub(crate) enum LogUpdateKind {
     /// Append a new line to the log buffer.
     Append,
+    /// A line as far as the service wrote it, which takes the place of its previous form.
+    ///
+    /// Only the visible log holds it.
+    /// Every form gets a sequence of its own, so a reader that read past one reads the next too.
+    UnfinishedLine,
+    /// A line the service finished, which takes the place of its unfinished form.
+    FinishedLine {
+        /// Whether the unfinished form showed all of it already.
+        shown: bool,
+    },
     /// Update a live snapshot line, appending it first if the target line is absent.
     LiveSnapshot {
         /// Stable identifier for the live snapshot line within one process run.

@@ -39,6 +39,8 @@ pub(crate) fn truncate_to_first_bytes(mut line: String, max_bytes: usize) -> Str
 }
 pub(super) struct MemoryLogBuffer {
     pub(super) entries: VecDeque<LogLine>,
+    /// The newest sequence evicted or cleared from the front.
+    dropped_to: u64,
     pub(super) current_bytes: usize,
     pub(super) retention: MemoryLogRetention,
 }
@@ -47,9 +49,20 @@ impl MemoryLogBuffer {
     pub(super) fn new(retention: MemoryLogRetention) -> Self {
         Self {
             entries: VecDeque::new(),
+            dropped_to: 0,
             current_bytes: 0,
             retention,
         }
+    }
+
+    /// Drops the oldest record, and returns whether there was one.
+    fn drop_oldest(&mut self) -> bool {
+        let Some(old) = self.entries.pop_front() else {
+            return false;
+        };
+        self.current_bytes = self.current_bytes.saturating_sub(old.line.len());
+        self.dropped_to = old.seq;
+        true
     }
 
     pub(super) fn push(&mut self, mut line: LogLine) {
@@ -59,24 +72,14 @@ impl MemoryLogBuffer {
         let line_len = line.line.len();
 
         if let Some(max_bytes) = self.retention.max_bytes.as_option() {
-            while self.current_bytes.saturating_add(line_len) > max_bytes {
-                let Some(old) = self.entries.pop_front() else {
-                    break;
-                };
-                self.current_bytes = self.current_bytes.saturating_sub(old.line.len());
-            }
+            while self.current_bytes.saturating_add(line_len) > max_bytes && self.drop_oldest() {}
         }
 
         self.entries.push_back(line);
         self.current_bytes = self.current_bytes.saturating_add(line_len);
 
         if let Some(max_lines) = self.retention.max_lines.as_option() {
-            while self.entries.len() > max_lines {
-                let Some(old) = self.entries.pop_front() else {
-                    break;
-                };
-                self.current_bytes = self.current_bytes.saturating_sub(old.line.len());
-            }
+            while self.entries.len() > max_lines && self.drop_oldest() {}
         }
     }
 
@@ -87,13 +90,18 @@ impl MemoryLogBuffer {
     /// Replaces the newest record with `line`, a later frame of the same live screen, which keeps
     /// the time of the first frame so it stays where it started among every service's logs.
     pub(super) fn replace_last(&mut self, mut line: LogLine) {
-        if self.entries.back().is_some_and(|last| last.seq == line.seq) {
-            if let Some(old) = self.entries.pop_back() {
-                self.current_bytes = self.current_bytes.saturating_sub(old.line.len());
-                line.timestamp_unix_ms = old.timestamp_unix_ms;
-            }
-            self.push(line);
+        if let Some(last) = self.entries.back().filter(|last| last.seq == line.seq) {
+            line.timestamp_unix_ms = last.timestamp_unix_ms;
+            self.replace_newest(line);
         }
+    }
+
+    /// Puts `line`, a later form of the newest record under a sequence of its own, in its place.
+    pub(super) fn replace_newest(&mut self, line: LogLine) {
+        if let Some(old) = self.entries.pop_back() {
+            self.current_bytes = self.current_bytes.saturating_sub(old.line.len());
+        }
+        self.push(line);
     }
 
     pub(super) fn reconfigure(&mut self, retention: MemoryLogRetention) {
@@ -107,10 +115,7 @@ impl MemoryLogBuffer {
 
     pub(super) fn clear_before_next_seq(&mut self, next_seq: u64) {
         while self.entries.front().is_some_and(|line| line.seq < next_seq) {
-            let Some(old) = self.entries.pop_front() else {
-                break;
-            };
-            self.current_bytes = self.current_bytes.saturating_sub(old.line.len());
+            self.drop_oldest();
         }
     }
 
@@ -132,8 +137,12 @@ impl MemoryLogBuffer {
         (first_retained_seq, lines)
     }
 
+    /// The sequence from which on nothing was dropped, or `None` while no record is retained.
+    ///
+    /// The oldest record's own sequence is a later one when it is a finished line whose
+    /// unfinished form came first.
     pub(super) fn first_retained_seq(&self) -> Option<u64> {
-        self.entries.front().map(|line| line.seq)
+        (!self.entries.is_empty()).then_some(self.dropped_to.saturating_add(1))
     }
 }
 
