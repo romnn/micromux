@@ -412,8 +412,10 @@ fn watch(
             Ok(Received { signal, sender }) => {
                 let from_supervisor =
                     sender.is_some_and(|sender| u32::try_from(sender) == Ok(args.supervisor));
-                // The kernel's hangup signal can name the dying supervisor as its sender on
-                // some systems, so a signal that comes with a hangup is never the stop.
+                // macOS can name a sender for the kernel's hangup signal, and nothing promises that
+                // it is the dying supervisor.
+                // So a signal that comes with a hangup is neither the stop nor meant for the
+                // command, which the hangup stops below.
                 if let Supervisor::Legacy { stop_signalled } = supervisor
                     && from_supervisor
                     && signal == args.stop_signal
@@ -424,6 +426,7 @@ fn watch(
                     && sender.is_some_and(|sender| sender != 0 && Some(sender) != own_pid)
                     && !sender.is_some_and(in_own_group)
                     && signal != Signal::SIGCHLD
+                    && !hung_up()
                 {
                     workload.signal(signal);
                 }
