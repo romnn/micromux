@@ -748,65 +748,6 @@ fn sigkilled_supervisor_hangs_up_hup_services_once() -> eyre::Result<()> {
     Ok(())
 }
 
-/// What `ps` prints for `field` of the process `pid`.
-fn ps(field: &str, pid: i32) -> eyre::Result<String> {
-    let output = Command::new("ps")
-        .args(["-o", &format!("{field}="), "-p", &pid.to_string()])
-        .output()?;
-    Ok(String::from_utf8(output.stdout)?.trim().to_string())
-}
-
-/// A service gets its stop signal when the supervisor dies, also when the hangup signal that
-/// reaches its shim names another process as its sender.
-#[test]
-fn a_hangup_that_names_another_sender_does_not_reach_the_service() -> eyre::Result<()> {
-    let directory = tempfile::tempdir()?;
-    std::fs::write(
-        directory.path().join("svc.sh"),
-        indoc::indoc! {r"
-            trap 'echo term >> stops; exit 0' TERM
-            echo $$ > svc.pid
-            while :; do sleep 0.05; done
-        "},
-    )?;
-    std::fs::write(
-        directory.path().join("micromux.yaml"),
-        indoc::indoc! {r#"
-            version: 1
-            services:
-              svc:
-                command: ["sh", "./svc.sh"]
-                stop_grace_period: 60s
-        "#},
-    )?;
-    let mut supervisor = KillGroupOnDrop(serve(Path::new(MICROMUX), directory.path())?);
-    let service = read_pid(
-        &directory.path().join("svc.pid"),
-        Instant::now() + Duration::from_secs(30),
-    )?;
-    let shim = Pid::from_raw(ps("ppid", service)?.parse()?);
-
-    // The signal waits in the paused shim until the terminal has hung up too.
-    // A shim that is not paused yet would rightly pass it on.
-    kill(shim, Signal::SIGSTOP)?;
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !ps("stat", shim.as_raw())?.starts_with('T') && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    kill(shim, Signal::SIGHUP)?;
-    supervisor.0.kill()?;
-    supervisor.0.wait()?;
-    kill(shim, Signal::SIGCONT)?;
-
-    let survivors = survivors_after(&[service], Duration::from_secs(20));
-    assert_that!(survivors, is_empty(), "survived the supervisor");
-    assert_eq!(
-        read_lines(&directory.path().join("stops"), 1, Duration::ZERO)?,
-        "term\n"
-    );
-    Ok(())
-}
-
 /// A signal another process sends to the pid Micromux shows for a service reaches the command.
 #[test]
 fn shim_forwards_signals_from_other_processes() -> eyre::Result<()> {

@@ -863,6 +863,72 @@ fn watch_a_command_exit_on_its_own() -> eyre::Result<()> {
     Ok(())
 }
 
+/// A signal that arrives as the supervisor goes does not reach the command, which is about to get
+/// its stop signal.
+#[test]
+fn a_due_stop_passes_no_signal_on() -> eyre::Result<()> {
+    let status = in_own_process("watch_a_signal_that_comes_with_a_stop")?;
+
+    assert!(status.success(), "the signal reached the command: {status}");
+    Ok(())
+}
+
+/// Watches a command whose supervisor is gone, with another process's `SIGHUP` waiting.
+///
+/// It runs only in the process of [`a_due_stop_passes_no_signal_on`].
+#[test]
+fn watch_a_signal_that_comes_with_a_stop() -> eyre::Result<()> {
+    use std::os::unix::process::ExitStatusExt as _;
+
+    if std::env::var_os(IN_OWN_PROCESS).is_none() {
+        return Ok(());
+    }
+    let mut command = std::process::Command::new("sleep");
+    command.arg("60");
+    let mut workload = Workload::spawn(&mut command, Placement::OwnGroup)?;
+    let args = ShimArgs {
+        // No process is its own parent, so the supervisor reads as gone.
+        supervisor: std::process::id(),
+        stop_signal: Signal::SIGTERM,
+        grace: Duration::from_secs(1),
+        program: OsString::from("sleep"),
+        args: Vec::new(),
+        cleanup: None,
+        carriers: Vec::new(),
+        fence: None,
+        lifecycle_fd: None,
+    };
+    let mut supervisor = Supervisor::Legacy {
+        stop_signalled: None,
+    };
+    let (sender, signals) = mpsc::channel();
+    // The init process stands for any sender but the supervisor.
+    sender.send(Received {
+        signal: Signal::SIGHUP,
+        sender: Some(1),
+    })?;
+
+    let watched = watch(&args, &mut supervisor, &mut workload, &signals);
+    workload.signal(Signal::SIGTERM);
+    let ended = workload.finish();
+
+    assert!(
+        matches!(
+            watched,
+            Watch::Stop {
+                supervisor_gone: true
+            }
+        ),
+        "the watch saw no stop"
+    );
+    // The command dies of the first signal that reaches it.
+    assert_eq!(
+        ended.and_then(|ended| ended.signal()),
+        Some(Signal::SIGTERM as i32)
+    );
+    Ok(())
+}
+
 /// A stop leaves alone a process that only the process group a descendant was seen in reaches: a
 /// group that emptied may have its number taken by an unrelated group.
 #[test]

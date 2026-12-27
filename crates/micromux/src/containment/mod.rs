@@ -28,7 +28,7 @@
 //! out whether a signal it received was the stop.
 //! A terminal-generated signal reaches the foreground group directly.
 //! Only a signal another process sends to the shim, the pid Micromux shows for the service, is
-//! forwarded to the command.
+//! forwarded to the command, and only until its stop is due.
 //! When the command exits on its own, the shim kills what the command left in its process group at
 //! once, as the owner of a direct run does, and exits with the command's status; what moved to a
 //! session of its own is left alone.
