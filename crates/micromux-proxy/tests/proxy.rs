@@ -1505,10 +1505,11 @@ async fn a_stopped_proxy_frees_its_port_immediately() -> eyre::Result<()> {
     Ok(())
 }
 
-/// On a machine with a name, sessions carry it in their hostnames, and the short name without it
-/// leads there, so the page and the services it calls agree on their origins.
+/// On a machine with a name, sessions carry it in their hostnames.
+/// The short name without it still answers tools, as the long one, and sends a browser there, so
+/// that a page and the services it calls agree on their origins.
 #[tokio::test]
-async fn short_names_lead_to_the_names_with_the_machine() -> eyre::Result<()> {
+async fn short_names_stand_for_the_names_with_the_machine() -> eyre::Result<()> {
     let directory = tempfile::tempdir()?;
     let user_config = directory.path().join("config.yaml");
     let proxy =
@@ -1532,7 +1533,18 @@ async fn short_names_lead_to_the_names_with_the_machine() -> eyre::Result<()> {
 
     // The proxy keeps running while the user names the machine.
     std::fs::write(&user_config, "machine: desktop\n")?;
-    let response = get_target(proxy.port, "app.one.localhost", "/login?next=/a").await?;
+
+    // A browser that opens a page
+    let mut browser = TcpStream::connect(("127.0.0.1", proxy.port)).await?;
+    let request = "GET /login?next=/a HTTP/1.1\r\nHost: app.one.localhost\r\nAccept: \
+                   text/html,application/xhtml+xml,*/*;q=0.8\r\nConnection: close\r\n\r\n";
+    browser.write_all(request.as_bytes()).await?;
+    let mut response = String::new();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        browser.read_to_string(&mut response),
+    )
+    .await??;
     assert_that!(response, starts_with("HTTP/1.1 307"));
     assert_that!(
         response,
@@ -1542,11 +1554,19 @@ async fn short_names_lead_to_the_names_with_the_machine() -> eyre::Result<()> {
         ))
     );
 
-    // The long name is served, and a short name without a route stays unknown.
+    // A tool that uses the short name, whose request the service receives under the long one
     let answer = answer_once(upstream, "hello");
-    let response = get(proxy.port, "app.one.desktop.localhost").await?;
+    let response = get(proxy.port, "app.one.localhost").await?;
     assert_that!(response, ends_with("hello"));
-    answer.await??;
+    assert_that!(
+        answer.await??.to_ascii_lowercase(),
+        contains_substring(format!(
+            "host: app.one.desktop.localhost:{}\r\n",
+            proxy.port
+        ))
+    );
+
+    // A short name without a route
     let response = get(proxy.port, "api.one.localhost").await?;
     assert_that!(response, starts_with("HTTP/1.1 404"));
     Ok(())

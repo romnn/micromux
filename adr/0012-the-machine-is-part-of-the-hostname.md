@@ -22,13 +22,15 @@ Most developers have one machine and share their `micromux.yaml` with the others
   The interface is the one with an address in `fd7a:115c:a1e0::/48`, a prefix only Tailscale uses, whereas internet providers use `100.64.0.0/10` too.
   There is no list of machines to maintain.
 - **A request takes one hop.** `tailscale serve --proxy-protocol=2` marks connections from the tailnet, and the proxy never passes a marked request on.
-- **The short name redirects.** `app.shop.localhost` answers `307` to the long name on the machine that runs the session.
+- **The short name stands for the long one** on the machine that runs the session.
+  The proxy hands a request for `app.shop.localhost` to the service with the long name as its `Host`, so scripts and agents keep the names they know.
+  A request that accepts `text/html` is a browser opening a page, and gets a `307` to the long name.
 - **The proxy reads `machine` when a request needs it,** since it outlives the sessions that start it.
 
 Rejected:
 
 - **Rewriting response bodies and headers,** which has no end: scripts, cookies, redirects and signed URLs all carry names.
-- **Serving the short name directly:** the page loads, and its calls fail on the long name's allowed origins.
+- **Serving pages under the short name too:** the page loads, and its calls fail on the long name's allowed origins.
 - **Asking the `tailscale` command for the machines,** which starts a process per lookup and depends on where each platform installs it.
 - **Listening on the tailnet address,** which would make micromux decide which networks it trusts.
 

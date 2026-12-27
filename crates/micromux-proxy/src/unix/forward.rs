@@ -118,7 +118,7 @@ impl Upstream {
 }
 
 async fn handle(
-    request: Request<Incoming>,
+    mut request: Request<Incoming>,
     port: u16,
     from_another_machine: bool,
     shared: &Shared,
@@ -133,9 +133,18 @@ async fn handle(
     if let Some(own) = shared.machine().await {
         // A short name leaves out this machine, but its services only know the long one
         if let Some(long) = machines::with_machine(&host, &own)
-            && shared.lookup(port, &long, path).is_some()
+            && let Some(target) = shared.lookup(port, &long, path)
         {
-            return redirect(&long, port, request.uri());
+            let Ok(authority) = HeaderValue::from_str(&authority(&long, port)) else {
+                return text(StatusCode::BAD_REQUEST, "the request names an invalid host");
+            };
+            // A page calls its services by their long names, and they refuse calls from a page on
+            // any other origin, so a browser has to load it from there.
+            if wants_page(request.headers()) {
+                return redirect(&long, port, request.uri());
+            }
+            request.headers_mut().insert(header::HOST, authority);
+            return forward(request, &long, Upstream::Route(target)).await;
         }
         // A name of another machine, unless the request already came from one: a machine that may
         // reach this one must not reach others through it.
@@ -224,16 +233,34 @@ async fn forward(mut request: Request<Incoming>, host: &str, upstream: Upstream)
     response.map(BodyExt::boxed)
 }
 
+/// Whether a browser is opening a page, rather than a script or a tool fetching something.
+///
+/// Every browser asks for HTML when it navigates, and nothing else does by default.
+fn wants_page(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::ACCEPT)
+        .and_then(|accept| accept.to_str().ok())
+        .is_some_and(|accept| accept.contains("text/html"))
+}
+
+/// `host` as a URL and the `Host` header name it on `port`.
+fn authority(host: &str, port: u16) -> String {
+    if port == 80 {
+        host.to_string()
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
 /// Sends the browser to the same `uri` on `host`.
 ///
 /// `307` keeps the method and the body, and is not cached, unlike `308`.
 fn redirect(host: &str, port: u16, uri: &hyper::Uri) -> Response<Body> {
-    let authority = if port == 80 {
-        host.to_string()
-    } else {
-        format!("{host}:{port}")
-    };
-    let location = format!("http://{authority}{}", upstream_target(uri, None));
+    let location = format!(
+        "http://{}{}",
+        authority(host, port),
+        upstream_target(uri, None)
+    );
     let Ok(location) = HeaderValue::from_str(&location) else {
         return text(StatusCode::BAD_REQUEST, "the request target is invalid");
     };
