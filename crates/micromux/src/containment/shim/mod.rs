@@ -405,34 +405,13 @@ fn watch(
     // Only a terminal hangs up; healthchecks run without one.
     let terminal = std::io::stdin().is_terminal();
     let own_pid = i32::try_from(std::process::id()).ok();
-    let hung_up = || terminal && hung_up(std::io::stdin().as_fd());
 
     loop {
-        match signals.recv_timeout(POLL_INTERVAL) {
-            Ok(Received { signal, sender }) => {
-                let from_supervisor =
-                    sender.is_some_and(|sender| u32::try_from(sender) == Ok(args.supervisor));
-                // The kernel's hangup signal can name the dying supervisor as its sender on
-                // some systems, so a signal that comes with a hangup is never the stop.
-                if let Supervisor::Legacy { stop_signalled } = supervisor
-                    && from_supervisor
-                    && signal == args.stop_signal
-                    && !hung_up()
-                {
-                    stop_signalled.get_or_insert_with(Instant::now);
-                } else if !from_supervisor
-                    && sender.is_some_and(|sender| sender != 0 && Some(sender) != own_pid)
-                    && !sender.is_some_and(in_own_group)
-                    && signal != Signal::SIGCHLD
-                {
-                    workload.signal(signal);
-                }
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        let received = signals.recv_timeout(POLL_INTERVAL);
+        if let Err(mpsc::RecvTimeoutError::Disconnected) = received {
             // The signal watcher ended; keep polling at the same pace.
-            Err(mpsc::RecvTimeoutError::Disconnected) => std::thread::sleep(POLL_INTERVAL),
+            std::thread::sleep(POLL_INTERVAL);
         }
-        workload.reap_others();
 
         // The stop request, the supervisor's death and the hangup are all checked here, so
         // whichever comes first enters the one stop.
@@ -445,9 +424,41 @@ fn watch(
             Supervisor::Legacy { .. } => false,
         };
         let supervisor_gone = !supervisor_alive(args.supervisor);
-        if stop_requested || supervisor_gone || hung_up() {
+        let hung_up = terminal && hung_up(std::io::stdin().as_fd());
+        let stop_due = stop_requested || supervisor_gone || hung_up;
+
+        if let Ok(Received {
+            signal,
+            sender: Some(sender),
+        }) = received
+        {
+            let from_supervisor = u32::try_from(sender) == Ok(args.supervisor);
+            // The kernel's hangup signal can name the dying supervisor as its sender on some
+            // systems, so a signal that comes with a hangup is never the stop.
+            if let Supervisor::Legacy { stop_signalled } = supervisor
+                && from_supervisor
+                && signal == args.stop_signal
+                && !hung_up
+            {
+                stop_signalled.get_or_insert_with(Instant::now);
+            // Once the stop is due, the command gets only its stop signal.
+            // The hangup signal can name any process as its sender on macOS, and would end it first.
+            } else if !stop_due
+                && !from_supervisor
+                && sender != 0
+                && Some(sender) != own_pid
+                && signal != Signal::SIGCHLD
+                && !in_own_group(sender)
+            {
+                workload.signal(signal);
+            }
+        }
+        if stop_due {
             return Watch::Stop { supervisor_gone };
         }
+
+        // Only now, since a sender that exited has no group left once it is reaped.
+        workload.reap_others();
         if workload.has_exited() {
             return Watch::Exited;
         }

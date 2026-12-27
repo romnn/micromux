@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **On macOS, a service keeps its stop signal and grace period when micromux is killed.** Before, it
+  could die at once from its terminal's hangup.
+
 ## v0.5.5
 
 - **Open the sessions of your other machines in the browser.** With `machine: desktop` in the user
