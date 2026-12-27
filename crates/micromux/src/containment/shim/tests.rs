@@ -873,60 +873,104 @@ fn a_due_stop_passes_no_signal_on() -> eyre::Result<()> {
     Ok(())
 }
 
-/// Watches a command whose supervisor is gone, with another process's `SIGHUP` waiting.
+/// Watches a command first without its supervisor and then with it, with a signal waiting each
+/// time.
 ///
 /// It runs only in the process of [`a_due_stop_passes_no_signal_on`].
 #[test]
 fn watch_a_signal_that_comes_with_a_stop() -> eyre::Result<()> {
-    use std::os::unix::process::ExitStatusExt as _;
-
     if std::env::var_os(IN_OWN_PROCESS).is_none() {
         return Ok(());
     }
     let mut command = std::process::Command::new("sleep");
-    command.arg("60");
-    let mut workload = Workload::spawn(&mut command, Placement::OwnGroup)?;
-    let args = ShimArgs {
-        // No process is its own parent, so the supervisor reads as gone.
-        supervisor: std::process::id(),
-        stop_signal: Signal::SIGTERM,
-        grace: Duration::from_secs(1),
-        program: OsString::from("sleep"),
-        args: Vec::new(),
-        cleanup: None,
-        carriers: Vec::new(),
-        fence: None,
-        lifecycle_fd: None,
-    };
+    let mut workload = Workload::spawn(command.arg("60"), Placement::OwnGroup)?;
+    let sender = Some(OUTSIDE_THE_GROUP);
+    let (send, signals) = mpsc::channel();
     let mut supervisor = Supervisor::Legacy {
         stop_signalled: None,
     };
-    let (sender, signals) = mpsc::channel();
-    // The init process stands for any sender but the supervisor.
-    sender.send(Received {
-        signal: Signal::SIGHUP,
-        sender: Some(1),
-    })?;
 
-    let watched = watch(&args, &mut supervisor, &mut workload, &signals);
-    workload.signal(Signal::SIGTERM);
-    let ended = workload.finish();
+    // No process is its own parent, so this supervisor is gone.
+    let args = supervised_by(std::process::id())?;
+    let signal = Signal::SIGUSR1;
+    send.send(Received { signal, sender })?;
+    let stopped = watch(&args, &mut supervisor, &mut workload, &signals);
 
-    assert!(
-        matches!(
-            watched,
-            Watch::Stop {
-                supervisor_gone: true
-            }
-        ),
-        "the watch saw no stop"
-    );
-    // The command dies of the first signal that reaches it.
-    assert_eq!(
-        ended.and_then(|ended| ended.signal()),
-        Some(Signal::SIGTERM as i32)
-    );
+    // Under a live supervisor, a signal from the same sender ends the command.
+    let args = supervised_by(std::os::unix::process::parent_id())?;
+    let signal = Signal::SIGUSR2;
+    send.send(Received { signal, sender })?;
+    let exited = watch(&args, &mut supervisor, &mut workload, &signals);
+
+    assert!(matches!(stopped, Watch::Stop { .. }), "no stop was due");
+    assert!(matches!(exited, Watch::Exited), "the watch saw a stop");
+    assert_eq!(ending_signal(workload), Some(Signal::SIGUSR2));
     Ok(())
+}
+
+/// A signal that a member sent to the whole group is not passed on, also when the member has
+/// exited since: the command got it already.
+///
+/// macOS tells no group of a process that exited.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_group_signal_of_an_exited_member_is_not_passed_on() -> eyre::Result<()> {
+    let status = in_own_process("watch_a_group_signal_of_an_exited_member")?;
+
+    assert!(status.success(), "the command got it again: {status}");
+    Ok(())
+}
+
+/// Watches a command with a signal waiting from an exited member of the shim's group, and one from
+/// outside the group.
+///
+/// It runs only in the process of [`a_group_signal_of_an_exited_member_is_not_passed_on`].
+#[cfg(target_os = "linux")]
+#[test]
+fn watch_a_group_signal_of_an_exited_member() -> eyre::Result<()> {
+    if std::env::var_os(IN_OWN_PROCESS).is_none() {
+        return Ok(());
+    }
+    let member = std::process::Command::new("true").spawn()?.id();
+    exited(member)?;
+    let mut command = std::process::Command::new("sleep");
+    let mut workload = Workload::spawn(command.arg("60"), Placement::OwnGroup)?;
+    let (send, signals) = mpsc::channel();
+    send.send(Received {
+        signal: Signal::SIGUSR1,
+        sender: Some(i32::try_from(member)?),
+    })?;
+    send.send(Received {
+        signal: Signal::SIGUSR2,
+        sender: Some(OUTSIDE_THE_GROUP),
+    })?;
+    let mut supervisor = Supervisor::Legacy {
+        stop_signalled: None,
+    };
+
+    let args = supervised_by(std::os::unix::process::parent_id())?;
+    let watched = watch(&args, &mut supervisor, &mut workload, &signals);
+
+    assert!(matches!(watched, Watch::Exited), "the watch saw a stop");
+    assert_eq!(ending_signal(workload), Some(Signal::SIGUSR2));
+    assert!(reaped(member), "the member was left unreaped");
+    Ok(())
+}
+
+/// A sender that is in no process group, since no system gives a process this pid.
+const OUTSIDE_THE_GROUP: i32 = i32::MAX;
+
+/// The arguments of a shim that the process `supervisor` supervises.
+fn supervised_by(supervisor: u32) -> eyre::Result<ShimArgs> {
+    let supervisor = supervisor.to_string();
+    supervise(os(&["--supervisor-pid", &supervisor]), env(&["sleep"])).map_err(eyre::Report::msg)
+}
+
+/// The signal that ended the command, which has exited.
+fn ending_signal(workload: Workload) -> Option<Signal> {
+    use std::os::unix::process::ExitStatusExt as _;
+
+    Signal::try_from(workload.finish()?.signal()?).ok()
 }
 
 /// A stop leaves alone a process that only the process group a descendant was seen in reaches: a

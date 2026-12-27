@@ -291,7 +291,6 @@ fn numbered(
 }
 
 /// A signal the shim received, and the process that sent it, when the system says.
-#[derive(Clone, Copy)]
 struct Received {
     signal: Signal,
     sender: Option<i32>,
@@ -406,33 +405,12 @@ fn watch(
     // Only a terminal hangs up; healthchecks run without one.
     let terminal = std::io::stdin().is_terminal();
     let own_pid = i32::try_from(std::process::id()).ok();
-    let from_supervisor = |sender: i32| u32::try_from(sender) == Ok(args.supervisor);
 
     loop {
-        let received = match signals.recv_timeout(POLL_INTERVAL) {
-            Ok(received) => Some(received),
-            Err(mpsc::RecvTimeoutError::Timeout) => None,
+        let received = signals.recv_timeout(POLL_INTERVAL);
+        if let Err(mpsc::RecvTimeoutError::Disconnected) = received {
             // The signal watcher ended; keep polling at the same pace.
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                std::thread::sleep(POLL_INTERVAL);
-                None
-            }
-        };
-        workload.reap_others();
-        let hung_up = terminal && hung_up(std::io::stdin().as_fd());
-
-        // The kernel's hangup signal can name the dying supervisor as its sender on some systems,
-        // so a signal that comes with a hangup is never the stop.
-        if let Supervisor::Legacy { stop_signalled } = supervisor
-            && let Some(Received {
-                signal,
-                sender: Some(sender),
-            }) = received
-            && from_supervisor(sender)
-            && signal == args.stop_signal
-            && !hung_up
-        {
-            stop_signalled.get_or_insert_with(Instant::now);
+            std::thread::sleep(POLL_INTERVAL);
         }
 
         // The stop request, the supervisor's death and the hangup are all checked here, so
@@ -446,25 +424,41 @@ fn watch(
             Supervisor::Legacy { .. } => false,
         };
         let supervisor_gone = !supervisor_alive(args.supervisor);
-        if stop_requested || supervisor_gone || hung_up {
-            return Watch::Stop { supervisor_gone };
-        }
+        let hung_up = terminal && hung_up(std::io::stdin().as_fd());
+        let stop_due = stop_requested || supervisor_gone || hung_up;
 
-        // Signals are passed on only while no stop is due.
-        // The hangup signal of a dying supervisor's terminal can name any process as its sender on
-        // macOS, and would end the command before its stop signal.
-        if let Some(Received {
+        if let Ok(Received {
             signal,
             sender: Some(sender),
         }) = received
-            && !from_supervisor(sender)
-            && sender != 0
-            && Some(sender) != own_pid
-            && !in_own_group(sender)
-            && signal != Signal::SIGCHLD
         {
-            workload.signal(signal);
+            let from_supervisor = u32::try_from(sender) == Ok(args.supervisor);
+            // The kernel's hangup signal can name the dying supervisor as its sender on some
+            // systems, so a signal that comes with a hangup is never the stop.
+            if let Supervisor::Legacy { stop_signalled } = supervisor
+                && from_supervisor
+                && signal == args.stop_signal
+                && !hung_up
+            {
+                stop_signalled.get_or_insert_with(Instant::now);
+            // Once the stop is due, the command gets only its stop signal.
+            // The hangup signal can name any process as its sender on macOS, and would end it first.
+            } else if !stop_due
+                && !from_supervisor
+                && sender != 0
+                && Some(sender) != own_pid
+                && signal != Signal::SIGCHLD
+                && !in_own_group(sender)
+            {
+                workload.signal(signal);
+            }
         }
+        if stop_due {
+            return Watch::Stop { supervisor_gone };
+        }
+
+        // Only now, since a sender that exited has no group left once it is reaped.
+        workload.reap_others();
         if workload.has_exited() {
             return Watch::Exited;
         }
