@@ -536,13 +536,13 @@ mod tests {
         Ok(())
     }
 
+    /// Tailscale still accepts connections for a machine whose proxy is not running, and hangs up.
     /// The error names the machine and the port, so the user knows where to look.
     #[tokio::test]
-    async fn an_unreachable_machine_is_a_bad_gateway() -> eyre::Result<()> {
-        // Bound but not listening, so the port refuses connections and nobody else can take it.
-        let refusing = tokio::net::TcpSocket::new_v4()?;
-        refusing.bind((Ipv4Addr::LOCALHOST, 0).into())?;
-        let port = refusing.local_addr()?.port();
+    async fn a_machine_without_a_proxy_is_a_bad_gateway() -> eyre::Result<()> {
+        let peer = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let port = peer.local_addr()?.port();
+        tokio::spawn(async move { peer.accept().await.map(drop) });
 
         let response = forwarded_to(desktop()?, port).await?;
 
