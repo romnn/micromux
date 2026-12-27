@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v0.5.5
+
 - **Open the sessions of your other machines in the browser.** With `machine: desktop` in the user
   config, a session's hostnames read `app.<session>.desktop.localhost`, and the proxy passes the names
   of another machine on to it over Tailscale.
