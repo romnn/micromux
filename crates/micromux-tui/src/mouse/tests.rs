@@ -2256,8 +2256,8 @@ async fn the_sidebar_fits_its_names() -> eyre::Result<()> {
             command: ["sleep", "30"]
     "#})?;
 
-    // A blank column keeps the longest name off the border.
-    find(&draw(&mut app), "payments-reconciliation-worker ┃")?;
+    // Three blank columns keep the longest name off the border.
+    find(&draw(&mut app), "payments-reconciliation-worker   ┃")?;
     assert_eq!(app.state.sidebar_width(80), 40);
 
     let fitted = app.state.sidebar_width(WIDTH);
@@ -2266,7 +2266,8 @@ async fn the_sidebar_fits_its_names() -> eyre::Result<()> {
     Ok(())
 }
 
-/// The sidebar leaves room for a shared service's whole note, however short the names are.
+/// The sidebar has room for when a shared service's turn ends and how many sessions wait for it,
+/// however short the names are.
 #[tokio::test]
 async fn the_sidebar_fits_a_shared_services_note() -> eyre::Result<()> {
     let mut app = app(SERVICES)?;

@@ -2,7 +2,7 @@ use std::collections::{HashMap, VecDeque};
 
 use micromux::{LogLine, LogStreamId};
 use ratatui::style::Style;
-use ratatui::text::{Line, Span};
+use ratatui::text::Line;
 
 use crate::json_log::LineFormat;
 use crate::log_text::{LogText, RecordKey, TextService, parse_carried};
@@ -652,6 +652,8 @@ impl State {
     fn fitting_sidebar_width(&self) -> u16 {
         // The borders, the selection marker, the state and the origin mark.
         const BESIDE_NAME: usize = 17;
+        // The blank columns that keep the longest name off the border.
+        const PADDING: usize = 3;
         // A shared resource's note, such as `until 21:03 · 2 waiting`.
         // Its text changes as sessions take turns, so it gets fixed room to keep the width steady.
         const NOTE: usize = 23;
@@ -660,8 +662,7 @@ impl State {
             .services
             .iter()
             .map(|service| {
-                // A blank column keeps the name off the border.
-                let name = Span::raw(service.snapshot.name.as_str()).width() + 1;
+                let name = crate::cells::str_cells(&service.snapshot.name) + PADDING;
                 if service.snapshot.resource.is_some() {
                     name.max(NOTE)
                 } else {

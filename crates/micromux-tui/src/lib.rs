@@ -545,10 +545,10 @@ impl App {
         let area = terminal.size()?;
         self.terminal_cols = area.width;
         self.terminal_rows = area.height;
-        self.maybe_resize_pty();
 
         // Seed the view from the model before the first frame.
         self.resync();
+        self.maybe_resize_pty();
         self.draw(&mut terminal)?;
         let mut last_frame = tokio::time::Instant::now();
 
