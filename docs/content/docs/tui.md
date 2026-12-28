@@ -17,7 +17,7 @@ Running `micromux` with no subcommand opens the TUI for the current project. It'
 - **Healthcheck pane** — toggled with `H`, it shows the selected service's latest probe: the command, its exit status, and its output.
 - **Events pane** — toggled with `E` in the healthcheck pane's place, it shows the selected service's [lifecycle events](#lifecycle-events): why it is blocked, restarting, or gone.
 
-The healthcheck or events pane opens beside the logs where each gets at least 60 columns, and below them on a narrower terminal, so the logs and the service terminals keep their width. Where a terminal is too short for a row of text in both, only the logs show.
+The healthcheck or events pane opens beside the logs where each gets at least 60 columns, and below them on a narrower terminal, so the logs and the service terminals keep their width. Where such a terminal is too short for a row of text in both, the pane stays hidden until there is room.
 
 The pane with the focus, which the movement keys act on, has a thick frame in an accent color; `Tab` or a click moves it. The thickness tells it apart even where the terminal shows no color.
 
@@ -97,7 +97,7 @@ Only the lines that the services still keep in memory show, as in their own pane
 
 The newest event is at the bottom, and the pane follows it as the log pane follows its tail; scrolling, wrapping and copying work as in the other panes, and a selection stays on its events while older ones drop out. It shows the events the session keeps, the latest 256 per service. An attached TUI keeps a copy of every service's events, as it does of their logs and healthchecks, and fetches only the new ones over the connection.
 
-The events pane and the healthcheck pane take turns in one place, so the logs and the service terminals keep the same size with either: `E` replaces the healthcheck pane, `H` brings it back, and the key of the pane on screen hides it. The header's `H/E Pane` hint names the pane on screen, `HEALTH` or `EVENTS`, or says `OFF`. The pane follows the selected service, also while `A` shows every service's logs. An attached TUI shows the session's events too; a session too old to report them says so.
+The events pane and the healthcheck pane take turns in one place, so the logs and the service terminals keep the same size with either: `E` replaces the healthcheck pane, `H` brings it back, and the key of the pane on screen hides it. The header's `H/E Pane` hint names the open pane, `HEALTH` or `EVENTS`, or says `OFF`. The pane follows the selected service, also while `A` shows every service's logs. An attached TUI shows the session's events too; a session too old to report them says so.
 
 ## Mouse
 

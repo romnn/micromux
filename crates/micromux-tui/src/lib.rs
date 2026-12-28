@@ -1322,9 +1322,10 @@ impl App {
         rows
     }
 
-    /// The rows of text in the side pane.
+    /// The rows of text in the side pane, at least one, as for the logs pane.
     fn side_viewport_height(&self) -> u16 {
-        render::log_view::text_area(self.terminal_layout().side).height
+        let text = render::log_view::text_area(self.terminal_layout().side);
+        text.height.max(1)
     }
 
     fn scroll_logs_up(&mut self, lines: u16) {

@@ -394,6 +394,24 @@ async fn a_side_pane_below_the_logs_pages_by_its_own_rows() -> eyre::Result<()> 
     Ok(())
 }
 
+/// A side pane that is open on a terminal too short to draw it still follows its newest event
+/// after a scroll that has nowhere to go.
+#[tokio::test]
+async fn an_undrawn_side_pane_keeps_following() -> eyre::Result<()> {
+    let (source, _forwarding) = RemoteSource::offline();
+    let mut app = attached_app(source);
+    mirror(&mut app, "svc", vec![spawned(1)])?;
+    app.handle_crossterm_event(&crossterm::event::Event::Resize(80, 10));
+    press(&mut app, 'E');
+    frame(&mut app);
+    assert!(app.terminal_layout().side.is_empty());
+
+    app.focus = Focus::Side;
+    app.handle_key_press(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+    assert!(app.side_view.follow_tail);
+    Ok(())
+}
+
 /// Opening the events pane in an attached TUI only watches, so it leaves the session's PTYs
 /// alone, as the healthcheck pane does.
 #[tokio::test]

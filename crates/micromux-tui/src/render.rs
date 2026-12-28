@@ -2581,7 +2581,7 @@ impl App {
         // Where side by side is too narrow, the side pane goes below the logs, so they and the
         // service PTYs keep their width.
         // Only the column's width decides, since its rows change with the focus, the selection
-        // and warnings, none of which may move the side pane.
+        // and warnings, which must not flip the split.
         let fits_beside = column.width >= 2 * SIDE_BY_SIDE_PANE_WIDTH;
         let side_below = self.side_pane.is_some() && !fits_beside;
 
