@@ -216,7 +216,7 @@ enum Focus {
     Side,
 }
 
-/// What the pane beside or below the logs shows; one at a time, so the logs keep half the space.
+/// What the pane beside or below the logs shows, one at a time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SidePane {
     /// The selected service's healthcheck attempts.
@@ -304,7 +304,6 @@ impl App {
         (text.width.max(1), text.height.max(1))
     }
 
-    /// Where the parts of the screen go at the terminal's current size.
     fn terminal_layout(&self) -> render::ScreenLayout {
         let area = ratatui::layout::Rect::new(0, 0, self.terminal_cols, self.terminal_rows);
         self.screen_layout(area, self.chrome_rows(self.terminal_cols))
@@ -1264,16 +1263,13 @@ impl App {
 
     /// Scrolls the focused side pane, or else the logs, by a page, of which two rows stay in view.
     fn scroll_page(&mut self, down: bool) {
-        let viewport = match self.focus {
-            Focus::Services | Focus::Logs => self.log_viewport_height(),
-            Focus::Side => self.side_viewport_height(),
+        let page = |viewport: u16| {
+            let rows = isize::from(viewport.saturating_sub(2).max(1).cast_signed());
+            if down { rows } else { -rows }
         };
-        let rows = viewport.saturating_sub(2).max(1);
-        match (self.focus, down) {
-            (Focus::Services | Focus::Logs, false) => self.scroll_logs_up(rows),
-            (Focus::Services | Focus::Logs, true) => self.scroll_logs_down(rows),
-            (Focus::Side, false) => self.scroll_side_pane_up(rows),
-            (Focus::Side, true) => self.scroll_side_pane_down(rows),
+        match self.focus {
+            Focus::Services | Focus::Logs => self.scroll_logs(page(self.log_viewport_height())),
+            Focus::Side => self.scroll_side_pane(page(self.side_viewport_height())),
         }
     }
 

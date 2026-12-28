@@ -2348,6 +2348,59 @@ async fn the_reservation_pane_shows_for_a_shared_service() -> eyre::Result<()> {
     Ok(())
 }
 
+/// The side pane goes below the logs, which keep their width, where the terminal is too narrow for
+/// them side by side and tall enough for both.
+#[tokio::test]
+async fn a_narrow_terminal_puts_the_side_pane_below_the_logs() -> eyre::Result<()> {
+    let mut app = app(SERVICES)?;
+    app.side_pane = Some(SidePane::Health);
+    // The layout with `columns` beside the sidebar and `rows` between the header and footer.
+    let layout = |app: &App, columns: u16, rows: u16| {
+        let width = app.state.sidebar_width(200) + columns;
+        let chrome = app.chrome_rows(width);
+        let area = Rect::new(0, 0, width, chrome.header + rows + chrome.footer);
+        app.screen_layout(area, chrome)
+    };
+
+    let below = layout(&app, 119, 15);
+    assert_eq!((below.logs.width, below.side.width), (119, 119));
+    assert_eq!(below.side.y, below.logs.bottom());
+
+    // One more column is enough side by side, and one row less is too few for both.
+    for (columns, rows) in [(120, 15), (119, 14)] {
+        let beside = layout(&app, columns, rows);
+        assert_eq!(beside.side.x, beside.logs.right());
+        assert_eq!((beside.logs.height, beside.side.height), (rows, rows));
+    }
+
+    // The reservation pane of a shared service takes rows from both, but moves neither aside.
+    share(
+        &mut app,
+        &[0],
+        Ok(crate::reservation::test_reply(
+            micromux::ReservationState::Granted,
+            Some("own"),
+            &[],
+            Some("own"),
+            crate::render::now_unix_ms(),
+        )),
+    );
+    let shared = layout(&app, 119, 15);
+    assert_eq!(shared.reservation.height, 5);
+    assert_eq!((shared.logs.height, shared.side.height), (5, 5));
+    assert_eq!(shared.side.y, shared.logs.bottom());
+
+    // The level picker keeps its choices although the logs have only three rows of text.
+    press_key(&mut app, KeyCode::Char('L'));
+    let area = Rect::new(0, 0, WIDTH, shared.footer.bottom() + 1);
+    let mut frame = Buffer::empty(area);
+    (&mut app).render(area, &mut frame);
+    for choice in ["ALL    (current)", "DEBUG", "INFO", "WARN", "ERROR"] {
+        find(&frame, choice)?;
+    }
+    Ok(())
+}
+
 /// A selection in the info popup is dropped once the popup's rows change under it, as when the
 /// queue moves, so a copy never takes another row's text.
 #[tokio::test]
