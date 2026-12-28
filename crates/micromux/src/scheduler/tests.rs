@@ -3352,16 +3352,7 @@ async fn service_exit_stops_and_reaps_its_active_healthcheck() -> eyre::Result<(
     let mut services = ServiceMap::new();
     services.insert("svc".to_string(), Service::new("svc", &dir, cfg)?);
     let harness = spawn_harness(services, None);
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    while !pid_path.exists() {
-        assert_that!(
-            tokio::time::Instant::now(),
-            lt(deadline),
-            "healthcheck did not write its pid"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    let pid = fs::read_to_string(&pid_path)?.trim().parse::<i32>()?;
+    let pid = pid_in(&pid_path).await;
 
     wait_until(&harness.reader, "svc", |snapshot| {
         snapshot.execution == Execution::Exited
@@ -3627,21 +3618,7 @@ async fn shutdown_drains_running_service() -> eyre::Result<()> {
     let (event, _test_events_rx) = recv_event(test_events_rx).await?;
     assert!(matches!(event, Event::Started { .. }));
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
-    let pid = loop {
-        // The shell creates the file before it writes the pid, so an empty read means "not yet".
-        if let Ok(pid_str) = fs::read_to_string(&pid_path)
-            && let Ok(pid) = pid_str.trim().parse::<i32>()
-        {
-            break pid;
-        }
-        assert_that!(
-            tokio::time::Instant::now(),
-            lt(deadline),
-            "service did not write pid file"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    };
+    let pid = pid_in(&pid_path).await;
 
     shutdown.cancel();
 
@@ -5935,6 +5912,28 @@ fn event_kinds(reader: &crate::model::SessionModelReader) -> Vec<ServiceEventKin
         .into_iter()
         .map(|event| event.kind)
         .collect()
+}
+
+/// Waits for the pid that a process writes to `path`.
+///
+/// A shell creates the file before it writes the pid, so an empty file means "not yet".
+async fn pid_in(path: &Path) -> i32 {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(pid) = fs::read_to_string(path)
+            .ok()
+            .and_then(|pid| pid.trim().parse().ok())
+        {
+            return pid;
+        }
+        assert_that!(
+            tokio::time::Instant::now(),
+            lt(deadline),
+            "nothing wrote its pid to {}",
+            path.display()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 fn pid_from(path: &Path) -> eyre::Result<i32> {
@@ -9101,26 +9100,6 @@ mod launches {
         let mut app = service_config("app", ("sh", &["-c", "sleep 60"]));
         app.depends_on = vec![depends_on(dependency, config::DependencyCondition::Started)];
         Ok(Service::new("app", Path::new("."), app)?)
-    }
-
-    /// Waits for the pid that a process writes to `path`.
-    async fn pid_in(path: &Path) -> i32 {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        loop {
-            if let Some(pid) = fs::read_to_string(path)
-                .ok()
-                .and_then(|pid| pid.trim().parse().ok())
-            {
-                return pid;
-            }
-            assert_that!(
-                tokio::time::Instant::now(),
-                lt(deadline),
-                "nothing wrote its pid to {}",
-                path.display()
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
     }
 
     /// A scheduler of `services` that a test drives by hand, with the receiver of its process
