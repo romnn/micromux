@@ -61,7 +61,7 @@ A session runs the commands in its config. On Unix, micromux therefore uses a co
 
 ```yaml
 ui:
-  width: 40              # initial sidebar width, in columns
+  width: 40              # initial sidebar width, in columns (default: fits the service names)
   pretty_json_logs: true # render structured JSON logs as compact colored lines (default)
   mouse: true            # what the TUI's mouse may do: true, false or { select, navigate, scroll }
   copy_on_select: false  # copy a mouse selection when the drag ends, not on y (default off)

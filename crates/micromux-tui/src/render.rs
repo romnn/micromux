@@ -2566,7 +2566,7 @@ impl App {
         let [services, right] = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([
-                Constraint::Length(self.state.services_sidebar_width),
+                Constraint::Length(self.state.sidebar_width(area.width)),
                 Constraint::Min(0),
             ])
             .spacing(0)

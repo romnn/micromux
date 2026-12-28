@@ -78,12 +78,9 @@ pub(crate) async fn view_options(
     project: Option<&micromux::UiConfig>,
     printer: &DiagnosticsPrinter,
 ) -> Result<micromux_tui::ViewOptions, Error> {
-    let defaults = micromux_tui::ViewOptions::default();
     Ok(micromux_tui::ViewOptions {
         pretty_json: !options.no_pretty_json_logs && project.is_none_or(|ui| ui.pretty_json_logs),
-        sidebar_width: project
-            .and_then(|ui| ui.width.as_deref().copied())
-            .unwrap_or(defaults.sidebar_width),
+        sidebar_width: project.and_then(|ui| ui.width.as_deref().copied()),
         mouse: mouse_options(options.ui_setting_flags(), project, printer).await?,
     })
 }
@@ -173,7 +170,7 @@ mod tests {
         let shown = |view: micromux_tui::ViewOptions| (view.sidebar_width, view.pretty_json);
 
         let project = view_options(&options, Some(&ui), &printer).await?;
-        assert_eq!(shown(project), (55, false));
+        assert_eq!(shown(project), (Some(55), false));
         let unread = view_options(&options, None, &printer).await?;
         assert_eq!(shown(unread), shown(micromux_tui::ViewOptions::default()));
         let flagged = view_options(&raw_json, None, &printer).await?;

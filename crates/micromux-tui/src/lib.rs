@@ -60,8 +60,9 @@ fn format_byte_limit(bytes: usize) -> String {
 pub struct ViewOptions {
     /// Render structured JSON logs as compact colored lines instead of raw JSON.
     pub pretty_json: bool,
-    /// The sidebar's width in columns, which the terminal's width bounds.
-    pub sidebar_width: u16,
+    /// The sidebar's initial width in columns, which the terminal's width bounds, or `None` to
+    /// fit the services.
+    pub sidebar_width: Option<u16>,
     /// How the TUI handles the mouse.
     pub mouse: MouseOptions,
 }
@@ -70,7 +71,7 @@ impl Default for ViewOptions {
     fn default() -> Self {
         Self {
             pretty_json: true,
-            sidebar_width: style::INITIAL_SIDEBAR_WIDTH,
+            sidebar_width: None,
             mouse: MouseOptions::default(),
         }
     }
@@ -267,7 +268,7 @@ impl App {
             failed_openers,
             input_event_handler: event::InputHandler::new(),
             state: state::State {
-                services_sidebar_width: view_options.sidebar_width,
+                chosen_sidebar_width: view_options.sidebar_width,
                 ..state::State::new(services)
             },
             log_view,
@@ -544,8 +545,6 @@ impl App {
         let area = terminal.size()?;
         self.terminal_cols = area.width;
         self.terminal_rows = area.height;
-        self.state
-            .clamp_sidebar(self.terminal_cols.saturating_sub(22));
         self.maybe_resize_pty();
 
         // Seed the view from the model before the first frame.
@@ -906,7 +905,6 @@ impl App {
             crossterm::event::Event::Resize(cols, rows) => {
                 self.terminal_cols = cols;
                 self.terminal_rows = rows;
-                self.state.clamp_sidebar(cols.saturating_sub(22));
                 self.maybe_resize_pty();
             }
             crossterm::event::Event::Key(key) if key.kind == KeyEventKind::Press => {
@@ -1022,15 +1020,13 @@ impl App {
 
             // Decrease service sidebar width (resize to the left)
             KeyCode::Char('-' | 'h') | KeyCode::Left => {
-                self.state.resize_left();
+                self.state.resize_left(self.terminal_cols);
                 self.maybe_resize_pty();
             }
 
             // Increase service sidebar width (resize to the right)
             KeyCode::Char('+' | 'l') | KeyCode::Right => {
-                // Keep enough room for a useful PTY after the sidebar and pane borders.
-                self.state
-                    .resize_right(self.terminal_cols.saturating_sub(22));
+                self.state.resize_right(self.terminal_cols);
                 self.maybe_resize_pty();
             }
 
@@ -2209,6 +2205,8 @@ mod tests {
                     command: ["sleep", "30"]
             "#};
             let (mut app, session, _) = routed_app(directory.path(), yaml)?;
+            // The room for the title follows from the terminal's width alone.
+            app.state.chosen_sidebar_width = Some(40);
             // Every rendered row, the number of header rows, and the Logs title from its corner on.
             let render = |app: &mut App, width: u16| {
                 let area = ratatui::layout::Rect::new(0, 0, width, 24);
