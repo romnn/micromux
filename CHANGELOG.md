@@ -4,6 +4,8 @@
 
 - **On macOS, a service keeps its stop signal and grace period when micromux is killed.** Before, it
   could die at once from its terminal's hangup.
+- **The sidebar is as wide as its service names need**, up to half of the terminal, instead of 40
+  columns. `ui.width` still sets a width of your own.
 
 ## v0.5.5
 

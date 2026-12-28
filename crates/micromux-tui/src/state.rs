@@ -451,10 +451,11 @@ impl ServicePane {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct State {
     pub services: Vec<Service>,
-    pub services_sidebar_width: u16,
+    /// The sidebar's width as the config or the resize keys set it, or `None` to fit the services.
+    pub chosen_sidebar_width: Option<u16>,
     pub selected_service: usize,
     /// The selected service's logs, while the log pane shows them.
     pub(crate) pane: Option<ServicePane>,
@@ -485,18 +486,6 @@ impl ShownLog<'_> {
         self.service.map_or(ShownLogs::All, |service| {
             ShownLogs::Service(service.snapshot.id.clone())
         })
-    }
-}
-
-impl Default for State {
-    fn default() -> Self {
-        Self {
-            services: Vec::new(),
-            services_sidebar_width: crate::style::INITIAL_SIDEBAR_WIDTH,
-            selected_service: 0,
-            pane: None,
-            all_logs: None,
-        }
     }
 }
 
@@ -635,32 +624,54 @@ impl State {
         self.selected_service = self.selected_service.saturating_sub(1);
     }
 
-    pub fn resize_left(&mut self) {
-        let minimum = self
-            .services_sidebar_width
-            .min(crate::style::MIN_SIDEBAR_WIDTH);
-        self.services_sidebar_width = self.services_sidebar_width.saturating_sub(2).max(minimum);
+    /// Makes the sidebar narrower than it shows on a terminal `terminal_width` columns wide.
+    pub fn resize_left(&mut self, terminal_width: u16) {
+        self.chosen_sidebar_width = Some(self.sidebar_width(terminal_width).saturating_sub(2));
     }
 
-    pub fn resize_right(&mut self, max_width: u16) {
-        if max_width < crate::style::MIN_SIDEBAR_WIDTH {
-            self.services_sidebar_width =
-                self.services_sidebar_width.saturating_add(2).min(max_width);
-            return;
-        }
-        self.services_sidebar_width = self
-            .services_sidebar_width
-            .saturating_add(2)
-            .clamp(crate::style::MIN_SIDEBAR_WIDTH, max_width);
+    /// Makes the sidebar wider than it shows on a terminal `terminal_width` columns wide.
+    pub fn resize_right(&mut self, terminal_width: u16) {
+        self.chosen_sidebar_width = Some(self.sidebar_width(terminal_width).saturating_add(2));
     }
 
-    pub fn clamp_sidebar(&mut self, max_width: u16) {
-        self.services_sidebar_width = if max_width < crate::style::MIN_SIDEBAR_WIDTH {
-            self.services_sidebar_width.min(max_width)
-        } else {
-            self.services_sidebar_width
-                .clamp(crate::style::MIN_SIDEBAR_WIDTH, max_width)
-        };
+    /// The columns the sidebar takes on a terminal `terminal_width` columns wide.
+    ///
+    /// Without a chosen width it fits the services, in at most half of the terminal.
+    #[must_use]
+    pub fn sidebar_width(&self, terminal_width: u16) -> u16 {
+        let width = self
+            .chosen_sidebar_width
+            .unwrap_or_else(|| self.fitting_sidebar_width().min(terminal_width / 2));
+        // Keep enough room for a useful PTY after the sidebar and pane borders.
+        width
+            .max(crate::style::MIN_SIDEBAR_WIDTH)
+            .min(terminal_width.saturating_sub(22))
+    }
+
+    /// The columns the sidebar needs to show every service in full.
+    fn fitting_sidebar_width(&self) -> u16 {
+        // The borders, the selection marker, the state and the origin mark.
+        const BESIDE_NAME: usize = 17;
+        // The blank columns that keep the longest name off the border.
+        const PADDING: usize = 3;
+        // A shared resource's note, such as `until 21:03 · 2 waiting`.
+        // Its text changes as sessions take turns, so it gets fixed room to keep the width steady.
+        const NOTE: usize = 23;
+
+        let longest = self
+            .services
+            .iter()
+            .map(|service| {
+                let name = crate::cells::str_cells(&service.snapshot.name) + PADDING;
+                if service.snapshot.resource.is_some() {
+                    name.max(NOTE)
+                } else {
+                    name
+                }
+            })
+            .max()
+            .unwrap_or_default();
+        u16::try_from(BESIDE_NAME + longest).unwrap_or(u16::MAX)
     }
 }
 
@@ -989,18 +1000,26 @@ mod tests {
         Ok(())
     }
 
+    /// The sidebar leaves the logs 22 columns, whoever sets its width, and a key pressed at a
+    /// limit does not count towards the way back.
     #[test]
     fn sidebar_never_exceeds_a_narrow_terminal() {
         let mut state = State::default();
+        assert_eq!(state.sidebar_width(27), 5);
+        state.resize_right(27);
+        state.resize_right(27);
+        assert_eq!(state.sidebar_width(27), 5);
 
-        state.clamp_sidebar(5);
-        assert_eq!(state.services_sidebar_width, 5);
-        state.resize_right(5);
-        assert_eq!(state.services_sidebar_width, 5);
-        state.resize_left();
-        assert_eq!(state.services_sidebar_width, 5);
-        state.services_sidebar_width = 3;
-        state.resize_right(5);
-        assert_eq!(state.services_sidebar_width, 5);
+        state.chosen_sidebar_width = Some(200);
+        assert_eq!(state.sidebar_width(100), 78);
+        state.resize_right(100);
+        state.resize_left(100);
+        assert_eq!(state.sidebar_width(100), 76);
+
+        state.chosen_sidebar_width = Some(0);
+        assert_eq!(state.sidebar_width(100), 20);
+        state.resize_left(100);
+        state.resize_right(100);
+        assert_eq!(state.sidebar_width(100), 22);
     }
 }

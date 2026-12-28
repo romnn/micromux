@@ -111,7 +111,7 @@ One of `always`, `unless-stopped`, `on-failure` (or `on-failure:N`), `no` (synon
 
 | Key | Type | Default | Description |
 |---|---|---|---|
-| `width` | integer | — | Initial sidebar width, in columns. |
+| `width` | integer | fits the service names, in at most half of the terminal | Initial sidebar width, in columns. |
 | `pretty_json_logs` | bool | `true` | Render structured JSON logs as compact colored lines in the TUI. |
 | `mouse` | bool or mapping | from the user config, else `true` | What the TUI's mouse may do: `true` or `false` for everything, or a mapping of `select`, `navigate` and `scroll`, each left out taken from the user config, else on. See [Mouse parts]({{< ref "../tui.md#mouse-parts" >}}). Overrides the [user config]({{< ref "../tui.md#user-config" >}}); `--mouse` / `MICROMUX_MOUSE` override both. See [Mouse]({{< ref "../tui.md#mouse" >}}). |
 | `copy_on_select` | bool | from the user config, else `false` | Copy a mouse selection to the clipboard as soon as the drag ends, instead of on `y` or `Enter`. Overrides the [user config]({{< ref "../tui.md#user-config" >}}); `--copy-on-select` / `MICROMUX_COPY_ON_SELECT` override both. |

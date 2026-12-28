@@ -262,7 +262,7 @@ pub fn parse_ui_section(raw: &str) -> Result<UiConfig, ConfigError> {
 /// User-interface related configuration.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct UiConfig {
-    /// The width the TUI's sidebar starts with, in columns.
+    /// The width the TUI's sidebar starts with, in columns, or `None` to fit the services.
     pub width: Option<Spanned<u16>>,
     /// Render structured JSON logs as compact colored log lines in the TUI.
     pub pretty_json_logs: bool,

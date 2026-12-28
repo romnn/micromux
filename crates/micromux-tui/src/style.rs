@@ -4,7 +4,6 @@ use ratatui::{
     style::{Color, Style},
 };
 
-pub const INITIAL_SIDEBAR_WIDTH: u16 = 40;
 pub const MIN_SIDEBAR_WIDTH: u16 = 20;
 
 #[must_use]

@@ -1781,6 +1781,7 @@ async fn a_double_click_leaves_out_a_runtime_services_marker() -> eyre::Result<(
 #[tokio::test]
 async fn a_name_cut_short_copies_what_shows() -> eyre::Result<()> {
     let mut app = app(SERVICES)?;
+    app.state.chosen_sidebar_width = Some(40);
     let name = "worker-with-a-name-longer-than-the-list";
     if let Some(service) = app.state.services.get_mut(2) {
         service.snapshot.name = name.to_string();
@@ -2239,6 +2240,49 @@ async fn a_list_of_shared_services_scrolls_by_whole_services() -> eyre::Result<(
 
     click(&mut app, find(&frame, "svc25")?);
     assert_eq!(selected(&app), Some("svc25"));
+    Ok(())
+}
+
+/// The sidebar is as wide as its longest name needs, in at most half of the terminal, until a key
+/// sets its width.
+#[tokio::test]
+async fn the_sidebar_fits_its_names() -> eyre::Result<()> {
+    let mut app = app(indoc! {r#"
+        version: 1
+        services:
+          api:
+            command: ["sleep", "30"]
+          payments-reconciliation-worker:
+            command: ["sleep", "30"]
+    "#})?;
+
+    // Three blank columns keep the longest name off the border.
+    find(&draw(&mut app), "payments-reconciliation-worker   ┃")?;
+    assert_eq!(app.state.sidebar_width(80), 40);
+
+    let fitted = app.state.sidebar_width(WIDTH);
+    press_key(&mut app, KeyCode::Right);
+    assert_eq!(app.state.sidebar_width(WIDTH), fitted + 2);
+    Ok(())
+}
+
+/// The sidebar has room for when a shared service's turn ends and how many sessions wait for it,
+/// however short the names are.
+#[tokio::test]
+async fn the_sidebar_fits_a_shared_services_note() -> eyre::Result<()> {
+    let mut app = app(SERVICES)?;
+    share(
+        &mut app,
+        &[0],
+        Ok(crate::reservation::test_reply(
+            micromux::ReservationState::Granted,
+            Some("own"),
+            &["feature-x", "bugfix-y"],
+            Some("own"),
+            crate::render::now_unix_ms(),
+        )),
+    );
+    find(&draw(&mut app), "· 2 waiting┃")?;
     Ok(())
 }
 
