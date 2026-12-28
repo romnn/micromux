@@ -2256,8 +2256,8 @@ const RESERVATION_PANE_HEIGHT: u16 = 5;
 /// The fewest columns, borders included, that the logs and the side pane each need side by side.
 const SIDE_BY_SIDE_PANE_WIDTH: u16 = 60;
 
-/// The fewest rows of a terminal that shows the logs and the side pane one above the other.
-const STACKED_TERMINAL_HEIGHT: u16 = 20;
+/// Rows of a pane with one row of text between its borders.
+const MIN_PANE_HEIGHT: u16 = 3;
 
 /// Columns of a reservation cell's label.
 const RESERVATION_LABEL_WIDTH: usize = 8;
@@ -2569,7 +2569,7 @@ impl App {
             ])
             .spacing(0)
             .areas(area);
-        let [services, right] = Layout::default()
+        let [services, column] = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([
                 Constraint::Length(self.state.sidebar_width(area.width)),
@@ -2577,41 +2577,48 @@ impl App {
             ])
             .spacing(0)
             .areas(main);
-        // While the selected service names a resource, the reservation pane takes the top of
-        // the right column: its text rows, fewer on a short terminal as long as the logs keep a
-        // row of text, and none below one row of its own.
-        let pane_height = if self.selected_resource().is_some() {
-            RESERVATION_PANE_HEIGHT.min(right.height.saturating_sub(3))
+
+        // Where side by side is too narrow, the side pane goes below the logs, so they and the
+        // service PTYs keep their width.
+        // Only the column's width decides, since its rows change with the focus, the selection
+        // and warnings, none of which may move the side pane.
+        let fits_beside = column.width >= 2 * SIDE_BY_SIDE_PANE_WIDTH;
+        let side_below = self.side_pane.is_some() && !fits_beside;
+
+        // The column's rows go to the logs first, then to a side pane below them, and last to
+        // the reservation pane.
+        // Each of the latter two takes rows only where it gets a row of text and leaves one to
+        // the panes before it.
+        let shown = |rows: u16| if rows >= MIN_PANE_HEIGHT { rows } else { 0 };
+        let reservation_rows = if self.selected_resource().is_some() {
+            let panes_before = if side_below { 2 } else { 1 };
+            let spare = column.height.saturating_sub(panes_before * MIN_PANE_HEIGHT);
+            shown(spare.min(RESERVATION_PANE_HEIGHT))
         } else {
             0
         };
-        let [reservation, right] = if pane_height >= 3 {
-            Layout::default()
-                .direction(Direction::Vertical)
-                .constraints([Constraint::Length(pane_height), Constraint::Min(0)])
-                .spacing(0)
-                .areas(right)
+        let side_rows = if side_below {
+            shown((column.height - reservation_rows) / 2)
         } else {
-            [Rect::default(), right]
+            0
         };
-        let [logs, side] = if self.side_pane.is_some() {
-            // Where side by side is too narrow, the side pane goes below the logs, so they and the
-            // service PTYs keep their width.
-            // The terminal's height decides whether both fit, since the rows left for them change
-            // with the focus and the selection, which must not move the side pane.
-            let narrow = right.width < 2 * SIDE_BY_SIDE_PANE_WIDTH;
-            let direction = if narrow && area.height >= STACKED_TERMINAL_HEIGHT {
-                Direction::Vertical
-            } else {
-                Direction::Horizontal
-            };
+        let [reservation, logs, side] = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(reservation_rows),
+                Constraint::Min(0),
+                Constraint::Length(side_rows),
+            ])
+            .spacing(0)
+            .areas(column);
+        let [logs, side] = if self.side_pane.is_some() && fits_beside {
             Layout::default()
-                .direction(direction)
+                .direction(Direction::Horizontal)
                 .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
                 .spacing(0)
-                .areas(right)
+                .areas(logs)
         } else {
-            [right, Rect::default()]
+            [logs, side]
         };
         ScreenLayout {
             header,

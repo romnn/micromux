@@ -2348,33 +2348,14 @@ async fn the_reservation_pane_shows_for_a_shared_service() -> eyre::Result<()> {
     Ok(())
 }
 
-/// The side pane goes below the logs, which keep their width, where the terminal is too narrow for
-/// them side by side and tall enough for both.
-#[tokio::test]
-async fn a_narrow_terminal_puts_the_side_pane_below_the_logs() -> eyre::Result<()> {
+/// An app with the side pane open whose second service names a resource, so selecting it shows
+/// the reservation pane.
+fn side_pane_app() -> eyre::Result<App> {
     let mut app = app(SERVICES)?;
     app.side_pane = Some(SidePane::Health);
-    let layout = |app: &App, width: u16, height: u16| {
-        app.screen_layout(Rect::new(0, 0, width, height), app.chrome_rows(width))
-    };
-
-    let narrow = app.state.sidebar_width(200) + 119;
-    let below = layout(&app, narrow, 20);
-    assert_eq!((below.logs.width, below.side.width), (119, 119));
-    assert_eq!(below.side.y, below.logs.bottom());
-
-    // One more column is enough side by side, and one row less is too few for both.
-    for (width, height) in [(narrow + 1, 20), (narrow, 19)] {
-        let beside = layout(&app, width, height);
-        assert_eq!(beside.side.x, beside.logs.right());
-        assert_eq!(beside.side.height, beside.logs.height);
-    }
-
-    // The reservation pane and the footer, whose hints wrap differently with each focus, take rows
-    // from both, but neither moves the side pane nor leaves a pane without text.
     share(
         &mut app,
-        &[0],
+        &[1],
         Ok(crate::reservation::test_reply(
             micromux::ReservationState::Granted,
             Some("own"),
@@ -2383,20 +2364,157 @@ async fn a_narrow_terminal_puts_the_side_pane_below_the_logs() -> eyre::Result<(
             crate::render::now_unix_ms(),
         )),
     );
-    for width in 60..=120 {
-        for _ in 0..3 {
-            press_key(&mut app, KeyCode::Tab);
-            let shared = layout(&app, width, 20);
-            assert_eq!(shared.reservation.height, 5);
-            assert_eq!(shared.side.y, shared.logs.bottom());
-            assert!(!crate::render::log_view::text_area(shared.logs).is_empty());
-            assert!(!crate::render::log_view::text_area(shared.side).is_empty());
+    Ok(app)
+}
+
+/// One of the screens a terminal of one size shows.
+struct Screen {
+    layout: crate::render::ScreenLayout,
+    /// Whether the selected service names a resource, which the reservation pane is for.
+    shared: bool,
+}
+
+/// The screens a terminal of `area` shows: with each pane focused, with a service selected that
+/// names a resource and one that names none, and with and without a warning's row in the header.
+fn screens(app: &mut App, area: Rect) -> Vec<Screen> {
+    let first_focus = app.focus;
+    let mut screens = Vec::new();
+    loop {
+        for selected in 0..2 {
+            app.state.selected_service = selected;
+            let shared = app
+                .state
+                .current_service()
+                .is_some_and(|service| service.snapshot.resource.is_some());
+            let chrome = app.chrome_rows(area.width);
+            for warning_rows in 0..2 {
+                let chrome = crate::render::ChromeRows {
+                    header: chrome.header + warning_rows,
+                    ..chrome
+                };
+                screens.push(Screen {
+                    layout: app.screen_layout(area, chrome),
+                    shared,
+                });
+            }
+        }
+        press_key(app, KeyCode::Tab);
+        if app.focus == first_focus {
+            return screens;
         }
     }
+}
 
-    // The level picker shows every choice, though the logs are too short for it.
+/// The terminals the layout's rules are checked on, from too small for any pane to wide enough
+/// for the logs and the side pane side by side, with the two widths at that boundary.
+fn terminals(app: &App) -> Vec<Rect> {
+    let narrow = app.state.sidebar_width(200) + 119;
+    (20..=200)
+        .step_by(10)
+        .chain([narrow, narrow + 1])
+        .flat_map(|width| (1..=24).map(move |height| Rect::new(0, 0, width, height)))
+        .collect()
+}
+
+/// The side pane is beside the logs where both get 60 columns, and below them, at their width, in
+/// every narrower terminal.
+#[tokio::test]
+async fn the_side_pane_goes_below_the_logs_where_side_by_side_is_too_narrow() -> eyre::Result<()> {
+    let mut app = side_pane_app()?;
+    let mut columns = std::collections::BTreeSet::new();
+    for area in terminals(&app) {
+        for Screen { layout, .. } in screens(&mut app, area) {
+            let (logs, side) = (layout.logs, layout.side);
+            let column = layout.main.width - layout.services.width;
+            columns.insert(column);
+            if column < 120 {
+                // Below, each takes the column's whole width
+                assert_eq!((logs.width, side.width), (column, column));
+                assert_eq!((side.x, side.y), (logs.x, logs.bottom()));
+            } else {
+                // Beside, they share it
+                assert_eq!(logs.width + side.width, column);
+                assert!(logs.width.min(side.width) >= 60);
+                assert_eq!((side.x, side.y), (logs.right(), logs.y));
+                assert_eq!(side.height, logs.height);
+            }
+        }
+    }
+    // The sizes reach both sides of the boundary.
+    assert!(columns.contains(&119) && columns.contains(&120));
+    Ok(())
+}
+
+/// The columns of the logs and of the side pane, and so whether it is beside or below them,
+/// follow from the terminal's size alone: the focus, the selected service and a warning change the
+/// rows of the header, the footer and the reservation pane, and must not move the side pane.
+#[tokio::test]
+async fn only_the_terminal_size_places_the_side_pane() -> eyre::Result<()> {
+    let mut app = side_pane_app()?;
+    for area in terminals(&app) {
+        let columns = screens(&mut app, area)
+            .into_iter()
+            .map(|Screen { layout, .. }| {
+                let (logs, side) = (layout.logs, layout.side);
+                [logs.x, logs.width, side.x, side.width]
+            })
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(columns.len(), 1, "on {area}: {columns:?}");
+    }
+    Ok(())
+}
+
+/// Wherever the rows between the header and the footer hold a pane with a row of text, every pane
+/// on screen has one.
+///
+/// The rows go to the logs first, then to a side pane below them, then to the reservation pane,
+/// so none of them takes the last row of text from one before it.
+#[tokio::test]
+async fn every_pane_on_screen_has_a_row_of_text() -> eyre::Result<()> {
+    let text_rows = |pane: Rect| crate::render::log_view::text_area(pane).height;
+    let mut app = side_pane_app()?;
+    for area in terminals(&app) {
+        for Screen { layout, shared } in screens(&mut app, area) {
+            let at = format!("on {area}: {layout:?}");
+            let rows = layout.main.height;
+            let below = layout.side.x == layout.logs.x;
+
+            // The logs have text wherever a pane can, and the side pane wherever both can: with
+            // three rows beside the logs, and with six below them.
+            let both = if below { 6 } else { 3 };
+            assert_eq!(text_rows(layout.logs) > 0, rows >= 3, "{at}");
+            assert_eq!(text_rows(layout.side) > 0, rows >= both, "{at}");
+
+            // The reservation pane takes up to five of the rows they can spare.
+            let spare = rows.saturating_sub(both);
+            let reservation = if shared && spare >= 3 {
+                spare.min(5)
+            } else {
+                0
+            };
+            assert_eq!(layout.reservation.height, reservation, "{at}");
+
+            // A pane without a row of text is left out.
+            for pane in [layout.reservation, layout.logs, layout.side] {
+                assert!(rows < 3 || pane.is_empty() || text_rows(pane) > 0, "{at}");
+            }
+
+            // The panes fill the column between them.
+            let stacked = if below { layout.side.height } else { 0 };
+            assert_eq!(reservation + layout.logs.height + stacked, rows, "{at}");
+        }
+    }
+    Ok(())
+}
+
+/// The level picker shows every choice where the side pane below the logs leaves them too short
+/// for it.
+#[tokio::test]
+async fn the_level_picker_shows_every_choice_over_short_logs() -> eyre::Result<()> {
+    let mut app = app(SERVICES)?;
+    app.side_pane = Some(SidePane::Health);
     press_key(&mut app, KeyCode::Char('L'));
-    let area = Rect::new(0, 0, WIDTH, 20);
+    let area = Rect::new(0, 0, WIDTH, 14);
     let mut frame = Buffer::empty(area);
     (&mut app).render(area, &mut frame);
     for choice in ["ALL    (current)", "DEBUG", "INFO", "WARN", "ERROR"] {

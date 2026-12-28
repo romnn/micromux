@@ -7,7 +7,8 @@
 - **The sidebar is as wide as its service names need**, up to half of the terminal, instead of 40
   columns. `ui.width` still sets a width of your own.
 - **On a narrow terminal, the healthcheck and events panes open below the logs**, not beside them, so
-  the logs and the service terminals keep their width. Under 20 rows they stay beside them.
+  the logs and the service terminals keep their width. Narrow is where side by side would leave
+  each fewer than 60 columns.
 
 ## v0.5.5
 
