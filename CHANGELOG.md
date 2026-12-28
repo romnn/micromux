@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v0.5.6
+
 - **On macOS, a service keeps its stop signal and grace period when micromux is killed.** Before, it
   could die at once from its terminal's hangup.
 - **The sidebar is as wide as its service names need**, up to half of the terminal, instead of 40
