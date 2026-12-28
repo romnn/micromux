@@ -1322,10 +1322,9 @@ impl App {
         rows
     }
 
-    /// The rows of text in the side pane, at least one, as for the logs pane.
+    /// The rows of text in the side pane, none while the terminal is too short to draw it.
     fn side_viewport_height(&self) -> u16 {
-        let text = render::log_view::text_area(self.terminal_layout().side);
-        text.height.max(1)
+        render::log_view::text_area(self.terminal_layout().side).height
     }
 
     fn scroll_logs_up(&mut self, lines: u16) {
@@ -1377,7 +1376,10 @@ impl App {
         };
         let total = service.side_text(pane).line_index.total_lines();
         let viewport = usize::from(self.side_viewport_height());
-        self.side_view.scroll_by(rows, total, viewport);
+        // A pane that is not drawn has nothing to scroll.
+        if viewport > 0 {
+            self.side_view.scroll_by(rows, total, viewport);
+        }
     }
 
     fn is_running(&self) -> bool {

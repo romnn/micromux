@@ -394,21 +394,23 @@ async fn a_side_pane_below_the_logs_pages_by_its_own_rows() -> eyre::Result<()> 
     Ok(())
 }
 
-/// A side pane that is open on a terminal too short to draw it still follows its newest event
-/// after a scroll that has nowhere to go.
+/// `Up` and `PageUp` do nothing to a side pane that is open on a terminal too short to draw it, so
+/// it shows its newest events once there is room.
 #[tokio::test]
-async fn an_undrawn_side_pane_keeps_following() -> eyre::Result<()> {
+async fn an_undrawn_side_pane_does_not_scroll() -> eyre::Result<()> {
     let (source, _forwarding) = RemoteSource::offline();
     let mut app = attached_app(source);
-    mirror(&mut app, "svc", vec![spawned(1)])?;
+    mirror(&mut app, "svc", (1..=100).map(spawned).collect())?;
     app.handle_crossterm_event(&crossterm::event::Event::Resize(80, 10));
     press(&mut app, 'E');
     frame(&mut app);
     assert!(app.terminal_layout().side.is_empty());
 
     app.focus = Focus::Side;
-    app.handle_key_press(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
-    assert!(app.side_view.follow_tail);
+    for key in [KeyCode::Up, KeyCode::PageUp] {
+        app.handle_key_press(KeyEvent::new(key, KeyModifiers::NONE));
+        assert!(app.side_view.follow_tail);
+    }
     Ok(())
 }
 

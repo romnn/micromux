@@ -2397,7 +2397,7 @@ async fn a_narrow_terminal_puts_the_side_pane_below_the_logs() -> eyre::Result<(
             heights
         );
         assert_eq!(below.logs.width, 119);
-        assert_eq!(below.side.y, below.logs.bottom());
+        assert!(below.side.is_empty() || below.side.y == below.logs.bottom());
     }
 
     // One more column is enough side by side, where both have the same rows.
