@@ -1642,7 +1642,7 @@ fn popup_content_width(body_cells: usize, title: &str) -> usize {
     body_cells.max(str_cells(title))
 }
 
-/// The keys of the one hint for both side panes, which take turns beside the logs and so share
+/// The keys of the one hint for both side panes, which take turns in one place and so share
 /// the header's room.
 pub(crate) const SIDE_PANE_KEYS: &str = "H/E";
 
@@ -2253,6 +2253,9 @@ fn list_offset(heights: &[usize], room: usize, previous: usize, selected: usize)
 /// Rows of the reservation pane, its borders included.
 const RESERVATION_PANE_HEIGHT: u16 = 5;
 
+/// The fewest columns, borders included, that the logs and the side pane each need side by side.
+const SIDE_BY_SIDE_PANE_WIDTH: u16 = 60;
+
 /// Columns of a reservation cell's label.
 const RESERVATION_LABEL_WIDTH: usize = 8;
 
@@ -2589,8 +2592,15 @@ impl App {
             [Rect::default(), right]
         };
         let [logs, side] = if self.side_pane.is_some() {
+            // Where side by side is too narrow, the side pane goes below the logs, so they and the
+            // service PTYs keep their width.
+            let direction = if right.width >= 2 * SIDE_BY_SIDE_PANE_WIDTH {
+                Direction::Horizontal
+            } else {
+                Direction::Vertical
+            };
             Layout::default()
-                .direction(Direction::Horizontal)
+                .direction(direction)
                 .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
                 .spacing(0)
                 .areas(right)

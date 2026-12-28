@@ -26,9 +26,6 @@ routes:
   - host: docs # http://docs.<session>.localhost, with :8380 when the proxy falls back
     port: ${DOCS_PORT}
 
-ui:
-  width: 40
-
 services:
   docs:
     name: Documentation site

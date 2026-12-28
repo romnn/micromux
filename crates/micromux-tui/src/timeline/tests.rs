@@ -350,12 +350,12 @@ async fn e_toggles_the_events_pane_in_place_of_the_healthcheck_pane() -> eyre::R
     assert!(shows(&rows, "Events"));
     assert!(shows(&rows, "H/E Pane:EVENTS"));
 
-    // Both side panes leave the logs the same width, so the service PTYs fit either.
-    let beside_events = app.desired_pty_size();
-    assert!(beside_events.0 < logs_alone.0);
+    // Both side panes leave the logs the same size, so the service PTYs fit either.
+    let logs_with_events = app.desired_pty_size();
+    assert_ne!(logs_with_events, logs_alone);
     press(&mut app, 'H');
     assert_eq!(app.side_pane, Some(SidePane::Health));
-    assert_eq!(app.desired_pty_size(), beside_events);
+    assert_eq!(app.desired_pty_size(), logs_with_events);
     let rows = frame(&mut app);
     assert!(shows(&rows, "Healthcheck"));
     assert!(shows(&rows, "H/E Pane:HEALTH"));
@@ -369,6 +369,56 @@ async fn e_toggles_the_events_pane_in_place_of_the_healthcheck_pane() -> eyre::R
     assert_eq!(app.focus, Focus::Logs);
     assert_eq!(app.desired_pty_size(), logs_alone);
     assert!(shows(&frame(&mut app), "H/E Pane:OFF"));
+    Ok(())
+}
+
+/// Where the logs and the side pane would get fewer than 60 columns each side by side, the side
+/// pane goes below the logs, which keep their width.
+#[tokio::test]
+async fn a_narrow_terminal_puts_the_side_pane_below_the_logs() -> eyre::Result<()> {
+    let (source, _forwarding) = RemoteSource::offline();
+    let mut app = attached_app(source);
+    mirror(&mut app, "svc", (1..=100).map(spawned).collect())?;
+    let sidebar = app.state.sidebar_width(200);
+    let resize = |app: &mut App, cols| {
+        app.handle_crossterm_event(&crossterm::event::Event::Resize(cols, 30));
+        app.terminal_layout()
+    };
+
+    let logs_alone = resize(&mut app, sidebar + 119).logs;
+    press(&mut app, 'E');
+    let below = resize(&mut app, sidebar + 119);
+    assert_eq!(below.logs.width, logs_alone.width);
+    assert_eq!(below.side.width, logs_alone.width);
+    assert_eq!(below.side.y, below.logs.bottom());
+    assert_eq!(below.side.bottom(), logs_alone.bottom());
+
+    // One more column fits both side by side.
+    let beside = resize(&mut app, sidebar + 120);
+    assert_eq!((beside.logs.width, beside.side.width), (60, 60));
+    assert_eq!(beside.side.y, beside.logs.y);
+    assert_eq!(beside.logs.height, logs_alone.height);
+    Ok(())
+}
+
+/// Below the logs, the side pane can have another number of rows than they do, and it scrolls by
+/// its own.
+#[tokio::test]
+async fn a_side_pane_below_the_logs_pages_by_its_own_rows() -> eyre::Result<()> {
+    let (source, _forwarding) = RemoteSource::offline();
+    let mut app = attached_app(source);
+    mirror(&mut app, "svc", (1..=100).map(spawned).collect())?;
+    app.handle_crossterm_event(&crossterm::event::Event::Resize(100, 31));
+    press(&mut app, 'E');
+    frame(&mut app);
+    let layout = app.terminal_layout();
+    assert_ne!(layout.side.height, layout.logs.height);
+
+    // Of the page before the last one, the bottom two rows stay in view.
+    app.focus = Focus::Side;
+    app.handle_key_press(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE));
+    let rows = usize::from(layout.side.height) - 2;
+    assert_eq!(app.side_view.scroll_offset, 100 - 2 * rows + 2);
     Ok(())
 }
 

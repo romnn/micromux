@@ -163,7 +163,7 @@ pub struct App {
     log_view: crate::render::log_view::LogView,
     /// Scrolling of the side pane, whichever one shows.
     side_view: crate::render::log_view::LogView,
-    /// The pane beside the logs, if any.
+    /// The pane beside or below the logs, if any.
     side_pane: Option<SidePane>,
     pretty_json_logs: bool,
     level_picker: Option<level::LevelPicker>,
@@ -216,7 +216,7 @@ enum Focus {
     Side,
 }
 
-/// What the pane beside the logs shows; one at a time, so the logs keep half the width.
+/// What the pane beside or below the logs shows; one at a time, so the logs keep half the space.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SidePane {
     /// The selected service's healthcheck attempts.
@@ -300,10 +300,14 @@ impl App {
 impl App {
     /// The size of the logs pane's text, which the service PTYs match.
     fn desired_pty_size(&self) -> (u16, u16) {
-        let area = ratatui::layout::Rect::new(0, 0, self.terminal_cols, self.terminal_rows);
-        let layout = self.screen_layout(area, self.chrome_rows(self.terminal_cols));
-        let text = render::log_view::text_area(layout.logs);
+        let text = render::log_view::text_area(self.terminal_layout().logs);
         (text.width.max(1), text.height.max(1))
+    }
+
+    /// Where the parts of the screen go at the terminal's current size.
+    fn terminal_layout(&self) -> render::ScreenLayout {
+        let area = ratatui::layout::Rect::new(0, 0, self.terminal_cols, self.terminal_rows);
+        self.screen_layout(area, self.chrome_rows(self.terminal_cols))
     }
 
     /// Sends the pane size to the service PTYs when it changed since the last resize sent.
@@ -1260,7 +1264,11 @@ impl App {
 
     /// Scrolls the focused side pane, or else the logs, by a page, of which two rows stay in view.
     fn scroll_page(&mut self, down: bool) {
-        let rows = self.log_viewport_height().saturating_sub(2).max(1);
+        let viewport = match self.focus {
+            Focus::Services | Focus::Logs => self.log_viewport_height(),
+            Focus::Side => self.side_viewport_height(),
+        };
+        let rows = viewport.saturating_sub(2).max(1);
         match (self.focus, down) {
             (Focus::Services | Focus::Logs, false) => self.scroll_logs_up(rows),
             (Focus::Services | Focus::Logs, true) => self.scroll_logs_down(rows),
@@ -1312,10 +1320,15 @@ impl App {
         }
     }
 
-    /// The rows of text in the logs pane, which are also those of the side pane beside it.
+    /// The rows of text in the logs pane.
     fn log_viewport_height(&self) -> u16 {
         let (_, rows) = self.desired_pty_size();
         rows
+    }
+
+    /// The rows of text in the side pane.
+    fn side_viewport_height(&self) -> u16 {
+        render::log_view::text_area(self.terminal_layout().side).height
     }
 
     fn scroll_logs_up(&mut self, lines: u16) {
@@ -1366,7 +1379,7 @@ impl App {
             return;
         };
         let total = service.side_text(pane).line_index.total_lines();
-        let viewport = usize::from(self.log_viewport_height());
+        let viewport = usize::from(self.side_viewport_height());
         self.side_view.scroll_by(rows, total, viewport);
     }
 
