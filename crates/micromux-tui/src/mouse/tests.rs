@@ -2348,6 +2348,91 @@ async fn the_reservation_pane_shows_for_a_shared_service() -> eyre::Result<()> {
     Ok(())
 }
 
+/// The side pane goes below the logs where side by side would leave either under 60 columns,
+/// however many rows there are.
+///
+/// The rows go to the logs first, then to a side pane below them, then to the reservation pane,
+/// and the latter two are left out where they would have no row of text.
+#[tokio::test]
+async fn a_narrow_terminal_puts_the_side_pane_below_the_logs() -> eyre::Result<()> {
+    let mut app = app(SERVICES)?;
+    app.side_pane = Some(SidePane::Health);
+    share(
+        &mut app,
+        &[0],
+        Ok(crate::reservation::test_reply(
+            micromux::ReservationState::Granted,
+            Some("own"),
+            &[],
+            Some("own"),
+            crate::render::now_unix_ms(),
+        )),
+    );
+    let sidebar = app.state.sidebar_width(200);
+    // The panes in `columns` right of the sidebar and `rows` between the header and footer.
+    let layout = |columns: u16, rows: u16| {
+        let chrome = crate::render::ChromeRows {
+            header: 0,
+            footer: 0,
+        };
+        app.screen_layout(Rect::new(0, 0, sidebar + columns, rows), chrome)
+    };
+
+    // The rows of the reservation pane, the logs and the side pane below them.
+    for (rows, heights) in [
+        (5, [0, 5, 0]),
+        (6, [0, 3, 3]),
+        (8, [0, 4, 4]),
+        (9, [3, 3, 3]),
+        (11, [5, 3, 3]),
+        (20, [5, 8, 7]),
+    ] {
+        let below = layout(119, rows);
+        assert_eq!(
+            [
+                below.reservation.height,
+                below.logs.height,
+                below.side.height
+            ],
+            heights
+        );
+        assert_eq!(below.logs.width, 119);
+        assert!(below.side.is_empty() || below.side.y == below.logs.bottom());
+    }
+
+    // One more column is enough side by side, where both have the same rows.
+    for (rows, heights) in [(5, [0, 5, 5]), (6, [3, 3, 3]), (20, [5, 15, 15])] {
+        let beside = layout(120, rows);
+        assert_eq!(
+            [
+                beside.reservation.height,
+                beside.logs.height,
+                beside.side.height
+            ],
+            heights
+        );
+        assert_eq!((beside.logs.width, beside.side.width), (60, 60));
+        assert_eq!(beside.side.x, beside.logs.right());
+    }
+    Ok(())
+}
+
+/// The level picker shows every choice where the side pane below the logs leaves them too short
+/// for it.
+#[tokio::test]
+async fn the_level_picker_shows_every_choice_over_short_logs() -> eyre::Result<()> {
+    let mut app = app(SERVICES)?;
+    app.side_pane = Some(SidePane::Health);
+    press_key(&mut app, KeyCode::Char('L'));
+    let area = Rect::new(0, 0, WIDTH, 14);
+    let mut frame = Buffer::empty(area);
+    (&mut app).render(area, &mut frame);
+    for choice in ["ALL    (current)", "DEBUG", "INFO", "WARN", "ERROR"] {
+        find(&frame, choice)?;
+    }
+    Ok(())
+}
+
 /// A selection in the info popup is dropped once the popup's rows change under it, as when the
 /// queue moves, so a copy never takes another row's text.
 #[tokio::test]

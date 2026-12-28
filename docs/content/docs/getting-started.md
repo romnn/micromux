@@ -136,7 +136,7 @@ The keys you need first:
 - **`H`:** show why a healthcheck fails: the probe's command, exit code and output.
 - **`?`:** list every key.
 
-{{< screenshot name="healthcheck" alt="The healthcheck pane beside the logs of the unhealthy payments service, showing the failed probe's command, exit code 1 and its output, connect: connection refused" caption="`H` on an unhealthy service shows its last probe." >}}
+{{< screenshot name="healthcheck" alt="The healthcheck pane below the logs of the unhealthy payments service, showing the failed probe's command, exit code 1 and its output, connect: connection refused" caption="`H` on an unhealthy service shows its last probe." >}}
 
 [The terminal UI]({{< ref "tui.md" >}}) describes every pane and key.
 

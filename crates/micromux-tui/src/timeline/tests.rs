@@ -372,6 +372,48 @@ async fn e_toggles_the_events_pane_in_place_of_the_healthcheck_pane() -> eyre::R
     Ok(())
 }
 
+/// Below the logs, the side pane can have another number of rows than they do, and it scrolls by
+/// its own.
+#[tokio::test]
+async fn a_side_pane_below_the_logs_pages_by_its_own_rows() -> eyre::Result<()> {
+    let (source, _forwarding) = RemoteSource::offline();
+    let mut app = attached_app(source);
+    mirror(&mut app, "svc", (1..=100).map(spawned).collect())?;
+    app.handle_crossterm_event(&crossterm::event::Event::Resize(100, 31));
+    press(&mut app, 'E');
+    frame(&mut app);
+    let layout = app.terminal_layout();
+    assert_ne!(layout.side.height, layout.logs.height);
+
+    // A page is the side pane's rows of text less the two that stay in view.
+    let bottom = app.side_view.scroll_offset;
+    app.focus = Focus::Side;
+    app.handle_key_press(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE));
+    let text_rows = usize::from(crate::render::log_view::text_area(layout.side).height);
+    assert_eq!(bottom - app.side_view.scroll_offset, text_rows - 2);
+    Ok(())
+}
+
+/// `Up` and `PageUp` do nothing to a side pane that is open on a terminal too short to draw it, so
+/// it shows its newest events once there is room.
+#[tokio::test]
+async fn an_undrawn_side_pane_does_not_scroll() -> eyre::Result<()> {
+    let (source, _forwarding) = RemoteSource::offline();
+    let mut app = attached_app(source);
+    mirror(&mut app, "svc", (1..=100).map(spawned).collect())?;
+    app.handle_crossterm_event(&crossterm::event::Event::Resize(80, 10));
+    press(&mut app, 'E');
+    frame(&mut app);
+    assert!(app.terminal_layout().side.is_empty());
+
+    app.focus = Focus::Side;
+    for key in [KeyCode::Up, KeyCode::PageUp] {
+        app.handle_key_press(KeyEvent::new(key, KeyModifiers::NONE));
+        assert!(app.side_view.follow_tail);
+    }
+    Ok(())
+}
+
 /// Opening the events pane in an attached TUI only watches, so it leaves the session's PTYs
 /// alone, as the healthcheck pane does.
 #[tokio::test]
