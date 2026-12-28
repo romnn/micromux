@@ -17,7 +17,7 @@ Running `micromux` with no subcommand opens the TUI for the current project. It'
 - **Healthcheck pane** — toggled with `H`, it shows the selected service's latest probe: the command, its exit status, and its output.
 - **Events pane** — toggled with `E` in the healthcheck pane's place, it shows the selected service's [lifecycle events](#lifecycle-events): why it is blocked, restarting, or gone.
 
-The healthcheck or events pane opens beside the logs. On a terminal too narrow for that, but tall enough for both, it opens below them, so the logs and the service terminals keep their width.
+The healthcheck or events pane opens beside the logs. On a terminal too narrow for that, but at least 20 rows tall, it opens below them, so the logs and the service terminals keep their width.
 
 The pane with the focus, which the movement keys act on, has a thick frame in an accent color; `Tab` or a click moves it. The thickness tells it apart even where the terminal shows no color.
 

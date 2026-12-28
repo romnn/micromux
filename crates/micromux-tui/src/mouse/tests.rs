@@ -2354,26 +2354,24 @@ async fn the_reservation_pane_shows_for_a_shared_service() -> eyre::Result<()> {
 async fn a_narrow_terminal_puts_the_side_pane_below_the_logs() -> eyre::Result<()> {
     let mut app = app(SERVICES)?;
     app.side_pane = Some(SidePane::Health);
-    // The layout with `columns` beside the sidebar and `rows` between the header and footer.
-    let layout = |app: &App, columns: u16, rows: u16| {
-        let width = app.state.sidebar_width(200) + columns;
-        let chrome = app.chrome_rows(width);
-        let area = Rect::new(0, 0, width, chrome.header + rows + chrome.footer);
-        app.screen_layout(area, chrome)
+    let layout = |app: &App, width: u16, height: u16| {
+        app.screen_layout(Rect::new(0, 0, width, height), app.chrome_rows(width))
     };
 
-    let below = layout(&app, 119, 15);
+    let narrow = app.state.sidebar_width(200) + 119;
+    let below = layout(&app, narrow, 20);
     assert_eq!((below.logs.width, below.side.width), (119, 119));
     assert_eq!(below.side.y, below.logs.bottom());
 
     // One more column is enough side by side, and one row less is too few for both.
-    for (columns, rows) in [(120, 15), (119, 14)] {
-        let beside = layout(&app, columns, rows);
+    for (width, height) in [(narrow + 1, 20), (narrow, 19)] {
+        let beside = layout(&app, width, height);
         assert_eq!(beside.side.x, beside.logs.right());
-        assert_eq!((beside.logs.height, beside.side.height), (rows, rows));
+        assert_eq!(beside.side.height, beside.logs.height);
     }
 
-    // The reservation pane of a shared service takes rows from both, but moves neither aside.
+    // The reservation pane and the footer, whose hints wrap differently with each focus, take rows
+    // from both, but neither moves the side pane nor leaves a pane without text.
     share(
         &mut app,
         &[0],
@@ -2385,14 +2383,20 @@ async fn a_narrow_terminal_puts_the_side_pane_below_the_logs() -> eyre::Result<(
             crate::render::now_unix_ms(),
         )),
     );
-    let shared = layout(&app, 119, 15);
-    assert_eq!(shared.reservation.height, 5);
-    assert_eq!((shared.logs.height, shared.side.height), (5, 5));
-    assert_eq!(shared.side.y, shared.logs.bottom());
+    for width in 60..=120 {
+        for _ in 0..3 {
+            press_key(&mut app, KeyCode::Tab);
+            let shared = layout(&app, width, 20);
+            assert_eq!(shared.reservation.height, 5);
+            assert_eq!(shared.side.y, shared.logs.bottom());
+            assert!(!crate::render::log_view::text_area(shared.logs).is_empty());
+            assert!(!crate::render::log_view::text_area(shared.side).is_empty());
+        }
+    }
 
-    // The level picker keeps its choices although the logs have only three rows of text.
+    // The level picker shows every choice, though the logs are too short for it.
     press_key(&mut app, KeyCode::Char('L'));
-    let area = Rect::new(0, 0, WIDTH, shared.footer.bottom() + 1);
+    let area = Rect::new(0, 0, WIDTH, 20);
     let mut frame = Buffer::empty(area);
     (&mut app).render(area, &mut frame);
     for choice in ["ALL    (current)", "DEBUG", "INFO", "WARN", "ERROR"] {

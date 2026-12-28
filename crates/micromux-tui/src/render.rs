@@ -2256,9 +2256,8 @@ const RESERVATION_PANE_HEIGHT: u16 = 5;
 /// The fewest columns, borders included, that the logs and the side pane each need side by side.
 const SIDE_BY_SIDE_PANE_WIDTH: u16 = 60;
 
-/// The fewest rows, borders included, that the logs and the side pane each need one above the
-/// other.
-const STACKED_PANE_HEIGHT: u16 = 5;
+/// The fewest rows of a terminal that shows the logs and the side pane one above the other.
+const STACKED_TERMINAL_HEIGHT: u16 = 20;
 
 /// Columns of a reservation cell's label.
 const RESERVATION_LABEL_WIDTH: usize = 8;
@@ -2598,11 +2597,10 @@ impl App {
         let [logs, side] = if self.side_pane.is_some() {
             // Where side by side is too narrow, the side pane goes below the logs, so they and the
             // service PTYs keep their width.
-            // The rows it needs count the reservation pane even while that is hidden, so selecting
-            // another service never moves the side pane.
+            // The terminal's height decides whether both fit, since the rows left for them change
+            // with the focus and the selection, which must not move the side pane.
             let narrow = right.width < 2 * SIDE_BY_SIDE_PANE_WIDTH;
-            let tall = main.height >= RESERVATION_PANE_HEIGHT + 2 * STACKED_PANE_HEIGHT;
-            let direction = if narrow && tall {
+            let direction = if narrow && area.height >= STACKED_TERMINAL_HEIGHT {
                 Direction::Vertical
             } else {
                 Direction::Horizontal
